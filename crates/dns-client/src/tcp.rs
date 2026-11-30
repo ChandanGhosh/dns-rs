@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use crate::limits::{SHARD_COUNT, idle_pool_capacity, pool_parameters};
+use crate::limits::{SHARD_COUNT, evict_server, idle_pool_capacity, pool_parameters, push_idle};
 use crate::{ClientError, exchange};
 
 /// Ideal number of idle connections per upstream server before the descriptor
@@ -152,18 +152,10 @@ impl TcpClient {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(idle) = pool.get_mut(&server) {
-            if idle.len() < self.pool.idle_per_server {
-                idle.push(stream);
-            }
+            push_idle(idle, stream, self.pool.idle_per_server);
             return;
         }
-        if pool.len() >= self.pool.servers_per_shard
-            && let Some(evicted) = pool.keys().next().copied()
-        {
-            // Drop one server's idle connections so a zone that keeps rotating
-            // nameserver addresses cannot grow the map without bound.
-            pool.remove(&evicted);
-        }
+        evict_server(&mut pool, &server, self.pool.servers_per_shard);
         pool.insert(server, vec![stream]);
     }
 
@@ -235,11 +227,13 @@ mod tests {
             for _ in 0..2 {
                 let (mut stream, _) = listener.accept().await.expect("accept");
                 let mut lenbuf = [0u8; 2];
-                if stream.read_exact(&mut lenbuf).await.is_ok() {
-                    let len = usize::from(u16::from_be_bytes(lenbuf));
-                    let mut buf = vec![0u8; len];
-                    let _ = stream.read_exact(&mut buf).await;
-                }
+                stream
+                    .read_exact(&mut lenbuf)
+                    .await
+                    .expect("request length");
+                let len = usize::from(u16::from_be_bytes(lenbuf));
+                let mut buf = vec![0u8; len];
+                let _ = stream.read_exact(&mut buf).await;
                 drop(stream);
             }
         });

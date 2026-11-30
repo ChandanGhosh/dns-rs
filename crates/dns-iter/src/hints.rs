@@ -37,3 +37,29 @@ pub fn root_hints() -> Vec<SocketAddr> {
     }
     hints
 }
+
+#[cfg(test)]
+mod tests {
+    use super::root_hints;
+
+    #[test]
+    fn root_hints_cover_all_identities_in_both_families() {
+        let hints = root_hints();
+
+        assert_eq!(hints.len(), 26);
+        assert_eq!(hints.iter().filter(|hint| hint.is_ipv4()).count(), 13);
+        assert_eq!(hints.iter().filter(|hint| hint.is_ipv6()).count(), 13);
+        assert!(hints.iter().all(|hint| hint.port() == 53));
+
+        let unique: std::collections::HashSet<_> = hints.iter().copied().collect();
+        assert_eq!(unique.len(), hints.len());
+    }
+
+    #[test]
+    fn root_hints_include_the_known_a_root_addresses() {
+        let hints = root_hints();
+
+        assert!(hints.contains(&"198.41.0.4:53".parse().expect("IPv4 hint")));
+        assert!(hints.contains(&"[2001:503:ba3e::2:30]:53".parse().expect("IPv6 hint")));
+    }
+}

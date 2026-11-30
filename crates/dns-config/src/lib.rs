@@ -65,7 +65,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::load;
+    use super::{ConfigError, load};
 
     #[test]
     fn toml_reports_unenforced_options() {
@@ -119,5 +119,55 @@ do_daemonize = true
 
         let loaded = load(&path).expect("load config");
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn toml_extension_is_case_insensitive() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("dns-rs.TOML");
+        fs::write(&path, "[server]\ninterfaces = [\"127.0.0.1@5353\"]\n").expect("write config");
+
+        let loaded = load(&path).expect("load config");
+        assert_eq!(loaded.config.server.interfaces[0].port, Some(5353));
+    }
+
+    #[test]
+    fn missing_toml_file_reports_io_error() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("missing.toml");
+        let error = load(&path).expect_err("missing config must fail");
+        assert!(matches!(error, ConfigError::Io { .. }), "{error}");
+        assert!(error.to_string().contains("failed to read"));
+        assert!(error.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn invalid_toml_reports_parse_error() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("invalid.toml");
+        fs::write(&path, "[server\n").expect("write invalid config");
+        let error = load(&path).expect_err("invalid TOML must fail");
+        assert!(matches!(error, ConfigError::Toml { .. }), "{error}");
+        assert!(error.to_string().contains("failed to parse"));
+    }
+
+    #[test]
+    fn invalid_toml_configuration_reports_validation_error() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("invalid.toml");
+        fs::write(&path, "[server]\ninterfaces = []\n").expect("write config");
+        let error = load(&path).expect_err("invalid configuration must fail");
+        assert!(matches!(error, ConfigError::Validation(_)), "{error}");
+        assert!(error.to_string().contains("at least one interface"));
+    }
+
+    #[test]
+    fn non_toml_extension_uses_unbound_parser() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("unbound.conf");
+        fs::write(&path, "server:\n    interface: 127.0.0.1@5353\n").expect("write config");
+
+        let loaded = load(&path).expect("load config");
+        assert_eq!(loaded.config.server.interfaces[0].port, Some(5353));
     }
 }

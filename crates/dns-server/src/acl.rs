@@ -67,7 +67,7 @@ pub fn check(config: &Config, addr: &SocketAddr) -> Decision {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-    use dns_config::{AccessControl, Config};
+    use dns_config::{AccessAction, AccessControl, Config};
 
     use super::{Decision, check};
 
@@ -128,6 +128,15 @@ mod tests {
         assert_eq!(
             check(&config, &client([192, 0, 2, 5])),
             Decision::AllowSetrd
+        );
+    }
+
+    #[test]
+    fn cookie_and_snoop_actions_map_to_their_decisions() {
+        assert_eq!(Decision::from(AccessAction::AllowCookie), Decision::Allow);
+        assert_eq!(
+            Decision::from(AccessAction::AllowSnoop),
+            Decision::AllowSnoop
         );
     }
 }

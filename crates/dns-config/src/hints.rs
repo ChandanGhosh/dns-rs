@@ -139,9 +139,12 @@ pub fn parse_root_hints(text: &str, path: &Path) -> Result<Vec<SocketAddr>, Root
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
-    use super::parse_root_hints;
+    use tempfile::tempdir;
+
+    use super::{load_root_hints, parse_root_hints};
 
     const HINTS: &str = "\
 .                        3600000      NS    A.ROOT-SERVERS.NET.
@@ -191,5 +194,60 @@ B.ROOT-SERVERS.NET.      3600000      A     170.247.170.2
     fn rejects_invalid_syntax() {
         let error = parse_root_hints(". IN NS\n", Path::new("root.hints")).expect_err("syntax");
         assert!(error.to_string().contains("failed to parse"), "{error}");
+    }
+
+    #[test]
+    fn rejects_ns_records_without_glue() {
+        let error = parse_root_hints(
+            ". 3600 IN NS a.root-servers.net.\n",
+            Path::new("root.hints"),
+        )
+        .expect_err("no addresses");
+        assert!(
+            error.to_string().contains("no root server addresses"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn load_reports_missing_file() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("missing.hints");
+        let error = load_root_hints(std::slice::from_ref(&path)).expect_err("missing hints file");
+        assert!(
+            error.to_string().contains("failed to read root hints file"),
+            "{error}"
+        );
+        assert!(error.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn load_merges_and_dedupes_multiple_files() {
+        let directory = tempdir().expect("tempdir");
+        let first = directory.path().join("first.hints");
+        let second = directory.path().join("second.hints");
+        fs::write(&first, "first.example. 3600 IN A 198.51.100.1\n").expect("write first hints");
+        fs::write(&second, "second.example. 3600 IN A 203.0.113.1\n").expect("write second hints");
+
+        let loaded = load_root_hints(&[first, second]).expect("load hints");
+        assert_eq!(
+            loaded,
+            vec![
+                "198.51.100.1:53".parse().expect("address"),
+                "203.0.113.1:53".parse().expect("address"),
+            ]
+        );
+    }
+
+    #[test]
+    fn load_rejects_a_file_without_addresses() {
+        let directory = tempdir().expect("tempdir");
+        let path: PathBuf = directory.path().join("empty.hints");
+        fs::write(&path, ". 3600 IN NS a.root-servers.net.\n").expect("write hints");
+        let error = load_root_hints(&[path]).expect_err("empty hints");
+        assert!(
+            error.to_string().contains("no root server addresses"),
+            "{error}"
+        );
     }
 }

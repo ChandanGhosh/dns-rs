@@ -187,6 +187,8 @@ async fn execute_step(
 
 #[cfg(test)]
 mod tests {
+    use crate::error::ReplayError;
+
     use super::run_file;
 
     const SCENARIO: &str = r#"
@@ -226,5 +228,86 @@ mod tests {
         assert_eq!(report.scenarios.len(), 1);
         assert_eq!(report.scenarios[0].name, "direct answer");
         assert_eq!(report.scenarios[0].steps_run, 2);
+    }
+
+    fn with_steps(steps: &str) -> String {
+        format!(
+            r#"
+            CONFIG_END
+            SCENARIO_BEGIN errors
+            RANGE_BEGIN 0 100
+                ADDRESS 193.0.14.129
+                ENTRY_BEGIN
+                    MATCH all
+                    REPLY QR AA NOERROR
+                    SECTION QUESTION
+                    example.com. IN A
+                    SECTION ANSWER
+                    example.com. 60 IN A 192.0.2.1
+                ENTRY_END
+            RANGE_END
+            {steps}
+            SCENARIO_END
+            "#
+        )
+    }
+
+    async fn scenario_error(steps: &str) -> String {
+        let text = with_steps(steps);
+        match run_file("errors.rpl", &text)
+            .await
+            .expect_err("scenario error")
+        {
+            ReplayError::Scenario { message, .. } => message,
+            error => panic!("unexpected error: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_steps_without_usable_queries() {
+        let cases = [
+            ("STEP 1 QUERY\n", "QUERY has no entry"),
+            (
+                "STEP 1 QUERY\nENTRY_BEGIN\nSECTION ANSWER\nexample.com. 60 IN A 192.0.2.1\nENTRY_END\n",
+                "QUERY has no question",
+            ),
+            (
+                "STEP 1 QUERY\nENTRY_BEGIN\nSECTION QUESTION\nexample.com. CH A\nENTRY_END\n",
+                "unsupported query class CH",
+            ),
+            (
+                "STEP 1 QUERY\nENTRY_BEGIN\nSECTION QUESTION\nexample.com. IN BOGUS\nENTRY_END\n",
+                "invalid query type",
+            ),
+            (
+                "STEP 1 CHECK_ANSWER\nENTRY_BEGIN\nSECTION QUESTION\nexample.com. IN A\nENTRY_END\n",
+                "CHECK_ANSWER has no prior QUERY",
+            ),
+        ];
+        for (steps, expected) in cases {
+            assert!(
+                scenario_error(steps).await.contains(expected),
+                "steps: {steps}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_a_mismatched_answer() {
+        let mut text = SCENARIO.to_owned();
+        let position = text.rfind("192.0.2.1").expect("expected answer address");
+        text.replace_range(position..position + "192.0.2.1".len(), "192.0.2.2");
+        let error = run_file("mismatch.rpl", &text)
+            .await
+            .expect_err("answer mismatch");
+        assert!(matches!(error, ReplayError::Assertion { .. }), "{error}");
+    }
+
+    #[tokio::test]
+    async fn time_passes_advances_the_scenario_clock() {
+        let report = run_file("time.rpl", &with_steps("STEP 1 TIME_PASSES ELAPSE 5\n"))
+            .await
+            .expect("run");
+        assert_eq!(report.scenarios[0].steps_run, 1);
     }
 }

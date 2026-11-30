@@ -873,6 +873,13 @@ impl IteratorResolver {
         qtype: RecordType,
         context: &WalkContext<'_>,
     ) -> Result<Message, ResolveError> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_fetch
+            && let Some(response) = hook(name, qtype)
+        {
+            return response;
+        }
+
         let sub_context = WalkContext {
             depth: context.depth + 1,
             ancestors: context.ancestors,
@@ -1382,16 +1389,293 @@ fn unix_now() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use dns_dnssec::{Security, TrustAnchor, TrustStore};
-    use dns_proto::{Algorithm, DNSKEY, DNSSECRData, Name, PublicKeyBuf, RData, Record};
+    use std::collections::{HashMap, HashSet};
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use dns_dnssec::{
+        BogusReason, DnssecError, MAX_NSEC3_ITERATIONS, Security, TrustAnchor, TrustStore, nsec_of,
+        nsec3_of,
+    };
+    use dns_proto::{
+        Algorithm, CNAME, DNSKEY, DNSSECRData, DS, DigestType, Message, MessageType, NSEC, NSEC3,
+        Name, Nsec3HashAlgorithm, OpCode, PublicKeyBuf, Query, RData, RRSIG, Record, RecordType,
+        ResponseCode, SOA, SerialNumber, SigInput, TBS,
+    };
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
 
     use super::{
-        IteratorResolver, ZONE_STATUS_TTL, ZoneCache, ZoneStatus, common_suffix, next_closer,
+        Budget, IteratorResolver, MAX_CHAIN_DEPTH, Proof, WalkContext, ZONE_STATUS_TTL, ZoneCache,
+        ZoneStatus, ancestors, combine, common_suffix, ds_probe_parent, effective_qname,
+        negative_zone, next_closer, nsec_proof, nsec3_proof, records_of, sigs_for,
+        verify_denial_signatures, verify_negative_proof, wildcard_labels, wildcard_proof,
     };
-    use crate::IteratorConfig;
+    use crate::{IteratorConfig, ResolveError, StubZone};
 
     fn n(text: &str) -> Name {
         Name::from_ascii(text).expect("name")
+    }
+
+    fn now() -> u32 {
+        u32::try_from(super::unix_now()).expect("Unix time fits in u32")
+    }
+
+    struct TestKey {
+        record: Record,
+        tag: u16,
+        pair: Ed25519KeyPair,
+    }
+
+    impl TestKey {
+        fn new(owner: &str, flags: u16) -> Self {
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).expect("key seed");
+            let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("key pair");
+            let dnskey = DNSKEY::with_flags(
+                flags,
+                PublicKeyBuf::new(pair.public_key().as_ref().to_vec(), Algorithm::ED25519),
+            );
+            let tag = dnskey.calculate_key_tag().expect("key tag");
+            Self {
+                record: Record::from_rdata(
+                    n(owner),
+                    3600,
+                    RData::DNSSEC(DNSSECRData::DNSKEY(dnskey)),
+                ),
+                tag,
+                pair,
+            }
+        }
+
+        fn sign_with(
+            &self,
+            rrset: &[Record],
+            now: u32,
+            labels: Option<u8>,
+            key_tag: Option<u16>,
+        ) -> Record {
+            let first = rrset.first().expect("RRset is not empty");
+            let input = SigInput {
+                type_covered: first.record_type(),
+                algorithm: Algorithm::ED25519,
+                num_labels: labels.unwrap_or(first.name.num_labels()),
+                original_ttl: first.ttl,
+                sig_expiration: SerialNumber::from(now + 3600),
+                sig_inception: SerialNumber::from(now - 60),
+                key_tag: key_tag.unwrap_or(self.tag),
+                signer_name: self.record.name.clone(),
+            };
+            let tbs = TBS::from_input(&first.name, first.dns_class, &input, rrset.iter())
+                .expect("canonical signed bytes");
+            let signature = self.pair.sign(tbs.as_ref());
+            Record::from_rdata(
+                first.name.clone(),
+                first.ttl,
+                RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(
+                    input,
+                    signature.as_ref().to_vec(),
+                ))),
+            )
+        }
+
+        fn sign(&self, rrset: &[Record], now: u32) -> Record {
+            self.sign_with(rrset, now, None, None)
+        }
+
+        fn ds(&self, zone: &Name) -> Record {
+            let dnskey = match &self.record.data {
+                RData::DNSSEC(DNSSECRData::DNSKEY(key)) => key,
+                _ => unreachable!("TestKey always holds a DNSKEY"),
+            };
+            let digest = dnskey
+                .to_digest(zone, DigestType::SHA256)
+                .expect("DNSKEY digest");
+            Record::from_rdata(
+                zone.clone(),
+                3600,
+                RData::DNSSEC(DNSSECRData::DS(DS::new(
+                    self.tag,
+                    Algorithm::ED25519,
+                    DigestType::SHA256,
+                    digest.as_ref().to_vec(),
+                ))),
+            )
+        }
+    }
+
+    fn signed(rrset: Vec<Record>, signer: &TestKey, now: u32) -> Message {
+        let signature = signer.sign(&rrset, now);
+        let mut answer = response_message(ResponseCode::NoError);
+        answer.answers = rrset;
+        answer.answers.push(signature);
+        answer
+    }
+
+    fn response_message(rcode: ResponseCode) -> Message {
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.metadata.response_code = rcode;
+        message
+    }
+
+    fn with_query(mut message: Message, name: &Name, qtype: RecordType) -> Message {
+        message.add_query(Query::query(name.clone(), qtype));
+        message
+    }
+
+    fn nsec(
+        owner: &Name,
+        next: &Name,
+        types: &[RecordType],
+        signer: &TestKey,
+        now: u32,
+    ) -> Vec<Record> {
+        let rrset = vec![Record::from_rdata(
+            owner.clone(),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(next.clone(), types.to_vec()))),
+        )];
+        let signature = signer.sign(&rrset, now);
+        vec![rrset.into_iter().next().expect("NSEC record"), signature]
+    }
+
+    fn nsec3_owner(zone: &Name, hash: &[u8]) -> Name {
+        n(&format!(
+            "{}.{zone}",
+            data_encoding::BASE32HEX_NOPAD
+                .encode(hash)
+                .to_ascii_lowercase()
+        ))
+    }
+
+    struct Nsec3Spec<'a> {
+        zone: &'a Name,
+        owner_hash: &'a [u8],
+        next_hash: &'a [u8],
+        types: &'a [RecordType],
+        opt_out: bool,
+        iterations: u16,
+        salt: &'a [u8],
+        signer: &'a TestKey,
+        now: u32,
+    }
+
+    fn nsec3(spec: Nsec3Spec<'_>) -> Vec<Record> {
+        let rrset = vec![Record::from_rdata(
+            nsec3_owner(spec.zone, spec.owner_hash),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC3(NSEC3::new(
+                Nsec3HashAlgorithm::SHA1,
+                spec.opt_out,
+                spec.iterations,
+                spec.salt.to_vec(),
+                spec.next_hash.to_vec(),
+                spec.types.to_vec(),
+            ))),
+        )];
+        let signature = spec.signer.sign(&rrset, spec.now);
+        vec![rrset.into_iter().next().expect("NSEC3 record"), signature]
+    }
+
+    fn soa(zone: &Name) -> Record {
+        Record::from_rdata(
+            zone.clone(),
+            300,
+            RData::SOA(SOA::new(
+                n("ns.example."),
+                n("hostmaster.example."),
+                1,
+                3600,
+                600,
+                86_400,
+                60,
+            )),
+        )
+    }
+
+    struct TestConfig {
+        responses: HashMap<(Name, RecordType), Message>,
+        errors: HashSet<(Name, RecordType)>,
+        anchors: Vec<TrustAnchor>,
+        domain_insecure: Vec<Name>,
+        stub_zones: Vec<StubZone>,
+        harden_dnssec_stripped: bool,
+        nsec3_max_iterations: u16,
+    }
+
+    impl Default for TestConfig {
+        fn default() -> Self {
+            Self {
+                responses: HashMap::new(),
+                errors: HashSet::new(),
+                anchors: Vec::new(),
+                domain_insecure: Vec::new(),
+                stub_zones: Vec::new(),
+                harden_dnssec_stripped: true,
+                nsec3_max_iterations: MAX_NSEC3_ITERATIONS,
+            }
+        }
+    }
+
+    impl TestConfig {
+        fn with_response(mut self, name: &Name, qtype: RecordType, message: Message) -> Self {
+            self.responses.insert((name.clone(), qtype), message);
+            self
+        }
+
+        fn with_error(mut self, name: &Name, qtype: RecordType) -> Self {
+            self.errors.insert((name.clone(), qtype));
+            self
+        }
+
+        fn with_anchor(mut self, anchor: TrustAnchor) -> Self {
+            self.anchors.push(anchor);
+            self
+        }
+
+        fn resolver(self) -> IteratorResolver {
+            let store = TrustStore::default();
+            for anchor in &self.anchors {
+                store.insert(anchor.clone());
+            }
+            let mut resolver = IteratorResolver::with_config(
+                IteratorConfig {
+                    trust_store: store,
+                    domain_insecure: self.domain_insecure,
+                    stub_zones: self.stub_zones,
+                    harden_dnssec_stripped: self.harden_dnssec_stripped,
+                    nsec3_max_iterations: self.nsec3_max_iterations,
+                    dnssec_validation: true,
+                    ..IteratorConfig::default()
+                },
+                None,
+            )
+            .expect("resolver");
+            let answers = self.responses;
+            let errors = self.errors;
+            resolver.test_fetch = Some(Arc::new(move |name, qtype| {
+                let key = (name.clone(), qtype);
+                if errors.contains(&key) {
+                    return Some(Err(ResolveError::Io("scripted fetch failure".to_owned())));
+                }
+                answers.get(&key).cloned().map(Ok)
+            }));
+            resolver
+        }
+    }
+
+    fn context(ancestors: &HashSet<(Name, u16)>) -> WalkContext<'_> {
+        WalkContext {
+            depth: 0,
+            ancestors,
+            deadline: Instant::now() + Duration::from_secs(10),
+            budget: Arc::new(Budget::new(64)),
+            recursion_desired: false,
+            dnssec_ok: true,
+            validating: true,
+            checking_disabled: true,
+            forward_only: false,
+        }
     }
 
     fn resolver_with_anchor(anchor: Option<&str>) -> IteratorResolver {
@@ -1529,6 +1813,1990 @@ mod tests {
         assert_eq!(
             next_closer(&n("a.example.com."), &n("example.com.")),
             Some(n("a.example.com."))
+        );
+        assert_eq!(next_closer(&n("example.com."), &n("example.com.")), None);
+    }
+
+    #[test]
+    fn ancestors_walk_from_the_name_to_the_root() {
+        assert_eq!(
+            ancestors(&n("a.b.example.com.")),
+            vec![
+                n("a.b.example.com."),
+                n("b.example.com."),
+                n("example.com."),
+                n("com."),
+                Name::root(),
+            ]
+        );
+    }
+
+    #[test]
+    fn combine_prefers_bogus_then_insecure() {
+        let bogus = Security::Bogus(BogusReason::Signature);
+        assert_eq!(
+            combine(Security::Secure, Security::Secure),
+            Security::Secure
+        );
+        assert_eq!(
+            combine(Security::Secure, Security::Insecure),
+            Security::Insecure
+        );
+        assert_eq!(
+            combine(Security::Insecure, Security::Secure),
+            Security::Insecure
+        );
+        assert_eq!(combine(Security::Secure, bogus.clone()), bogus.clone());
+        assert_eq!(combine(bogus.clone(), Security::Insecure), bogus);
+    }
+
+    #[test]
+    fn ds_probe_parent_falls_back_for_a_child_owned_denial() {
+        let child = n("child.example.com.");
+        assert_eq!(
+            ds_probe_parent(&child, n("example.com.")),
+            Some(n("example.com."))
+        );
+        assert_eq!(
+            ds_probe_parent(&child, child.clone()),
+            Some(n("example.com."))
+        );
+        assert_eq!(
+            ds_probe_parent(&child, n("other.net.")),
+            Some(n("example.com."))
+        );
+        assert_eq!(ds_probe_parent(&Name::root(), Name::root()), None);
+    }
+
+    #[test]
+    fn negative_helper_records_the_denial_zone_and_record_sets() {
+        let key = TestKey::new("example.com.", 257);
+        let owner = n("www.example.com.");
+        let answer = signed(
+            vec![Record::from_rdata(
+                owner.clone(),
+                300,
+                RData::A(Ipv4Addr::LOCALHOST.into()),
+            )],
+            &key,
+            now(),
+        );
+        let mut negative = response_message(ResponseCode::NXDomain);
+        negative.authorities = nsec(
+            &n("example.com."),
+            &n("zzz.example.com."),
+            &[RecordType::A],
+            &key,
+            now(),
+        );
+
+        assert_eq!(negative_zone(&negative), Some(n("example.com.")));
+        assert_eq!(records_of(&answer.answers, &owner, RecordType::A).len(), 1);
+        assert!(records_of(&answer.answers, &owner, RecordType::AAAA).is_empty());
+        assert!(records_of(&answer.answers, &n("other.example.com."), RecordType::A).is_empty());
+        assert_eq!(sigs_for(&answer.answers, &owner, RecordType::A).len(), 1);
+        assert!(sigs_for(&answer.answers, &owner, RecordType::AAAA).is_empty());
+    }
+
+    #[test]
+    fn effective_qname_follows_a_bounded_alias_chain() {
+        let mut message = with_query(
+            response_message(ResponseCode::NXDomain),
+            &n("a.example.com."),
+            RecordType::A,
+        );
+        for (owner, target) in [
+            ("a.example.com.", "b.example.com."),
+            ("b.example.com.", "c.example.com."),
+        ] {
+            message.add_answer(Record::from_rdata(
+                n(owner),
+                300,
+                RData::CNAME(CNAME(n(target))),
+            ));
+        }
+        assert_eq!(effective_qname(&message), Some(n("c.example.com.")));
+        assert_eq!(
+            effective_qname(&response_message(ResponseCode::NXDomain)),
+            None
+        );
+
+        let mut looped = with_query(
+            response_message(ResponseCode::NXDomain),
+            &n("step0.example.com."),
+            RecordType::A,
+        );
+        for index in 0..9 {
+            looped.add_answer(Record::from_rdata(
+                n(&format!("step{index}.example.com.")),
+                300,
+                RData::CNAME(CNAME(n(&format!("step{}.example.com.", index + 1)))),
+            ));
+        }
+        assert_eq!(effective_qname(&looped), Some(n("step8.example.com.")));
+
+        let mut plain = with_query(
+            response_message(ResponseCode::NXDomain),
+            &n("www.example.com."),
+            RecordType::A,
+        );
+        plain.add_answer(Record::from_rdata(
+            n("www.example.com."),
+            300,
+            RData::A(Ipv4Addr::LOCALHOST.into()),
+        ));
+        assert_eq!(effective_qname(&plain), Some(n("www.example.com.")));
+    }
+
+    #[test]
+    fn wildcard_helpers_detect_signatures_with_fewer_labels() {
+        let key = TestKey::new("example.com.", 257);
+        let rrset = vec![Record::from_rdata(
+            n("www.example.com."),
+            300,
+            RData::A(Ipv4Addr::LOCALHOST.into()),
+        )];
+        let signature = key.sign_with(&rrset, now(), Some(2), None);
+        let authorities = nsec(
+            &n("example.com."),
+            &n("z.example.com."),
+            &[RecordType::A],
+            &key,
+            now(),
+        );
+
+        assert_eq!(
+            wildcard_labels(&rrset, std::slice::from_ref(&signature)),
+            Some(2)
+        );
+        assert_eq!(wildcard_labels(&rrset, &[]), None);
+        assert!(
+            wildcard_proof(
+                &n("www.example.com."),
+                std::slice::from_ref(&signature),
+                &authorities,
+                MAX_NSEC3_ITERATIONS
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            wildcard_proof(
+                &n("www.example.com."),
+                std::slice::from_ref(&signature),
+                &[],
+                MAX_NSEC3_ITERATIONS
+            ),
+            Err(DnssecError::DenialOfExistence)
+        ));
+    }
+
+    #[test]
+    fn nsec_proof_covers_nodata_and_wildcard_denial() {
+        let key = TestKey::new("example.com.", 257);
+        let records = nsec(
+            &n("www.example.com."),
+            &n("zzz.example.com."),
+            &[RecordType::A],
+            &key,
+            now(),
+        );
+        let nsecs: Vec<_> = records
+            .iter()
+            .filter_map(|record| nsec_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec_proof(
+                &nsecs,
+                &n("www.example.com."),
+                RecordType::AAAA,
+                ResponseCode::NoError
+            ),
+            Ok(Proof::Secure)
+        );
+        assert_eq!(
+            nsec_proof(
+                &nsecs,
+                &n("www.example.com."),
+                RecordType::A,
+                ResponseCode::NoError
+            ),
+            Err(DnssecError::DenialOfExistence)
+        );
+
+        let delegation = nsec(
+            &n("child.example.com."),
+            &n("zzz.example.com."),
+            &[RecordType::NS],
+            &key,
+            now(),
+        );
+        let delegations: Vec<_> = delegation
+            .iter()
+            .filter_map(|record| nsec_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec_proof(
+                &delegations,
+                &n("child.example.com."),
+                RecordType::DS,
+                ResponseCode::NoError
+            ),
+            Ok(Proof::Insecure)
+        );
+
+        let wildcard = nsec(
+            &n("example.com."),
+            &n("z.example.com."),
+            &[RecordType::A],
+            &key,
+            now(),
+        );
+        let wildcards: Vec<_> = wildcard
+            .iter()
+            .filter_map(|record| nsec_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec_proof(
+                &wildcards,
+                &n("a.b.example.com."),
+                RecordType::A,
+                ResponseCode::NXDomain
+            ),
+            Ok(Proof::Secure)
+        );
+    }
+
+    #[test]
+    fn nsec3_proof_handles_nodata_optout_and_iteration_limits() {
+        let key = TestKey::new("example.com.", 257);
+        let zone = n("example.com.");
+        let qname = n("www.example.com.");
+        let hash = dns_dnssec::nsec3_hash(&qname, 0, &[], MAX_NSEC3_ITERATIONS).expect("hash");
+        let records = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &hash,
+            next_hash: &hash,
+            types: &[RecordType::A, RecordType::RRSIG, RecordType::NSEC3],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        });
+        let nsec3s: Vec<_> = records
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec3_proof(
+                &nsec3s,
+                &qname,
+                RecordType::AAAA,
+                ResponseCode::NoError,
+                MAX_NSEC3_ITERATIONS
+            ),
+            Ok(Proof::Secure)
+        );
+
+        let opt_out = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &[0; 20],
+            next_hash: &[0xff; 20],
+            types: &[RecordType::NS],
+            opt_out: true,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        });
+        let opt_out_records: Vec<_> = opt_out
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec3_proof(
+                &opt_out_records,
+                &n("child.example.com."),
+                RecordType::DS,
+                ResponseCode::NoError,
+                MAX_NSEC3_ITERATIONS
+            ),
+            Ok(Proof::Insecure)
+        );
+
+        let excessive = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &hash,
+            next_hash: &hash,
+            types: &[RecordType::A],
+            opt_out: false,
+            iterations: MAX_NSEC3_ITERATIONS + 1,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        });
+        let excessive_records: Vec<_> = excessive
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec3_proof(
+                &excessive_records,
+                &qname,
+                RecordType::AAAA,
+                ResponseCode::NoError,
+                MAX_NSEC3_ITERATIONS
+            ),
+            Err(DnssecError::IterationLimit)
+        );
+    }
+
+    #[test]
+    fn nsec3_proof_uses_wildcard_coverage_for_nxdomain() {
+        let key = TestKey::new("example.com.", 257);
+        let zone = n("example.com.");
+        let closest_hash =
+            dns_dnssec::nsec3_hash(&zone, 0, &[], MAX_NSEC3_ITERATIONS).expect("closest hash");
+        let mut records = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &closest_hash,
+            next_hash: &closest_hash,
+            types: &[RecordType::A],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        });
+        records.extend(nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &[0; 20],
+            next_hash: &[0xff; 20],
+            types: &[RecordType::NS],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        }));
+        let nsec3s: Vec<_> = records
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec3_proof(
+                &nsec3s,
+                &n("www.example.com."),
+                RecordType::A,
+                ResponseCode::NXDomain,
+                MAX_NSEC3_ITERATIONS
+            ),
+            Ok(Proof::Secure)
+        );
+
+        let mut opt_out_records = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &closest_hash,
+            next_hash: &closest_hash,
+            types: &[RecordType::A],
+            opt_out: true,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        });
+        opt_out_records.extend(nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &[0; 20],
+            next_hash: &[0xff; 20],
+            types: &[RecordType::NS],
+            opt_out: true,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        }));
+        let opt_out: Vec<_> = opt_out_records
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec3_proof(
+                &opt_out,
+                &n("www.example.com."),
+                RecordType::A,
+                ResponseCode::NXDomain,
+                MAX_NSEC3_ITERATIONS
+            ),
+            Ok(Proof::Insecure)
+        );
+    }
+
+    #[test]
+    fn denial_signatures_are_required_for_every_proof_rrset() {
+        let key = TestKey::new("example.com.", 257);
+        let owner = n("example.com.");
+        let record = Record::from_rdata(
+            owner.clone(),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                n("z.example.com."),
+                [RecordType::A],
+            ))),
+        );
+        let nsecs: Vec<_> = std::slice::from_ref(&record)
+            .iter()
+            .filter_map(|candidate| nsec_of(candidate).map(|data| (candidate, data)))
+            .collect();
+        assert_eq!(
+            verify_denial_signatures(
+                std::slice::from_ref(&record),
+                &nsecs,
+                &[],
+                &[],
+                u64::from(now())
+            ),
+            Err(DnssecError::MissingSignature)
+        );
+
+        let signed = nsec(&owner, &n("z.example.com."), &[RecordType::A], &key, now());
+        let signed_nsecs: Vec<_> = signed
+            .iter()
+            .filter_map(|candidate| nsec_of(candidate).map(|data| (candidate, data)))
+            .collect();
+        assert_eq!(
+            verify_denial_signatures(
+                &signed,
+                &signed_nsecs,
+                &[],
+                std::slice::from_ref(&key.record),
+                u64::from(now())
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn verify_negative_proof_rejects_missing_and_invalid_denials() {
+        let key = TestKey::new("example.com.", 257);
+        let mut message = response_message(ResponseCode::NXDomain);
+        assert_eq!(
+            verify_negative_proof(
+                &message,
+                &n("www.example.com."),
+                RecordType::A,
+                std::slice::from_ref(&key.record),
+                u64::from(now()),
+                MAX_NSEC3_ITERATIONS
+            ),
+            Err(DnssecError::DenialOfExistence)
+        );
+
+        let unsigned = Record::from_rdata(
+            n("example.com."),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                n("z.example.com."),
+                [RecordType::A],
+            ))),
+        );
+        message.add_authority(unsigned);
+        assert_eq!(
+            verify_negative_proof(
+                &message,
+                &n("www.example.com."),
+                RecordType::A,
+                std::slice::from_ref(&key.record),
+                u64::from(now()),
+                MAX_NSEC3_ITERATIONS
+            ),
+            Err(DnssecError::MissingSignature)
+        );
+
+        let mut signed = response_message(ResponseCode::NoError);
+        for record in nsec(
+            &n("www.example.com."),
+            &n("zzz.example.com."),
+            &[RecordType::A],
+            &key,
+            now(),
+        ) {
+            signed.add_authority(record);
+        }
+        assert_eq!(
+            verify_negative_proof(
+                &signed,
+                &n("www.example.com."),
+                RecordType::AAAA,
+                std::slice::from_ref(&key.record),
+                u64::from(now()),
+                MAX_NSEC3_ITERATIONS
+            ),
+            Ok(Proof::Secure)
+        );
+    }
+
+    #[tokio::test]
+    async fn zone_status_is_secure_from_key_and_ds_anchors() {
+        let zone = n("example.com.");
+        let key = TestKey::new("example.com.", 257);
+        let response = signed(vec![key.record.clone()], &key, now());
+
+        let from_key = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                zone.clone(),
+                vec![key.record.clone()],
+            ))
+            .with_response(&zone, RecordType::DNSKEY, response.clone())
+            .resolver();
+        let from_ds = TestConfig::default()
+            .with_anchor(TrustAnchor::from_ds(zone.clone(), vec![key.ds(&zone)]))
+            .with_response(&zone, RecordType::DNSKEY, response)
+            .resolver();
+
+        for resolver in [from_key, from_ds] {
+            let status = resolver
+                .zone_status(zone.clone(), context(&HashSet::new()), 0)
+                .await;
+            assert_eq!(status.security, Security::Secure);
+            assert_eq!(status.keys.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn status_from_anchor_rejects_missing_untrusted_and_unavailable_keys() {
+        let zone = n("example.com.");
+        let key = TestKey::new("example.com.", 257);
+        let response = signed(vec![key.record.clone()], &key, now());
+
+        let empty = TrustAnchor {
+            name: zone.clone(),
+            keys: Vec::new(),
+            ds: Vec::new(),
+        };
+        let resolver = TestConfig::default()
+            .with_anchor(empty)
+            .with_response(&zone, RecordType::DNSKEY, response.clone())
+            .resolver();
+        let status = resolver
+            .zone_status(zone.clone(), context(&HashSet::new()), 0)
+            .await;
+        assert_eq!(status.security, Security::Bogus(BogusReason::MissingKey));
+
+        let other = TestKey::new("example.com.", 257);
+        let resolver = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                zone.clone(),
+                vec![other.record.clone()],
+            ))
+            .with_response(&zone, RecordType::DNSKEY, response)
+            .resolver();
+        let status = resolver
+            .zone_status(zone.clone(), context(&HashSet::new()), 0)
+            .await;
+        assert!(matches!(status.security, Security::Bogus(_)));
+
+        let resolver = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                zone.clone(),
+                vec![key.record.clone()],
+            ))
+            .with_error(&zone, RecordType::DNSKEY)
+            .resolver();
+        let status = resolver
+            .zone_status(zone, context(&HashSet::new()), 0)
+            .await;
+        assert_eq!(status.security, Security::Bogus(BogusReason::MissingKey));
+    }
+
+    #[tokio::test]
+    async fn zone_status_follows_a_signed_ds_chain_to_the_child_keys() {
+        let parent = n("example.com.");
+        let child = n("child.example.com.");
+        let parent_key = TestKey::new("example.com.", 257);
+        let child_key = TestKey::new("child.example.com.", 257);
+        let timestamp = now();
+        let child_ds = signed(vec![child_key.ds(&child)], &parent_key, timestamp);
+
+        let resolver = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                parent.clone(),
+                vec![parent_key.record.clone()],
+            ))
+            .with_response(
+                &parent,
+                RecordType::DNSKEY,
+                signed(vec![parent_key.record.clone()], &parent_key, timestamp),
+            )
+            .with_response(&child, RecordType::DS, child_ds)
+            .with_response(
+                &child,
+                RecordType::DNSKEY,
+                signed(vec![child_key.record.clone()], &child_key, timestamp),
+            )
+            .resolver();
+
+        let status = resolver
+            .zone_status(child, context(&HashSet::new()), 0)
+            .await;
+        assert_eq!(status.security, Security::Secure);
+        assert_eq!(status.keys, vec![child_key.record.clone()]);
+    }
+
+    #[tokio::test]
+    async fn zone_status_rejects_malformed_and_unsigned_ds_sets() {
+        let child = n("child.example.com.");
+        let child_key = TestKey::new("child.example.com.", 257);
+        let timestamp = now();
+
+        let circular = signed(vec![child_key.ds(&child)], &child_key, timestamp);
+        let resolver = TestConfig::default()
+            .with_response(&child, RecordType::DS, circular)
+            .resolver();
+        let status = resolver
+            .zone_status(child.clone(), context(&HashSet::new()), 0)
+            .await;
+        assert_eq!(status.security, Security::Bogus(BogusReason::Malformed));
+
+        let mut unsigned = response_message(ResponseCode::NoError);
+        unsigned.answers.push(child_key.ds(&child));
+        let resolver = TestConfig::default()
+            .with_response(&child, RecordType::DS, unsigned)
+            .resolver();
+        let status = resolver
+            .zone_status(child, context(&HashSet::new()), 0)
+            .await;
+        assert_eq!(
+            status.security,
+            Security::Bogus(BogusReason::MissingSignature)
+        );
+    }
+
+    #[tokio::test]
+    async fn zone_status_fails_closed_when_child_keys_are_unavailable() {
+        let parent = n("example.com.");
+        let child = n("child.example.com.");
+        let parent_key = TestKey::new("example.com.", 257);
+        let child_key = TestKey::new("child.example.com.", 257);
+        let timestamp = now();
+        let resolver = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                parent.clone(),
+                vec![parent_key.record.clone()],
+            ))
+            .with_response(
+                &parent,
+                RecordType::DNSKEY,
+                signed(vec![parent_key.record.clone()], &parent_key, timestamp),
+            )
+            .with_response(
+                &child,
+                RecordType::DS,
+                signed(vec![child_key.ds(&child)], &parent_key, timestamp),
+            )
+            .with_error(&child, RecordType::DNSKEY)
+            .resolver();
+
+        let status = resolver
+            .zone_status(child, context(&HashSet::new()), 0)
+            .await;
+        assert_eq!(status.security, Security::Bogus(BogusReason::MissingKey));
+    }
+
+    #[tokio::test]
+    async fn zone_status_distinguishes_unsigned_and_malformed_ds_denials() {
+        let parent = n("example.com.");
+        let child = n("child.example.com.");
+        let parent_key = TestKey::new("example.com.", 257);
+        let timestamp = now();
+        let parent_dnskey = signed(vec![parent_key.record.clone()], &parent_key, timestamp);
+
+        for (types, expected) in [
+            (vec![RecordType::NS], Security::Insecure),
+            (vec![RecordType::A], Security::Bogus(BogusReason::Malformed)),
+        ] {
+            let mut denial = response_message(ResponseCode::NoError);
+            denial.authorities = nsec(
+                &child,
+                &n("zzz.example.com."),
+                &types,
+                &parent_key,
+                timestamp,
+            );
+            let resolver = TestConfig::default()
+                .with_anchor(TrustAnchor::from_keys(
+                    parent.clone(),
+                    vec![parent_key.record.clone()],
+                ))
+                .with_response(&parent, RecordType::DNSKEY, parent_dnskey.clone())
+                .with_response(&child, RecordType::DS, denial)
+                .resolver();
+
+            let status = resolver
+                .zone_status(child.clone(), context(&HashSet::new()), 0)
+                .await;
+            assert_eq!(status.security, expected, "types: {types:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn zone_status_caps_chain_depth_and_honours_stub_zones() {
+        let zone = n("example.com.");
+        let resolver = TestConfig::default().resolver();
+        let status = resolver
+            .zone_status(zone.clone(), context(&HashSet::new()), MAX_CHAIN_DEPTH + 1)
+            .await;
+        assert_eq!(status.security, Security::Bogus(BogusReason::Malformed));
+
+        let stub = StubZone {
+            zone: zone.clone(),
+            servers: Vec::new(),
+            stub_first: false,
+            prime: false,
+            no_cache: false,
+        };
+        let resolver = TestConfig {
+            stub_zones: vec![stub],
+            ..TestConfig::default()
+        }
+        .resolver();
+        let status = resolver
+            .zone_status(zone, context(&HashSet::new()), 0)
+            .await;
+        assert_eq!(status.security, Security::Insecure);
+    }
+
+    #[tokio::test]
+    async fn zone_is_signed_uses_delegation_proofs_aliases_and_caches() {
+        let parent = n("example.com.");
+        let child = n("child.example.com.");
+        let alias = n("alias.example.com.");
+        let parent_key = TestKey::new("example.com.", 257);
+        let child_key = TestKey::new("child.example.com.", 257);
+        let timestamp = now();
+        let parent_dnskey = signed(vec![parent_key.record.clone()], &parent_key, timestamp);
+        let anchor = TrustAnchor::from_keys(parent.clone(), vec![parent_key.record.clone()]);
+
+        let signed_ds = TestConfig::default()
+            .with_anchor(anchor.clone())
+            .with_response(&parent, RecordType::DNSKEY, parent_dnskey.clone())
+            .with_response(
+                &child,
+                RecordType::DS,
+                signed(vec![child_key.ds(&child)], &parent_key, timestamp),
+            )
+            .resolver();
+        let security = signed_ds
+            .zone_is_signed(&child, context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Secure);
+
+        let mut unsigned_ds = response_message(ResponseCode::NoError);
+        unsigned_ds.answers.push(child_key.ds(&child));
+        let unsigned = TestConfig::default()
+            .with_response(&child, RecordType::DS, unsigned_ds)
+            .resolver();
+        let security = unsigned
+            .zone_is_signed(&child, context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Insecure);
+
+        let mut alias_response = response_message(ResponseCode::NoError);
+        alias_response.answers.push(Record::from_rdata(
+            alias.clone(),
+            300,
+            RData::CNAME(CNAME(n("target.example.com."))),
+        ));
+        let com = n("com.");
+        let com_key = TestKey::new("com.", 257);
+        let mut parent_denial = response_message(ResponseCode::NoError);
+        parent_denial.authorities = nsec(
+            &parent,
+            &n("zzz.example.com."),
+            &[RecordType::A],
+            &com_key,
+            timestamp,
+        );
+        let aliases = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                com.clone(),
+                vec![com_key.record.clone()],
+            ))
+            .with_response(
+                &com,
+                RecordType::DNSKEY,
+                signed(vec![com_key.record.clone()], &com_key, timestamp),
+            )
+            .with_response(&alias, RecordType::DS, alias_response)
+            .with_response(&parent, RecordType::DS, parent_denial)
+            .resolver();
+        let security = aliases
+            .zone_is_signed(&alias, context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Secure);
+
+        let mut unavailable = TestConfig::default();
+        unavailable.errors.insert((alias.clone(), RecordType::DS));
+        unavailable.errors.insert((parent.clone(), RecordType::DS));
+        unavailable.errors.insert((Name::root(), RecordType::DS));
+        let security = unavailable
+            .resolver()
+            .zone_is_signed(&alias, context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Bogus(BogusReason::MissingKey));
+
+        let excluded = TestConfig {
+            domain_insecure: vec![alias.clone()],
+            ..TestConfig::default()
+        };
+        let security = excluded
+            .resolver()
+            .zone_is_signed(&alias, context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Insecure);
+
+        let cached = TestConfig::default().resolver();
+        cached.zones.lock().expect("zone cache").insert_signed(
+            &alias,
+            Security::Secure,
+            ZONE_STATUS_TTL,
+        );
+        let security = cached
+            .zone_is_signed(&alias, context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Secure);
+    }
+
+    #[tokio::test]
+    async fn probe_dnskey_authenticates_keys_and_identifies_revoked_keys() {
+        let zone = n("example.com.");
+        let timestamp = now();
+        let key = TestKey::new("example.com.", 257);
+        let revoked = TestKey::new("example.com.", 257 | 128);
+        let keys = vec![key.record.clone(), revoked.record.clone()];
+        let mut response = response_message(ResponseCode::NoError);
+        response.answers = keys.clone();
+        response.answers.push(key.sign(&keys, timestamp));
+        response.answers.push(revoked.sign(&keys, timestamp));
+
+        let resolver = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                zone.clone(),
+                vec![key.record.clone()],
+            ))
+            .with_response(&zone, RecordType::DNSKEY, response)
+            .resolver();
+
+        let probed = resolver
+            .probe_dnskey(&zone)
+            .await
+            .expect("authenticated keys");
+        assert_eq!(probed.keys.len(), 2);
+        assert_eq!(probed.revoked.len(), 1);
+        assert_eq!(probed.revoked[0].name, zone);
+    }
+
+    #[tokio::test]
+    async fn probe_dnskey_rejects_bad_responses_and_missing_anchors() {
+        let zone = n("example.com.");
+        let key = TestKey::new("example.com.", 257);
+        let signed_response = signed(vec![key.record.clone()], &key, now());
+
+        let failed = response_message(ResponseCode::ServFail);
+        let resolver = TestConfig::default()
+            .with_response(&zone, RecordType::DNSKEY, failed)
+            .resolver();
+        assert!(resolver.probe_dnskey(&zone).await.is_err());
+
+        let mut unsigned = response_message(ResponseCode::NoError);
+        unsigned.answers.push(key.record.clone());
+        let resolver = TestConfig::default()
+            .with_response(&zone, RecordType::DNSKEY, unsigned)
+            .resolver();
+        assert!(resolver.probe_dnskey(&zone).await.is_err());
+
+        let resolver = TestConfig::default()
+            .with_response(&zone, RecordType::DNSKEY, signed_response.clone())
+            .resolver();
+        assert!(resolver.probe_dnskey(&zone).await.is_err());
+
+        let other = TestKey::new("example.com.", 257);
+        let resolver = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                zone.clone(),
+                vec![other.record.clone()],
+            ))
+            .with_response(&zone, RecordType::DNSKEY, signed_response)
+            .resolver();
+        assert!(resolver.probe_dnskey(&zone).await.is_err());
+
+        let empty = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                zone.clone(),
+                vec![key.record.clone()],
+            ))
+            .with_response(
+                &zone,
+                RecordType::DNSKEY,
+                response_message(ResponseCode::NoError),
+            )
+            .resolver();
+        assert!(empty.probe_dnskey(&zone).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn validate_positive_checks_signatures_and_stripping_policy() {
+        let zone = n("example.com.");
+        let owner = zone.clone();
+        let key = TestKey::new("example.com.", 257);
+        let other = TestKey::new("example.com.", 257);
+        let timestamp = now();
+        let rrset = vec![Record::from_rdata(
+            owner.clone(),
+            300,
+            RData::A(Ipv4Addr::LOCALHOST.into()),
+        )];
+        let origins = HashMap::from([(owner.clone(), zone.clone())]);
+        let dnskey = signed(vec![key.record.clone()], &key, timestamp);
+
+        let mut valid = response_message(ResponseCode::NoError);
+        valid.answers = rrset.clone();
+        valid.answers.push(key.sign(&rrset, timestamp));
+        let resolver = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                zone.clone(),
+                vec![key.record.clone()],
+            ))
+            .with_response(&zone, RecordType::DNSKEY, dnskey.clone())
+            .resolver();
+        let security = resolver
+            .validate_positive(&valid, &origins, context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Secure);
+
+        let mut invalid = response_message(ResponseCode::NoError);
+        invalid.answers = rrset.clone();
+        invalid.answers.push(other.sign(&rrset, timestamp));
+        let resolver = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                zone.clone(),
+                vec![key.record.clone()],
+            ))
+            .with_response(&zone, RecordType::DNSKEY, dnskey.clone())
+            .resolver();
+        let security = resolver
+            .validate_positive(&invalid, &origins, context(&HashSet::new()))
+            .await;
+        assert!(matches!(security, Security::Bogus(_)));
+
+        let mut stripped = response_message(ResponseCode::NoError);
+        stripped.answers = rrset.clone();
+        for harden in [true, false] {
+            let resolver = TestConfig {
+                harden_dnssec_stripped: harden,
+                ..TestConfig::default()
+            }
+            .with_anchor(TrustAnchor::from_keys(
+                zone.clone(),
+                vec![key.record.clone()],
+            ))
+            .with_response(&zone, RecordType::DNSKEY, dnskey.clone())
+            .resolver();
+            let security = resolver
+                .validate_positive(&stripped, &origins, context(&HashSet::new()))
+                .await;
+            let expected = if harden {
+                Security::Bogus(BogusReason::MissingSignature)
+            } else {
+                Security::Insecure
+            };
+            assert_eq!(security, expected);
+        }
+
+        let resolver = TestConfig {
+            domain_insecure: vec![owner],
+            ..TestConfig::default()
+        }
+        .resolver();
+        let security = resolver
+            .validate_positive(&stripped, &origins, context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Insecure);
+    }
+
+    #[tokio::test]
+    async fn validate_negative_checks_domain_bailiwick_and_denial_proofs() {
+        let zone = n("example.com.");
+        let qname = n("www.example.com.");
+        let key = TestKey::new("example.com.", 257);
+        let timestamp = now();
+        let anchor = TrustAnchor::from_keys(zone.clone(), vec![key.record.clone()]);
+        let dnskey = signed(vec![key.record.clone()], &key, timestamp);
+
+        let mut valid = with_query(
+            response_message(ResponseCode::NoError),
+            &qname,
+            RecordType::AAAA,
+        );
+        valid.authorities = nsec(
+            &qname,
+            &n("zzz.example.com."),
+            &[RecordType::A],
+            &key,
+            timestamp,
+        );
+        let resolver = TestConfig::default()
+            .with_anchor(anchor.clone())
+            .with_response(&zone, RecordType::DNSKEY, dnskey.clone())
+            .resolver();
+        let security = resolver
+            .validate_negative(&valid, RecordType::AAAA, context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Secure);
+
+        let resolver = TestConfig {
+            domain_insecure: vec![qname.clone()],
+            ..TestConfig::default()
+        }
+        .resolver();
+        let security = resolver
+            .validate_negative(&valid, RecordType::AAAA, context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Insecure);
+
+        let resolver = TestConfig::default().resolver();
+        let security = resolver
+            .validate_negative(
+                &response_message(ResponseCode::NXDomain),
+                RecordType::A,
+                context(&HashSet::new()),
+            )
+            .await;
+        assert_eq!(security, Security::Insecure);
+
+        let mut foreign = with_query(
+            response_message(ResponseCode::NXDomain),
+            &n("www.other.net."),
+            RecordType::A,
+        );
+        foreign.authorities = nsec(
+            &zone,
+            &n("zzz.example.com."),
+            &[RecordType::A],
+            &key,
+            timestamp,
+        );
+        let resolver = TestConfig::default()
+            .with_anchor(anchor.clone())
+            .with_response(&zone, RecordType::DNSKEY, dnskey.clone())
+            .resolver();
+        let security = resolver
+            .validate_negative(&foreign, RecordType::A, context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Insecure);
+
+        let mut bogus = with_query(
+            response_message(ResponseCode::NXDomain),
+            &qname,
+            RecordType::A,
+        );
+        bogus.authorities = nsec(
+            &n("a.example.com."),
+            &n("z.example.com."),
+            &[RecordType::A],
+            &key,
+            timestamp,
+        );
+        let resolver = TestConfig::default()
+            .with_anchor(anchor)
+            .with_response(&zone, RecordType::DNSKEY, dnskey)
+            .resolver();
+        let security = resolver
+            .validate_negative(&bogus, RecordType::A, context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Bogus(BogusReason::DenialOfExistence));
+    }
+
+    #[tokio::test]
+    async fn validate_message_dispatches_errors_denials_and_answers() {
+        let zone = n("example.com.");
+        let qname = n("www.example.com.");
+        let key = TestKey::new("example.com.", 257);
+        let timestamp = now();
+        let anchor = TrustAnchor::from_keys(zone.clone(), vec![key.record.clone()]);
+        let dnskey = signed(vec![key.record.clone()], &key, timestamp);
+        let origins = HashMap::new();
+
+        let resolver = TestConfig::default().resolver();
+        let security = resolver
+            .validate_message(
+                &response_message(ResponseCode::ServFail),
+                RecordType::A,
+                &origins,
+                &context(&HashSet::new()),
+            )
+            .await;
+        assert_eq!(security, Security::Insecure);
+
+        let mut denial = with_query(
+            response_message(ResponseCode::NXDomain),
+            &qname,
+            RecordType::A,
+        );
+        denial.authorities = nsec(
+            &zone,
+            &n("z.example.com."),
+            &[RecordType::NS],
+            &key,
+            timestamp,
+        );
+        denial.authorities.push(soa(&zone));
+        let resolver = TestConfig::default()
+            .with_anchor(anchor.clone())
+            .with_response(&zone, RecordType::DNSKEY, dnskey.clone())
+            .resolver();
+        let security = resolver
+            .validate_message(&denial, RecordType::A, &origins, &context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Secure);
+
+        let mut chained = with_query(
+            response_message(ResponseCode::NXDomain),
+            &qname,
+            RecordType::A,
+        );
+        chained.answers.push(Record::from_rdata(
+            qname.clone(),
+            300,
+            RData::CNAME(CNAME(n("target.example.com."))),
+        ));
+        chained.authorities.push(soa(&zone));
+        let excluded = TestConfig {
+            domain_insecure: vec![qname.clone(), n("target.example.com.")],
+            ..TestConfig::default()
+        };
+        let security = excluded
+            .resolver()
+            .validate_message(&chained, RecordType::A, &origins, &context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Insecure);
+
+        let rrset = vec![Record::from_rdata(
+            qname.clone(),
+            300,
+            RData::A(Ipv4Addr::LOCALHOST.into()),
+        )];
+        let mut answer = response_message(ResponseCode::NoError);
+        answer.answers = rrset.clone();
+        answer.answers.push(key.sign(&rrset, timestamp));
+        let origins = HashMap::from([(qname, zone.clone())]);
+        let resolver = TestConfig::default()
+            .with_anchor(anchor)
+            .with_response(&zone, RecordType::DNSKEY, dnskey)
+            .resolver();
+        let security = resolver
+            .validate_message(&answer, RecordType::A, &origins, &context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Secure);
+    }
+
+    #[test]
+    fn zone_cache_expires_entries_and_sweeps_old_entries() {
+        use super::{CachedZone, ZONE_CACHE_SWEEP_INTERVAL, ZONE_STATUS_CACHE_ENTRIES};
+
+        let mut cache = ZoneCache::default();
+        let zone = n("example.com.");
+        cache.entries.insert(
+            zone.clone(),
+            CachedZone {
+                value: ZoneStatus::insecure(),
+                expires: Instant::now() - Duration::from_secs(1),
+            },
+        );
+        assert!(cache.get(&zone).is_none());
+        assert!(cache.entries.is_empty());
+
+        let signed = n("www.example.com.");
+        cache.signed.insert(
+            signed.clone(),
+            CachedZone {
+                value: Security::Secure,
+                expires: Instant::now() - Duration::from_secs(1),
+            },
+        );
+        assert_eq!(cache.get_signed(&signed), None);
+        assert!(cache.signed.is_empty());
+
+        let mut cache = ZoneCache::default();
+        for index in 0..ZONE_STATUS_CACHE_ENTRIES {
+            let expires = if index % 2 == 0 {
+                Instant::now() - Duration::from_secs(1)
+            } else {
+                Instant::now() + Duration::from_secs(3600)
+            };
+            cache.entries.insert(
+                n(&format!("zone{index}.example.com.")),
+                CachedZone {
+                    value: ZoneStatus::insecure(),
+                    expires,
+                },
+            );
+        }
+        cache.last_sweep = Instant::now() - ZONE_CACHE_SWEEP_INTERVAL - Duration::from_secs(1);
+        cache.insert(
+            &n("new.example.com."),
+            ZoneStatus::insecure(),
+            ZONE_STATUS_TTL,
+        );
+        assert!(cache.entries.contains_key(&n("new.example.com.")));
+        assert!(cache.entries.len() < ZONE_STATUS_CACHE_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn zone_is_signed_rejects_a_ds_rrset_signed_by_its_child() {
+        let child = n("child.example.com.");
+        let key = TestKey::new("child.example.com.", 257);
+        let ds = key.ds(&child);
+        let mut response = response_message(ResponseCode::NoError);
+        response.answers.push(ds.clone());
+        response
+            .answers
+            .push(key.sign(std::slice::from_ref(&ds), now()));
+        let resolver = TestConfig::default()
+            .with_response(&child, RecordType::DS, response)
+            .resolver();
+        let ancestors = HashSet::new();
+
+        assert_eq!(
+            resolver.zone_is_signed(&child, context(&ancestors)).await,
+            Security::Bogus(BogusReason::Malformed)
+        );
+    }
+
+    #[test]
+    fn denial_signature_verification_skips_duplicate_proof_rrsets() {
+        let key = TestKey::new("example.com.", 257);
+        let owner = n("example.com.");
+        let nsec_records = nsec(&owner, &n("z.example.com."), &[RecordType::A], &key, now());
+        let nsecs: Vec<_> = nsec_records
+            .iter()
+            .filter_map(|record| nsec_of(record).map(|data| (record, data)))
+            .collect();
+        let duplicates = vec![nsecs[0], nsecs[0]];
+        let duplicate_rrset = vec![nsecs[0].0.clone(), nsecs[0].0.clone()];
+        let duplicate_signature = key.sign(&duplicate_rrset, now());
+        assert_eq!(
+            verify_denial_signatures(
+                std::slice::from_ref(&duplicate_signature),
+                &duplicates,
+                &[],
+                std::slice::from_ref(&key.record),
+                u64::from(now()),
+            ),
+            Ok(())
+        );
+
+        let nsec3_records = nsec3(Nsec3Spec {
+            zone: &owner,
+            owner_hash: &[1; 20],
+            next_hash: &[2; 20],
+            types: &[RecordType::A],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        });
+        let nsec3s: Vec<_> = nsec3_records
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        let nsec3_duplicates = vec![nsec3s[0], nsec3s[0]];
+        let duplicate_nsec3_rrset = vec![nsec3s[0].0.clone(), nsec3s[0].0.clone()];
+        let duplicate_nsec3_signature = key.sign(&duplicate_nsec3_rrset, now());
+        assert_eq!(
+            verify_denial_signatures(
+                &[],
+                &[],
+                &nsec3_duplicates,
+                std::slice::from_ref(&key.record),
+                u64::from(now()),
+            ),
+            Err(DnssecError::MissingSignature)
+        );
+        assert_eq!(
+            verify_denial_signatures(
+                std::slice::from_ref(&duplicate_nsec3_signature),
+                &[],
+                &nsec3_duplicates,
+                std::slice::from_ref(&key.record),
+                u64::from(now()),
+            ),
+            Ok(())
+        );
+
+        let unsigned = nsec3_records[0].clone();
+        let unsigned_nsec3s: Vec<_> = std::slice::from_ref(&unsigned)
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            verify_denial_signatures(
+                std::slice::from_ref(&unsigned),
+                &[],
+                &unsigned_nsec3s,
+                std::slice::from_ref(&key.record),
+                u64::from(now()),
+            ),
+            Err(DnssecError::MissingSignature)
+        );
+    }
+
+    #[test]
+    fn nsec3_proof_rejects_nodata_mismatches_and_wildcard_gaps() {
+        let key = TestKey::new("example.com.", 257);
+        let zone = n("example.com.");
+        let qname = n("www.example.com.");
+        let timestamp = now();
+        let hash = |name: &Name| {
+            dns_dnssec::nsec3_hash(name, 0, &[], MAX_NSEC3_ITERATIONS).expect("NSEC3 hash")
+        };
+
+        let exact = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &hash(&qname),
+            next_hash: &hash(&qname),
+            types: &[RecordType::A, RecordType::RRSIG, RecordType::NSEC3],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: timestamp,
+        });
+        let exact_records: Vec<_> = exact
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec3_proof(
+                &exact_records,
+                &qname,
+                RecordType::A,
+                ResponseCode::NoError,
+                MAX_NSEC3_ITERATIONS,
+            ),
+            Err(DnssecError::DenialOfExistence)
+        );
+
+        let unsigned_delegation = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &hash(&qname),
+            next_hash: &hash(&qname),
+            types: &[RecordType::NS, RecordType::RRSIG, RecordType::NSEC3],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: timestamp,
+        });
+        let delegation_records: Vec<_> = unsigned_delegation
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec3_proof(
+                &delegation_records,
+                &qname,
+                RecordType::DS,
+                ResponseCode::NoError,
+                MAX_NSEC3_ITERATIONS,
+            ),
+            Ok(Proof::Insecure)
+        );
+
+        let unrelated = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &[0x10; 20],
+            next_hash: &[0x20; 20],
+            types: &[RecordType::A],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: timestamp,
+        });
+        let unrelated_records: Vec<_> = unrelated
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec3_proof(
+                &unrelated_records,
+                &qname,
+                RecordType::A,
+                ResponseCode::NXDomain,
+                MAX_NSEC3_ITERATIONS,
+            ),
+            Err(DnssecError::DenialOfExistence)
+        );
+
+        let closest_hash = hash(&zone);
+        let mut narrow = closest_hash.clone();
+        let last = narrow.last_mut().expect("non-empty NSEC3 hash");
+        *last = last.wrapping_add(1);
+        let mut spanning = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &closest_hash,
+            next_hash: &narrow,
+            types: &[RecordType::A],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: timestamp,
+        });
+        spanning.extend(nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &[0xa0; 20],
+            next_hash: &[0xd0; 20],
+            types: &[RecordType::NS],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: timestamp,
+        }));
+        let spanning_records: Vec<_> = spanning
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec3_proof(
+                &spanning_records,
+                &qname,
+                RecordType::A,
+                ResponseCode::NXDomain,
+                MAX_NSEC3_ITERATIONS,
+            ),
+            Err(DnssecError::DenialOfExistence)
+        );
+    }
+
+    #[test]
+    fn wildcard_proof_rejects_missing_and_partial_denials() {
+        let key = TestKey::new("example.com.", 257);
+        let qname = n("www.example.com.");
+        let rrset = vec![Record::from_rdata(
+            qname.clone(),
+            300,
+            RData::A(Ipv4Addr::LOCALHOST.into()),
+        )];
+        let signature = key.sign_with(&rrset, now(), Some(1), None);
+        let signatures = std::slice::from_ref(&signature);
+
+        assert_eq!(
+            wildcard_proof(&qname, signatures, &[], MAX_NSEC3_ITERATIONS),
+            Err(DnssecError::DenialOfExistence)
+        );
+
+        let unrelated_nsec = nsec(
+            &n("zzz.example.com."),
+            &n("zzzz.example.com."),
+            &[RecordType::A],
+            &key,
+            now(),
+        );
+        assert_eq!(
+            wildcard_proof(&qname, signatures, &unrelated_nsec, MAX_NSEC3_ITERATIONS),
+            Err(DnssecError::DenialOfExistence)
+        );
+
+        let zone = n("example.com.");
+        let zone_hash =
+            dns_dnssec::nsec3_hash(&zone, 0, &[], MAX_NSEC3_ITERATIONS).expect("NSEC3 hash");
+        let mut narrow = zone_hash.clone();
+        let last = narrow.last_mut().expect("non-empty NSEC3 hash");
+        *last = last.wrapping_add(1);
+        let unrelated_nsec3 = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &[0; 20],
+            next_hash: &[0xff; 20],
+            types: &[RecordType::NS],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        });
+        assert_eq!(
+            wildcard_proof(&qname, signatures, &unrelated_nsec3, MAX_NSEC3_ITERATIONS),
+            Err(DnssecError::DenialOfExistence)
+        );
+
+        let narrow_nsec3 = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &zone_hash,
+            next_hash: &narrow,
+            types: &[RecordType::A],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        });
+        assert_eq!(
+            wildcard_proof(&qname, signatures, &narrow_nsec3, MAX_NSEC3_ITERATIONS),
+            Err(DnssecError::DenialOfExistence)
+        );
+
+        let normal = key.sign(&rrset, now());
+        assert_eq!(
+            wildcard_proof(
+                &qname,
+                std::slice::from_ref(&normal),
+                &[],
+                MAX_NSEC3_ITERATIONS
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn cache_insert_replaces_existing_entry_at_capacity() {
+        use super::{SIGNED_STATUS_CACHE_ENTRIES, ZONE_STATUS_CACHE_ENTRIES};
+
+        let mut cache = ZoneCache::default();
+        for index in 0..ZONE_STATUS_CACHE_ENTRIES {
+            cache.insert(
+                &n(&format!("zone{index}.example.com.")),
+                ZoneStatus::insecure(),
+                ZONE_STATUS_TTL,
+            );
+        }
+        let duplicate = n("zone0.example.com.");
+        cache.insert(
+            &duplicate,
+            ZoneStatus::bogus(BogusReason::Signature),
+            ZONE_STATUS_TTL,
+        );
+        assert_eq!(cache.entries.len(), ZONE_STATUS_CACHE_ENTRIES);
+        assert_eq!(
+            cache
+                .get(&duplicate)
+                .map(|status| status.security)
+                .expect("replaced status"),
+            Security::Bogus(BogusReason::Signature)
+        );
+
+        for index in 0..SIGNED_STATUS_CACHE_ENTRIES {
+            cache.insert_signed(
+                &n(&format!("host{index}.example.com.")),
+                Security::Secure,
+                ZONE_STATUS_TTL,
+            );
+        }
+        let duplicate = n("host0.example.com.");
+        cache.insert_signed(&duplicate, Security::Insecure, ZONE_STATUS_TTL);
+        assert_eq!(cache.signed.len(), SIGNED_STATUS_CACHE_ENTRIES);
+        assert_eq!(cache.get_signed(&duplicate), Some(Security::Insecure));
+    }
+
+    #[tokio::test]
+    async fn validate_positive_returns_insecure_without_an_answer_rrset() {
+        let resolver = TestConfig::default().resolver();
+        let answer = response_message(ResponseCode::NoError);
+        let security = resolver
+            .validate_positive(&answer, &HashMap::new(), context(&HashSet::new()))
+            .await;
+        assert_eq!(security, Security::Insecure);
+    }
+
+    #[tokio::test]
+    async fn validate_negative_early_exits_for_exclusions_and_missing_denials() {
+        let qname = n("www.example.com.");
+        let ancestors = HashSet::new();
+
+        let excluded = TestConfig {
+            domain_insecure: vec![n("example.com.")],
+            ..TestConfig::default()
+        }
+        .resolver();
+        let mut denied = with_query(
+            response_message(ResponseCode::NXDomain),
+            &qname,
+            RecordType::A,
+        );
+        denied.add_authority(soa(&n("example.com.")));
+        assert_eq!(
+            excluded
+                .validate_negative(&denied, RecordType::A, context(&ancestors))
+                .await,
+            Security::Insecure
+        );
+
+        let responder = TestConfig::default().resolver();
+        let message = with_query(
+            response_message(ResponseCode::NoError),
+            &qname,
+            RecordType::A,
+        );
+        assert_eq!(
+            responder
+                .validate_negative(&message, RecordType::A, context(&ancestors))
+                .await,
+            Security::Insecure
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_negative_returns_an_insecure_zone_status() {
+        let resolver = TestConfig::default().resolver();
+        cache_status(&resolver, "example.com.", ZoneStatus::insecure());
+        let qname = n("www.example.com.");
+        let mut message = with_query(
+            response_message(ResponseCode::NXDomain),
+            &qname,
+            RecordType::A,
+        );
+        message.add_authority(soa(&n("example.com.")));
+
+        assert_eq!(
+            resolver
+                .validate_negative(&message, RecordType::A, context(&HashSet::new()))
+                .await,
+            Security::Insecure
+        );
+    }
+
+    #[tokio::test]
+    async fn zone_is_signed_uses_a_cached_insecure_cover_and_missing_denials() {
+        let ancestors = HashSet::new();
+
+        let cached = TestConfig::default().resolver();
+        cache_status(&cached, "example.com.", ZoneStatus::insecure());
+        assert_eq!(
+            cached
+                .zone_is_signed(&n("www.example.com."), context(&ancestors))
+                .await,
+            Security::Insecure
+        );
+
+        let child = n("child.example.com.");
+        let responder = TestConfig::default()
+            .with_response(
+                &child,
+                RecordType::DS,
+                response_message(ResponseCode::NoError),
+            )
+            .resolver();
+        assert_eq!(
+            responder.zone_is_signed(&child, context(&ancestors)).await,
+            Security::Insecure
+        );
+    }
+
+    #[tokio::test]
+    async fn ds_probes_reject_signers_outside_the_probed_zone() {
+        let child = n("child.example.com.");
+        let key = TestKey::new("unrelated.example.", 257);
+        let ds = key.ds(&child);
+        let mut response = response_message(ResponseCode::NoError);
+        response.answers.push(ds.clone());
+        response
+            .answers
+            .push(key.sign(std::slice::from_ref(&ds), now()));
+        let resolver = TestConfig::default()
+            .with_response(&child, RecordType::DS, response)
+            .resolver();
+        let ancestors = HashSet::new();
+
+        assert_eq!(
+            resolver.zone_is_signed(&child, context(&ancestors)).await,
+            Security::Bogus(BogusReason::Malformed)
+        );
+        assert_eq!(
+            resolver
+                .zone_status(child, context(&ancestors), 0)
+                .await
+                .security,
+            Security::Bogus(BogusReason::Malformed)
+        );
+    }
+
+    #[tokio::test]
+    async fn zone_status_handles_domain_exclusions_and_empty_ds_denials() {
+        let ancestors = HashSet::new();
+        let excluded = TestConfig {
+            domain_insecure: vec![n("example.com.")],
+            ..TestConfig::default()
+        }
+        .resolver();
+        assert_eq!(
+            excluded
+                .zone_status(n("www.example.com."), context(&ancestors), 0)
+                .await
+                .security,
+            Security::Insecure
+        );
+
+        let child = n("child.example.com.");
+        let responder = TestConfig::default()
+            .with_response(
+                &child,
+                RecordType::DS,
+                response_message(ResponseCode::NoError),
+            )
+            .resolver();
+        assert_eq!(
+            responder
+                .zone_status(child, context(&ancestors), 0)
+                .await
+                .security,
+            Security::Insecure
+        );
+    }
+
+    #[tokio::test]
+    async fn zone_status_covers_parent_failures_and_missing_child_keys() {
+        let child = n("child.example.com.");
+        let parent = n("example.com.");
+        let ancestors = HashSet::new();
+        let key = TestKey::new("example.com.", 257);
+        let ds = key.ds(&child);
+        let ds_rrset = vec![ds.clone()];
+        let mut signed_ds = response_message(ResponseCode::NoError);
+        signed_ds.answers.push(ds);
+        signed_ds.answers.push(key.sign(&ds_rrset, now()));
+
+        let failed_parent = TestConfig::default()
+            .with_response(&child, RecordType::DS, signed_ds.clone())
+            .with_error(&parent, RecordType::DS)
+            .resolver();
+        assert_eq!(
+            failed_parent
+                .zone_status(child.clone(), context(&ancestors), 0)
+                .await
+                .security,
+            Security::Bogus(BogusReason::MissingKey)
+        );
+
+        let other = TestKey::new("example.com.", 257);
+        let mut bad_signature = signed_ds.clone();
+        bad_signature.answers.pop();
+        bad_signature.answers.push(other.sign(&ds_rrset, now()));
+        let bad_parent = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                parent.clone(),
+                vec![key.record.clone()],
+            ))
+            .with_response(
+                &parent,
+                RecordType::DNSKEY,
+                signed(vec![key.record.clone()], &key, now()),
+            )
+            .with_response(&child, RecordType::DS, bad_signature)
+            .resolver();
+        assert!(matches!(
+            bad_parent
+                .zone_status(child.clone(), context(&ancestors), 0)
+                .await
+                .security,
+            Security::Bogus(_)
+        ));
+
+        let missing_keys = TestConfig::default()
+            .with_response(&child, RecordType::DS, signed_ds)
+            .with_response(
+                &child,
+                RecordType::DNSKEY,
+                response_message(ResponseCode::NoError),
+            )
+            .resolver();
+        cache_status(
+            &missing_keys,
+            "example.com.",
+            ZoneStatus::secure(vec![key.record.clone()]),
+        );
+        assert_eq!(
+            missing_keys
+                .zone_status(child, context(&ancestors), 0)
+                .await
+                .security,
+            Security::Bogus(BogusReason::MissingKey)
+        );
+    }
+
+    #[tokio::test]
+    async fn status_from_anchor_handles_ds_anchors_and_empty_key_rrsets() {
+        let zone = n("example.com.");
+        let key = TestKey::new("example.com.", 257);
+        let dnskey = signed(vec![key.record.clone()], &key, now());
+        let ancestors = HashSet::new();
+
+        let empty = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                zone.clone(),
+                vec![key.record.clone()],
+            ))
+            .with_response(
+                &zone,
+                RecordType::DNSKEY,
+                response_message(ResponseCode::NoError),
+            )
+            .resolver();
+        assert_eq!(
+            empty
+                .zone_status(zone.clone(), context(&ancestors), 0)
+                .await
+                .security,
+            Security::Bogus(BogusReason::MissingKey)
+        );
+
+        let trusted = TestConfig::default()
+            .with_anchor(TrustAnchor::from_ds(zone.clone(), vec![key.ds(&zone)]))
+            .with_response(&zone, RecordType::DNSKEY, dnskey.clone())
+            .resolver();
+        assert_eq!(
+            trusted
+                .zone_status(zone.clone(), context(&ancestors), 0)
+                .await
+                .security,
+            Security::Secure
+        );
+
+        let other = TestKey::new("example.com.", 257);
+        let untrusted = TestConfig::default()
+            .with_anchor(TrustAnchor::from_ds(zone.clone(), vec![other.ds(&zone)]))
+            .with_response(&zone, RecordType::DNSKEY, dnskey)
+            .resolver();
+        assert!(matches!(
+            untrusted
+                .zone_status(zone, context(&ancestors), 0)
+                .await
+                .security,
+            Security::Bogus(_)
+        ));
+    }
+
+    #[test]
+    fn nsec_proof_rejects_unrelated_nodata_owners_and_uncovered_names() {
+        let key = TestKey::new("example.com.", 257);
+        let unrelated = nsec(
+            &n("other.example.com."),
+            &n("zzz.example.com."),
+            &[RecordType::A],
+            &key,
+            now(),
+        );
+        let nsecs: Vec<_> = unrelated
+            .iter()
+            .filter_map(|record| nsec_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec_proof(
+                &nsecs,
+                &n("www.example.com."),
+                RecordType::AAAA,
+                ResponseCode::NoError
+            ),
+            Err(DnssecError::DenialOfExistence)
+        );
+        assert_eq!(
+            nsec_proof(
+                &nsecs,
+                &n("aaa.example.com."),
+                RecordType::A,
+                ResponseCode::NXDomain
+            ),
+            Err(DnssecError::DenialOfExistence)
+        );
+    }
+
+    #[test]
+    fn nsec3_proof_rejects_nodata_gaps_without_opt_out() {
+        let key = TestKey::new("example.com.", 257);
+        let zone = n("example.com.");
+        let records = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &[0; 20],
+            next_hash: &[0xff; 20],
+            types: &[RecordType::NS],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        });
+        let nsec3s: Vec<_> = records
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec3_proof(
+                &nsec3s,
+                &n("www.example.com."),
+                RecordType::AAAA,
+                ResponseCode::NoError,
+                MAX_NSEC3_ITERATIONS
+            ),
+            Err(DnssecError::DenialOfExistence)
+        );
+        assert_eq!(
+            nsec3_proof(
+                &nsec3s,
+                &n("www.example.com."),
+                RecordType::DS,
+                ResponseCode::NoError,
+                MAX_NSEC3_ITERATIONS
+            ),
+            Err(DnssecError::DenialOfExistence)
+        );
+    }
+
+    #[test]
+    fn wildcard_proof_accepts_a_matching_nsec3_closest_encloser() {
+        let key = TestKey::new("example.com.", 257);
+        let owner = n("www.example.com.");
+        let rrset = vec![Record::from_rdata(
+            owner.clone(),
+            300,
+            RData::A(Ipv4Addr::LOCALHOST.into()),
+        )];
+        let signature = key.sign_with(&rrset, now(), Some(2), None);
+        let zone = n("example.com.");
+        let closest_hash =
+            dns_dnssec::nsec3_hash(&zone, 0, &[], MAX_NSEC3_ITERATIONS).expect("NSEC3 hash");
+        let mut records = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &closest_hash,
+            next_hash: &[0xff; 20],
+            types: &[RecordType::A],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        });
+        records.extend(nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &[0; 20],
+            next_hash: &[0xff; 20],
+            types: &[RecordType::A],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        }));
+
+        assert_eq!(
+            wildcard_proof(
+                &owner,
+                std::slice::from_ref(&signature),
+                &records,
+                MAX_NSEC3_ITERATIONS
+            ),
+            Ok(())
         );
     }
 }

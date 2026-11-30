@@ -13,12 +13,33 @@ use crate::pipeline::{PipelineHandle, Transport};
 use crate::tcp;
 use dns_proto::buffer_pool::BufferPool;
 
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub async fn run(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     pipeline: PipelineHandle,
     shutdown: CancellationToken,
     connections: Arc<Semaphore>,
+) -> std::io::Result<()> {
+    run_with_handshake_timeout(
+        listener,
+        acceptor,
+        pipeline,
+        shutdown,
+        connections,
+        HANDSHAKE_TIMEOUT,
+    )
+    .await
+}
+
+async fn run_with_handshake_timeout(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    pipeline: PipelineHandle,
+    shutdown: CancellationToken,
+    connections: Arc<Semaphore>,
+    handshake_timeout: Duration,
 ) -> std::io::Result<()> {
     let pool = BufferPool::default();
     loop {
@@ -45,7 +66,7 @@ pub async fn run(
                         tokio::spawn(async move {
                             let _permit = permit;
                             let stream = match tokio::time::timeout(
-                                Duration::from_secs(10),
+                                handshake_timeout,
                                 acceptor.accept(stream),
                             )
                             .await
@@ -72,4 +93,91 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dns_config::Config;
+    use rustls::pki_types::PrivateKeyDer;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Semaphore;
+    use tokio::time::timeout;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_util::sync::CancellationToken;
+
+    use super::run_with_handshake_timeout;
+    use crate::pipeline::PipelineHandle;
+
+    async fn listener_with_short_handshake() -> (std::net::SocketAddr, CancellationToken) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let shutdown = CancellationToken::new();
+        let pipeline = PipelineHandle::new(Arc::new(Config::default()));
+        let server_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            run_with_handshake_timeout(
+                listener,
+                acceptor(),
+                pipeline,
+                server_shutdown,
+                Arc::new(Semaphore::new(4)),
+                Duration::from_millis(80),
+            )
+            .await
+            .expect("DoT listener");
+        });
+        (addr, shutdown)
+    }
+
+    fn acceptor() -> TlsAcceptor {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("certificate");
+        let certificates = vec![certified.cert.der().clone()];
+        let key = PrivateKeyDer::try_from(certified.key_pair.serialize_der()).expect("key");
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certificates, key)
+            .expect("server config");
+        TlsAcceptor::from(Arc::new(config))
+    }
+
+    async fn assert_closed(stream: &mut TcpStream) {
+        let mut byte = [0u8; 1];
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if stream.read(&mut byte).await.expect("read") == 0 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("connection closed after a failed handshake");
+    }
+
+    #[tokio::test]
+    async fn failed_handshake_closes_the_connection() {
+        let (addr, shutdown) = listener_with_short_handshake().await;
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client
+            .write_all(b"not a TLS ClientHello")
+            .await
+            .expect("write garbage");
+        assert_closed(&mut client).await;
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_times_out() {
+        let (addr, shutdown) = listener_with_short_handshake().await;
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        assert_closed(&mut client).await;
+        shutdown.cancel();
+    }
 }

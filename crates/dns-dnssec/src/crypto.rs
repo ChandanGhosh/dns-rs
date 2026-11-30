@@ -422,17 +422,24 @@ pub fn digest_supported(digest: DigestType) -> bool {
 #[cfg(test)]
 mod tests {
     use dns_proto::{
-        Algorithm, DNSKEY, DNSSECRData, DigestType, Name, PublicKeyBuf, RData, RRSIG, Record,
-        RecordType, SerialNumber, SigInput, TBS,
+        Algorithm, DNSKEY, DNSSECRData, DigestType, NSEC, NSEC3, Name, Nsec3HashAlgorithm,
+        PublicKey, PublicKeyBuf, RData, RRSIG, Record, RecordType, SerialNumber, SigInput, TBS,
     };
     use ring::rand::SystemRandom;
-    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair};
+    use ring::signature::{
+        ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair,
+        Ed25519KeyPair, KeyPair,
+    };
 
     use super::{
-        algorithm_supported, check_validity, ds_matches_key, verify_rrset, verify_rrsig,
-        verify_signature,
+        algorithm_supported, check_validity, digest_supported, dnskey_of, ds_matches_key, ds_of,
+        is_dnssec_type, nsec_of, nsec3_of, rrsig_of, rsa_components, same_key, verify_rrset,
+        verify_rrsig, verify_signature,
     };
     use crate::DnssecError;
+    use crate::test_support::{TestKey, ds_record};
+
+    const NOW: u32 = 1_700_000_000;
 
     fn name(text: &str) -> Name {
         Name::from_ascii(text).expect("valid name")
@@ -610,6 +617,27 @@ mod tests {
 
         let other = name("other.example.");
         assert!(!ds_matches_key(&ds, &other, &key));
+
+        let bytes = key.public_key().public_bytes().to_vec();
+        let non_zone_key =
+            DNSKEY::with_flags(256, PublicKeyBuf::new(bytes.clone(), Algorithm::ED25519));
+        assert!(!ds_matches_key(&ds, &zone, &non_zone_key));
+
+        let other_algorithm = dns_proto::DS::new(
+            ds.key_tag(),
+            Algorithm::ECDSAP256SHA256,
+            DigestType::SHA256,
+            ds.digest().to_vec(),
+        );
+        assert!(!ds_matches_key(&other_algorithm, &zone, &key));
+
+        let unsupported_digest = dns_proto::DS::new(
+            ds.key_tag(),
+            Algorithm::ED25519,
+            DigestType::from(250),
+            vec![0],
+        );
+        assert!(!ds_matches_key(&unsupported_digest, &zone, &key));
     }
 
     #[test]
@@ -671,5 +699,449 @@ mod tests {
         let (modulus, exponent) = super::rsa_components(&long).expect("long exponent");
         assert_eq!(exponent, &[1, 0, 1]);
         assert_eq!(modulus, &[0xCC]);
+    }
+
+    fn signed_rrset() -> (Vec<Record>, TestKey, Record) {
+        let key = TestKey::new("example.com.", 257);
+        let rrset = vec![a_record("www.example.com.", [192, 0, 2, 1])];
+        let signature = key.sign(&rrset, NOW);
+        (rrset, key, signature)
+    }
+
+    #[test]
+    fn record_accessors_return_only_matching_rdata() {
+        let key = TestKey::new("example.com.", 257);
+        let zone = name("example.com.");
+        let ds = ds_record(&zone, &key.dnskey, DigestType::SHA256);
+        let (rrset, _, signature) = signed_rrset();
+        let nsec = Record::from_rdata(
+            name("a.example.com."),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                name("z.example.com."),
+                vec![RecordType::A],
+            ))),
+        );
+        let nsec3 = Record::from_rdata(
+            name("hash.example.com."),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC3(NSEC3::new(
+                Nsec3HashAlgorithm::SHA1,
+                false,
+                0,
+                Vec::new(),
+                vec![0x01],
+                vec![RecordType::A],
+            ))),
+        );
+
+        assert!(dnskey_of(&key.record).is_some());
+        assert!(ds_of(&ds).is_some());
+        assert!(rrsig_of(&signature).is_some());
+        assert!(nsec_of(&nsec).is_some());
+        assert!(nsec3_of(&nsec3).is_some());
+
+        assert!(dnskey_of(&ds).is_none());
+        assert!(ds_of(&key.record).is_none());
+        assert!(rrsig_of(&rrset[0]).is_none());
+        assert!(nsec_of(&nsec3).is_none());
+        assert!(nsec3_of(&nsec).is_none());
+    }
+
+    #[test]
+    fn same_key_compares_flags_algorithm_and_key_bytes() {
+        let key = TestKey::new("example.com.", 257);
+        let bytes = key.dnskey.public_key().public_bytes().to_vec();
+        let different_flags =
+            DNSKEY::with_flags(256, PublicKeyBuf::new(bytes.clone(), Algorithm::ED25519));
+        let different_algorithm = DNSKEY::with_flags(
+            257,
+            PublicKeyBuf::new(bytes.clone(), Algorithm::ECDSAP256SHA256),
+        );
+        let different_bytes =
+            DNSKEY::with_flags(257, PublicKeyBuf::new(vec![1; 32], Algorithm::ED25519));
+
+        assert!(same_key(&key.dnskey, &key.dnskey));
+        assert!(!same_key(&key.dnskey, &different_flags));
+        assert!(!same_key(&key.dnskey, &different_algorithm));
+        assert!(!same_key(&key.dnskey, &different_bytes));
+    }
+
+    #[test]
+    fn rrsig_rejects_malformed_inputs_before_verification() {
+        let (rrset, key, signature) = signed_rrset();
+        let now = u64::from(NOW);
+        let not_a_signature = a_record("www.example.com.", [1, 2, 3, 4]);
+
+        assert_eq!(
+            verify_rrsig(&rrset, &not_a_signature, &key.record, now),
+            Err(DnssecError::Malformed)
+        );
+        assert_eq!(
+            verify_rrsig(&rrset, &signature, &not_a_signature, now),
+            Err(DnssecError::Malformed)
+        );
+        assert_eq!(
+            verify_rrsig(&[], &signature, &key.record, now),
+            Err(DnssecError::Malformed)
+        );
+        let mixed = vec![
+            a_record("www.example.com.", [192, 0, 2, 1]),
+            a_record("other.example.com.", [192, 0, 2, 2]),
+        ];
+        assert_eq!(
+            verify_rrsig(&mixed, &signature, &key.record, now),
+            Err(DnssecError::Malformed)
+        );
+
+        let wrong_owner_signature = key.sign(&[a_record("other.example.com.", [1, 2, 3, 4])], NOW);
+        assert_eq!(
+            verify_rrsig(&rrset, &wrong_owner_signature, &key.record, now),
+            Err(DnssecError::Malformed)
+        );
+
+        let wrong_key_owner = Record::from_rdata(
+            name("other.example."),
+            3600,
+            RData::DNSSEC(DNSSECRData::DNSKEY(key.dnskey.clone())),
+        );
+        assert_eq!(
+            verify_rrsig(&rrset, &signature, &wrong_key_owner, now),
+            Err(DnssecError::Malformed)
+        );
+
+        let other_zone = TestKey::new("other.example.", 257);
+        let foreign_signer = other_zone.sign(&rrset, NOW);
+        assert_eq!(
+            verify_rrsig(&rrset, &foreign_signer, &other_zone.record, now),
+            Err(DnssecError::Malformed)
+        );
+
+        let wrong_type = key.sign_with(&rrset, NOW, None, None, Some(RecordType::AAAA));
+        assert_eq!(
+            verify_rrsig(&rrset, &wrong_type, &key.record, now),
+            Err(DnssecError::Malformed)
+        );
+    }
+
+    #[test]
+    fn rrsig_rejects_non_zone_keys_and_mismatched_key_metadata() {
+        let (rrset, key, _) = signed_rrset();
+        let now = u64::from(NOW);
+
+        let non_zone_key = TestKey::new("example.com.", 1);
+        let non_zone_signature = non_zone_key.sign(&rrset, NOW);
+        assert_eq!(
+            verify_rrsig(&rrset, &non_zone_signature, &non_zone_key.record, now),
+            Err(DnssecError::InvalidKey)
+        );
+
+        let wrong_algorithm =
+            key.sign_with(&rrset, NOW, None, Some(Algorithm::ECDSAP256SHA256), None);
+        assert_eq!(
+            verify_rrsig(&rrset, &wrong_algorithm, &key.record, now),
+            Err(DnssecError::KeyTagMismatch)
+        );
+
+        let wrong_tag = key.sign_with(&rrset, NOW, Some(key.tag.wrapping_add(1)), None, None);
+        assert_eq!(
+            verify_rrsig(&rrset, &wrong_tag, &key.record, now),
+            Err(DnssecError::KeyTagMismatch)
+        );
+    }
+
+    #[test]
+    fn verify_rrset_skips_nonmatching_signatures_and_keys() {
+        let (rrset, key, signature) = signed_rrset();
+        let now = u64::from(NOW);
+
+        assert_eq!(
+            verify_rrset(
+                &[],
+                std::slice::from_ref(&signature),
+                std::slice::from_ref(&key.record),
+                now
+            ),
+            Err(DnssecError::Malformed)
+        );
+        assert_eq!(
+            verify_rrset(
+                &rrset,
+                &[a_record("www.example.com.", [1, 2, 3, 4])],
+                std::slice::from_ref(&key.record),
+                now
+            ),
+            Err(DnssecError::MissingSignature)
+        );
+        let wrong_type = key.sign_with(&rrset, NOW, None, None, Some(RecordType::AAAA));
+        assert_eq!(
+            verify_rrset(
+                &rrset,
+                &[wrong_type],
+                std::slice::from_ref(&key.record),
+                now
+            ),
+            Err(DnssecError::MissingSignature)
+        );
+        assert_eq!(
+            verify_rrset(&rrset, std::slice::from_ref(&signature), &[], now),
+            Err(DnssecError::MissingKey)
+        );
+
+        let other_zone = TestKey::new("other.example.", 257);
+        assert_eq!(
+            verify_rrset(
+                &rrset,
+                std::slice::from_ref(&signature),
+                std::slice::from_ref(&other_zone.record),
+                now
+            ),
+            Err(DnssecError::MissingKey)
+        );
+
+        let wrong_algorithm_key = Record::from_rdata(
+            key.record.name.clone(),
+            3600,
+            RData::DNSSEC(DNSSECRData::DNSKEY(DNSKEY::with_flags(
+                257,
+                PublicKeyBuf::new(
+                    key.dnskey.public_key().public_bytes().to_vec(),
+                    Algorithm::ECDSAP256SHA256,
+                ),
+            ))),
+        );
+        assert_eq!(
+            verify_rrset(
+                &rrset,
+                std::slice::from_ref(&signature),
+                &[wrong_algorithm_key],
+                now
+            ),
+            Err(DnssecError::MissingKey)
+        );
+
+        let wrong_tag_signature = key.sign_with(&rrset, NOW, Some(key.tag + 1), None, None);
+        assert_eq!(
+            verify_rrset(
+                &rrset,
+                &[wrong_tag_signature],
+                std::slice::from_ref(&key.record),
+                now
+            ),
+            Err(DnssecError::MissingKey)
+        );
+
+        let invalid_first = a_record("www.example.com.", [1, 2, 3, 4]);
+        verify_rrset(
+            &rrset,
+            &[invalid_first, signature],
+            &[a_record("example.com.", [1, 2, 3, 4]), key.record],
+            now,
+        )
+        .expect("a later valid key and signature verify");
+    }
+
+    #[test]
+    fn dnskey_chain_helpers_report_missing_inputs() {
+        let key = TestKey::new("example.com.", 257);
+        let zone = name("example.com.");
+        let keys = vec![key.record.clone()];
+        let signature = key.sign(&keys, NOW);
+        let now = u64::from(NOW);
+        let ds = ds_record(&zone, &key.dnskey, DigestType::SHA256);
+
+        assert_eq!(
+            super::verify_dnskey_with_ds(&zone, &keys, std::slice::from_ref(&signature), &[], now),
+            Err(DnssecError::MissingKey)
+        );
+        assert_eq!(
+            super::verify_dnskey_with_ds(
+                &zone,
+                &keys,
+                std::slice::from_ref(&signature),
+                &[a_record("example.com.", [1, 2, 3, 4])],
+                now
+            ),
+            Err(DnssecError::MissingKey)
+        );
+        assert_eq!(
+            super::verify_dnskey_with_anchor(&zone, &keys, &[signature], &[], now),
+            Err(DnssecError::MissingKey)
+        );
+        assert_eq!(
+            super::verify_dnskey_with_anchor(
+                &zone,
+                &keys,
+                &[key.sign(&keys, NOW)],
+                &[a_record("example.com.", [1, 2, 3, 4])],
+                now
+            ),
+            Err(DnssecError::MissingKey)
+        );
+        assert!(ds_of(&ds).is_some());
+    }
+
+    #[test]
+    fn rsa_components_rejects_malformed_wire_keys() {
+        let cases: &[&[u8]] = &[
+            &[][..],
+            &[0][..],
+            &[0, 0][..],
+            &[0, 0, 0][..],
+            &[0, 0, 1, 0xAA][..],
+            &[3, 1, 0, 1][..],
+        ];
+        for key in cases {
+            assert_eq!(rsa_components(key), Err(DnssecError::InvalidKey), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn ecdsa_p384_signatures_verify() {
+        let random = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &random)
+            .expect("generate key");
+        let pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref(), &random)
+                .expect("parse key");
+        let public = &pair.public_key().as_ref()[1..];
+
+        let key = DNSKEY::with_flags(
+            257,
+            PublicKeyBuf::new(public.to_vec(), Algorithm::ECDSAP384SHA384),
+        );
+        let rrset = [a_record("www.example.com.", [192, 0, 2, 1])];
+        let input = sig_input(
+            RecordType::A,
+            Algorithm::ECDSAP384SHA384,
+            key.calculate_key_tag().expect("tag"),
+            "example.com.",
+            NOW,
+        );
+        let tbs = TBS::from_input(
+            &name("www.example.com."),
+            dns_proto::DNSClass::IN,
+            &input,
+            rrset.iter(),
+        )
+        .expect("tbs");
+        let signature = pair.sign(&random, tbs.as_ref()).expect("sign");
+
+        verify_signature(
+            Algorithm::ECDSAP384SHA384,
+            public,
+            tbs.as_ref(),
+            signature.as_ref(),
+        )
+        .expect("ECDSA P-384 signature verifies");
+        assert_eq!(
+            verify_signature(
+                Algorithm::ECDSAP384SHA384,
+                public,
+                b"other message",
+                signature.as_ref()
+            ),
+            Err(DnssecError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn legacy_rsa_verifiers_report_bad_signatures() {
+        let mut public_key = vec![3, 1, 0, 1];
+        public_key.extend_from_slice(&[0xAB; 256]);
+        let signature = [0u8; 256];
+
+        #[allow(deprecated)]
+        let legacy = [
+            Algorithm::RSASHA512,
+            Algorithm::RSASHA1,
+            Algorithm::RSASHA1NSEC3SHA1,
+        ];
+        for algorithm in legacy {
+            assert_eq!(
+                verify_signature(algorithm, &public_key, b"message", &signature),
+                Err(DnssecError::BadSignature),
+                "{algorithm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn digest_and_record_type_predicates() {
+        assert!(digest_supported(DigestType::SHA1));
+        assert!(digest_supported(DigestType::SHA256));
+        assert!(digest_supported(DigestType::SHA384));
+        assert!(!digest_supported(DigestType::from(250)));
+
+        assert!(is_dnssec_type(RecordType::DNSKEY));
+        assert!(is_dnssec_type(RecordType::RRSIG));
+        assert!(!is_dnssec_type(RecordType::A));
+    }
+
+    #[test]
+    fn validity_checks_include_boundaries() {
+        check_validity(100, 200, 100).expect("inception is inclusive");
+        check_validity(100, 200, 200).expect("expiration is inclusive");
+        assert_eq!(check_validity(101, 200, 100), Err(DnssecError::NotYetValid));
+        assert_eq!(check_validity(100, 199, 200), Err(DnssecError::Expired));
+    }
+
+    #[test]
+    fn dnskey_chain_builders_skip_non_key_records_and_wrong_owners() {
+        let key = TestKey::new("example.com.", 257);
+        let zone = name("example.com.");
+        let keys = vec![key.record.clone()];
+        let signature = key.sign(&keys, NOW);
+        let ds = ds_record(&zone, &key.dnskey, DigestType::SHA256);
+        let now = u64::from(NOW);
+
+        let non_key = a_record("example.com.", [1, 2, 3, 4]);
+        let mixed_keys = vec![non_key.clone(), key.record.clone()];
+        assert!(
+            super::verify_dnskey_with_ds(
+                &zone,
+                &mixed_keys,
+                std::slice::from_ref(&signature),
+                std::slice::from_ref(&ds),
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            super::verify_dnskey_with_anchor(
+                &zone,
+                &keys,
+                std::slice::from_ref(&signature),
+                std::slice::from_ref(&key.record),
+                now
+            )
+            .is_ok()
+        );
+        assert!(
+            super::verify_dnskey_with_anchor(
+                &zone,
+                &mixed_keys,
+                std::slice::from_ref(&signature),
+                std::slice::from_ref(&key.record),
+                now
+            )
+            .is_err()
+        );
+
+        let wrong_owner = Record::from_rdata(
+            name("other.example."),
+            3600,
+            RData::DNSSEC(DNSSECRData::DNSKEY(key.dnskey.clone())),
+        );
+        assert!(
+            super::verify_dnskey_with_ds(
+                &zone,
+                std::slice::from_ref(&wrong_owner),
+                std::slice::from_ref(&signature),
+                std::slice::from_ref(&ds),
+                now
+            )
+            .is_err()
+        );
     }
 }

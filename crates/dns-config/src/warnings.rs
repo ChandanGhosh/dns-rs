@@ -155,4 +155,54 @@ primaries = ["192.0.2.1"]
             );
         }
     }
+
+    #[test]
+    fn reports_auth_transfer_once_for_multiple_zones() {
+        let config: Config = toml::from_str(
+            r#"
+[[auth_zones]]
+name = "first.example."
+fallback_enabled = true
+
+[[auth_zones]]
+name = "second.example."
+urls = ["https://example.invalid/second.zone"]
+"#,
+        )
+        .expect("config");
+
+        let warnings = super::unenforced(&config, Path::new("dns-rs.toml"));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].message.contains("auth-zone"));
+    }
+
+    #[test]
+    fn reports_auth_transfer_for_url_only_zone() {
+        let config: Config = toml::from_str(
+            r#"
+[[auth_zones]]
+name = "example."
+urls = ["https://example.invalid/example.zone"]
+"#,
+        )
+        .expect("config");
+
+        let warnings = super::unenforced(&config, Path::new("dns-rs.toml"));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].message.contains("auth-zone"));
+    }
+
+    #[test]
+    fn auth_zones_without_transfer_settings_warn_nothing() {
+        let config: Config = toml::from_str(
+            r#"
+[[auth_zones]]
+name = "example."
+zonefile = "/tmp/example.zone"
+"#,
+        )
+        .expect("config");
+
+        assert!(super::unenforced(&config, Path::new("dns-rs.toml")).is_empty());
+    }
 }

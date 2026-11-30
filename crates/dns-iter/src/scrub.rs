@@ -202,11 +202,17 @@ pub fn is_lame(response: &Message) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use dns_proto::{Message, MessageType, Name, OpCode, RData, Record, RecordType};
+    use dns_proto::{
+        CNAME, DNSClass, Message, MessageType, NS, Name, OpCode, Query, RData, Record, RecordType,
+        ResponseCode, SOA,
+    };
 
-    use super::{extract_referral, question_matches, sanitize};
+    use super::{
+        addresses, cname_target, extract_referral, is_lame, is_negative, question_matches,
+        sanitize, scrub_authorities,
+    };
 
     fn name(text: &str) -> Name {
         Name::from_ascii(text).expect("valid name")
@@ -304,5 +310,281 @@ mod tests {
             &query,
             true
         ));
+    }
+
+    #[test]
+    fn question_matches_checks_type_class_and_question_count() {
+        let mut query = Message::new(1, MessageType::Query, OpCode::Query);
+        query.add_query(Query::query(name("example.com."), RecordType::A));
+
+        assert!(question_matches(
+            &name("ExAmPlE.CoM."),
+            RecordType::A,
+            &query,
+            false
+        ));
+        assert!(!question_matches(
+            &name("other.com."),
+            RecordType::A,
+            &query,
+            false
+        ));
+        assert!(!question_matches(
+            &name("example.com."),
+            RecordType::AAAA,
+            &query,
+            false
+        ));
+
+        query.queries[0].query_class = DNSClass::CH;
+        assert!(!question_matches(
+            &name("example.com."),
+            RecordType::A,
+            &query,
+            false
+        ));
+
+        query.queries[0].query_class = DNSClass::IN;
+        query.add_query(Query::query(name("example.com."), RecordType::A));
+        assert!(!question_matches(
+            &name("example.com."),
+            RecordType::A,
+            &query,
+            false
+        ));
+    }
+
+    #[test]
+    fn sanitize_strips_untrusted_records_in_every_section() {
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        let owner = name("example.com.");
+        let mut non_in = Record::from_rdata(
+            owner.clone(),
+            500,
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        );
+        non_in.dns_class = DNSClass::CH;
+        message.add_answer(Record::from_rdata(
+            owner.clone(),
+            0,
+            RData::A(Ipv4Addr::new(192, 0, 2, 2).into()),
+        ));
+        message.add_answer(non_in);
+        message.add_answer(Record::from_rdata(
+            owner.clone(),
+            0,
+            RData::Update0(RecordType::OPT),
+        ));
+        message.add_authority(Record::from_rdata(
+            owner.clone(),
+            500,
+            RData::SOA(SOA::new(
+                name("ns.example.com."),
+                name("hostmaster.example.com."),
+                1,
+                3600,
+                600,
+                86_400,
+                60,
+            )),
+        ));
+        message.add_additional(Record::from_rdata(
+            owner.clone(),
+            1_000,
+            RData::A(Ipv4Addr::new(192, 0, 2, 3).into()),
+        ));
+        message.add_additional(Record::from_rdata(
+            owner,
+            0,
+            RData::Update0(RecordType::OPT),
+        ));
+
+        sanitize(&mut message, 30, 100);
+
+        assert_eq!(message.answers.len(), 1);
+        assert_eq!(message.answers[0].ttl, 30);
+        assert_eq!(message.authorities[0].ttl, 100);
+        assert_eq!(message.additionals.len(), 1);
+        assert_eq!(message.additionals[0].ttl, 100);
+    }
+
+    #[test]
+    fn negative_answers_require_a_relevant_soa() {
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.metadata.response_code = ResponseCode::NXDomain;
+        assert!(is_negative(&message));
+
+        message.metadata.response_code = ResponseCode::NoError;
+        message.add_authority(Record::from_rdata(
+            name("example.com."),
+            60,
+            RData::SOA(SOA::new(
+                name("ns.example.com."),
+                name("hostmaster.example.com."),
+                1,
+                3600,
+                600,
+                86_400,
+                60,
+            )),
+        ));
+        assert!(is_negative(&message));
+
+        message.add_answer(Record::from_rdata(
+            name("www.example.com."),
+            60,
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        ));
+        assert!(!is_negative(&message));
+
+        message.answers.clear();
+        message.authorities.clear();
+        message.add_authority(Record::from_rdata(
+            name("example.com."),
+            60,
+            RData::NS(NS(name("ns.example.com."))),
+        ));
+        assert!(!is_negative(&message));
+
+        message.metadata.response_code = ResponseCode::ServFail;
+        assert!(!is_negative(&message));
+    }
+
+    #[test]
+    fn authority_scrubbing_keeps_only_soas_covering_the_question() {
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        let soa = |zone: &str| {
+            Record::from_rdata(
+                name(zone),
+                60,
+                RData::SOA(SOA::new(
+                    name("ns.example.com."),
+                    name("hostmaster.example.com."),
+                    1,
+                    3600,
+                    600,
+                    86_400,
+                    60,
+                )),
+            )
+        };
+        message.add_authority(soa("example.com."));
+        message.add_authority(soa("other.net."));
+        message.add_authority(Record::from_rdata(
+            name("other.net."),
+            60,
+            RData::NS(NS(name("ns.other.net."))),
+        ));
+
+        scrub_authorities(&mut message, &name("www.example.com."));
+
+        assert_eq!(message.authorities.len(), 2);
+        assert_eq!(message.authorities[0].name, name("example.com."));
+        assert_eq!(message.authorities[1].record_type(), RecordType::NS);
+    }
+
+    #[test]
+    fn extract_referral_prefers_the_deepest_delegation() {
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        for (zone, target) in [
+            ("com.", "a.gtld-servers.net."),
+            ("example.com.", "ns.example.com."),
+        ] {
+            message.add_answer(Record::from_rdata(
+                name(zone),
+                300,
+                RData::NS(NS(name(target))),
+            ));
+        }
+        message.add_additional(Record::from_rdata(
+            name("ns.example.com."),
+            300,
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        ));
+        message.add_additional(Record::from_rdata(
+            name("ns.example.com."),
+            300,
+            RData::AAAA(Ipv6Addr::LOCALHOST.into()),
+        ));
+        message.add_additional(Record::from_rdata(
+            name("unrelated.example.com."),
+            300,
+            RData::AAAA(Ipv6Addr::LOCALHOST.into()),
+        ));
+
+        let referral = extract_referral(&message, &name("www.example.com."), &name("com."), false)
+            .expect("deepest referral");
+
+        assert_eq!(referral.zone, name("example.com."));
+        assert_eq!(referral.nameservers, vec![name("ns.example.com.")]);
+        assert_eq!(referral.nameserver_records.len(), 1);
+        assert_eq!(referral.glue.len(), 2);
+    }
+
+    #[test]
+    fn address_and_alias_helpers_ignore_unrelated_records() {
+        let records = vec![
+            Record::from_rdata(
+                name("example.com."),
+                60,
+                RData::A(Ipv4Addr::LOCALHOST.into()),
+            ),
+            Record::from_rdata(
+                name("example.com."),
+                60,
+                RData::AAAA(Ipv6Addr::LOCALHOST.into()),
+            ),
+            Record::from_rdata(
+                name("example.com."),
+                60,
+                RData::NS(NS(name("ns.example.com."))),
+            ),
+        ];
+        assert_eq!(
+            addresses(&records),
+            vec![
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            ]
+        );
+
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.add_answer(Record::from_rdata(
+            name("alias.example.com."),
+            60,
+            RData::CNAME(CNAME(name("www.example.com."))),
+        ));
+        assert_eq!(
+            cname_target(&message, &name("alias.example.com.")),
+            Some(name("www.example.com."))
+        );
+        assert_eq!(cname_target(&message, &name("www.example.com.")), None);
+    }
+
+    #[test]
+    fn lame_responses_have_no_usable_answer_or_delegation() {
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        assert!(is_lame(&message));
+
+        message.add_authority(Record::from_rdata(
+            name("example.com."),
+            60,
+            RData::SOA(SOA::new(
+                name("ns.example.com."),
+                name("hostmaster.example.com."),
+                1,
+                3600,
+                600,
+                86_400,
+                60,
+            )),
+        ));
+        assert!(!is_lame(&message));
+
+        message.metadata.response_code = ResponseCode::NXDomain;
+        assert!(!is_lame(&message));
+
+        message.metadata.response_code = ResponseCode::ServFail;
+        assert!(is_lame(&message));
     }
 }

@@ -184,9 +184,9 @@ impl Server {
             let service = Arc::clone(&service);
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Err(error) = serve_connection(stream, service).await {
-                    debug!(%error, "control connection closed with an error");
-                }
+                let _ = serve_connection(stream, service)
+                    .await
+                    .inspect_err(|error| debug!(%error, "control connection closed with an error"));
             });
         }
     }
@@ -401,6 +401,7 @@ mod tests {
     struct TestService {
         shutdown: CancellationToken,
         stopped: AtomicBool,
+        fail_reload: AtomicBool,
     }
 
     impl TestService {
@@ -408,6 +409,7 @@ mod tests {
             Arc::new(Self {
                 shutdown,
                 stopped: AtomicBool::new(false),
+                fail_reload: AtomicBool::new(false),
             })
         }
     }
@@ -434,7 +436,11 @@ mod tests {
         }
 
         fn reload(&self) -> crate::ReloadFuture<'_> {
-            Box::pin(async { Ok(()) })
+            if self.fail_reload.load(Ordering::SeqCst) {
+                Box::pin(async { Err("reload failed".to_owned()) })
+            } else {
+                Box::pin(async { Ok(()) })
+            }
         }
 
         fn stop(&self) {
@@ -479,9 +485,21 @@ mod tests {
         CancellationToken,
         tokio::task::JoinHandle<Result<(), ControlError>>,
     ) {
+        start_with_owner(path, effective_uid())
+    }
+
+    fn start_with_owner(
+        path: &Path,
+        owner: u32,
+    ) -> (
+        Arc<TestService>,
+        CancellationToken,
+        tokio::task::JoinHandle<Result<(), ControlError>>,
+    ) {
         let shutdown = CancellationToken::new();
         let service = TestService::new(shutdown.clone());
-        let server = Server::bind(path).expect("bind control socket");
+        let mut server = Server::bind(path).expect("bind control socket");
+        server.owner = owner;
         let handle = tokio::spawn(server.run(service.clone(), shutdown.clone()));
         (service, shutdown, handle)
     }
@@ -672,5 +690,246 @@ mod tests {
             .expect("run");
         assert!(service.stopped.load(Ordering::SeqCst));
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn reload_reports_service_errors() {
+        let directory = secure_tempdir();
+        let path = socket_path(&directory);
+        let (service, shutdown, handle) = start(&path);
+        service.fail_reload.store(true, Ordering::SeqCst);
+
+        let response = exchange(&path, b"{\"command\":\"reload\"}\n").await;
+        assert_eq!(
+            response,
+            ControlResponse::Error {
+                message: "reload failed".to_owned()
+            }
+        );
+
+        shutdown.cancel();
+        handle.await.expect("join").expect("run");
+    }
+
+    #[tokio::test]
+    async fn dispatch_returns_every_command_response() {
+        let service = TestService::new(CancellationToken::new());
+        assert_eq!(
+            dispatch(&*service, ControlCommand::Status).await,
+            ControlResponse::Status(service.status())
+        );
+        assert_eq!(
+            dispatch(&*service, ControlCommand::Stats).await,
+            ControlResponse::Stats(Box::new(service.stats()))
+        );
+        assert_eq!(
+            dispatch(&*service, ControlCommand::StatsPrometheus).await,
+            ControlResponse::Prometheus {
+                text: service.prometheus()
+            }
+        );
+        assert_eq!(
+            dispatch(&*service, ControlCommand::Reload).await,
+            ControlResponse::Reloaded
+        );
+        assert_eq!(
+            dispatch(&*service, ControlCommand::Stop).await,
+            ControlResponse::Stopping
+        );
+
+        async fn stream_with(bytes: &[u8]) -> UnixStream {
+            let (mut client, server) = UnixStream::pair().expect("socket pair");
+            client.write_all(bytes).await.expect("write");
+            drop(client);
+            server
+        }
+
+        let mut crlf = stream_with(b"{\"command\":\"stats\"}\r\n").await;
+        assert_eq!(
+            read_request(&mut crlf).await.expect("io").expect("request"),
+            ControlRequest {
+                command: ControlCommand::Stats
+            }
+        );
+
+        let mut unterminated = stream_with(b"{\"command\":\"status\"}").await;
+        assert_eq!(
+            read_request(&mut unterminated)
+                .await
+                .expect("io")
+                .expect("request")
+                .command,
+            ControlCommand::Status
+        );
+
+        let mut empty = stream_with(b"\n").await;
+        assert_eq!(
+            read_request(&mut empty)
+                .await
+                .expect("io")
+                .expect_err("empty"),
+            "empty request"
+        );
+
+        let mut invalid = stream_with(b"not json\n").await;
+        assert!(
+            read_request(&mut invalid)
+                .await
+                .expect("io")
+                .expect_err("invalid")
+                .starts_with("invalid request:")
+        );
+
+        let oversized = vec![b'a'; MAX_REQUEST_BYTES + 1];
+        let mut with_newline = stream_with(&[oversized.as_slice(), b"\n"].concat()).await;
+        assert!(
+            read_request(&mut with_newline)
+                .await
+                .expect("io")
+                .expect_err("too large")
+                .contains("byte limit")
+        );
+        let mut without_newline = stream_with(&oversized).await;
+        assert!(
+            read_request(&mut without_newline)
+                .await
+                .expect("io")
+                .expect_err("too large")
+                .contains("byte limit")
+        );
+    }
+
+    #[tokio::test]
+    async fn accepts_a_world_writable_parent_with_the_sticky_bit() {
+        let directory = secure_tempdir();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o1777))
+            .expect("chmod parent");
+        let path = socket_path(&directory);
+        let server = Server::bind(&path).expect("sticky parent is safe");
+        drop(server);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn guard_ignores_removed_and_replaced_socket_paths() {
+        let directory = secure_tempdir();
+        let path = socket_path(&directory);
+
+        let server = Server::bind(&path).expect("bind");
+        fs::remove_file(&path).expect("remove socket");
+        drop(server);
+        assert!(!path.exists());
+
+        let server = Server::bind(&path).expect("bind again");
+        let replacement = directory.path().join("replacement");
+        fs::write(&replacement, b"replaced").expect("write replacement");
+        fs::rename(&replacement, &path).expect("replace socket");
+        drop(server);
+        assert_eq!(fs::read(&path).expect("replacement remains"), b"replaced");
+    }
+
+    #[tokio::test]
+    async fn rejects_connections_beyond_the_concurrency_limit() {
+        let directory = secure_tempdir();
+        let path = socket_path(&directory);
+        let (_service, shutdown, handle) = start(&path);
+
+        let mut held = Vec::with_capacity(MAX_CONNECTIONS);
+        for _ in 0..MAX_CONNECTIONS {
+            held.push(UnixStream::connect(&path).await.expect("connect"));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let mut extra = UnixStream::connect(&path).await.expect("connect");
+        extra
+            .write_all(b"{\"command\":\"stats\"}\n")
+            .await
+            .expect("write request");
+        let mut response = String::new();
+        let read = tokio::time::timeout(
+            Duration::from_millis(200),
+            extra.read_to_string(&mut response),
+        )
+        .await;
+        assert!(read.is_ok(), "the rejected connection must close promptly");
+        assert!(
+            response.is_empty(),
+            "a connection past the limit gets no reply"
+        );
+
+        drop(held);
+        shutdown.cancel();
+        handle.await.expect("join").expect("run");
+    }
+
+    #[test]
+    fn rejects_paths_outside_a_usable_directory() {
+        let error = Server::bind("/dev/null/dns-rs.sock").expect_err("parent is not a directory");
+        assert!(matches!(error, ControlError::NotDirectory(_)));
+
+        let directory = secure_tempdir();
+        let missing = directory.path().join("missing").join("dns-rs.sock");
+        let error = Server::bind(missing).expect_err("parent does not exist");
+        assert!(matches!(error, ControlError::PathIo { .. }));
+    }
+
+    #[test]
+    fn rejects_paths_with_unexpected_metadata_errors() {
+        let directory = secure_tempdir();
+        let path = directory.path().join("a".repeat(300));
+        let error = Server::bind(path).expect_err("name too long");
+        assert!(matches!(error, ControlError::PathIo { .. }));
+    }
+
+    #[test]
+    fn reports_connect_errors_other_than_connection_refused() {
+        let directory = secure_tempdir();
+        let path = socket_path(&directory);
+        let stale = std::os::unix::net::UnixListener::bind(&path).expect("stale listener");
+        drop(stale);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("chmod socket");
+
+        let error = Server::bind(&path).expect_err("connect is not permitted");
+        assert!(matches!(error, ControlError::PathIo { .. }));
+        assert!(path.exists(), "an unconnectable socket must not be removed");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("restore socket");
+    }
+
+    #[tokio::test]
+    async fn guard_ignores_a_socket_with_a_different_device() {
+        let directory = secure_tempdir();
+        let path = socket_path(&directory);
+        let server = Server::bind(&path).expect("bind");
+        let metadata = fs::symlink_metadata(&path).expect("socket metadata");
+        let guard = SocketGuard {
+            path: path.clone(),
+            dev: metadata.dev().wrapping_add(1),
+            ino: metadata.ino(),
+        };
+
+        drop(guard);
+        assert!(path.exists(), "a device mismatch must keep the socket");
+        drop(server);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn rejects_connections_from_other_uids() {
+        let directory = secure_tempdir();
+        let path = socket_path(&directory);
+        let (_service, shutdown, handle) = start_with_owner(&path, effective_uid().wrapping_add(1));
+
+        let mut stream = UnixStream::connect(&path).await.expect("connect");
+        let mut response = String::new();
+        let read =
+            tokio::time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+                .await
+                .expect("rejected connection must close promptly");
+        assert!(read.is_ok(), "rejected connection read failed: {read:?}");
+        assert!(response.is_empty());
+
+        shutdown.cancel();
+        handle.await.expect("join").expect("run");
     }
 }

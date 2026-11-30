@@ -217,10 +217,13 @@ fn message_id() -> u16 {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::net::TcpListener;
     use std::thread;
 
     use dns_config::ListenAddress;
-    use dns_proto::{MessageType, Name, OpCode, RData, Record, decode, encode};
+    use dns_proto::{MessageType, Name, OpCode, RData, Record, ResponseCode, decode, encode};
+    use tempfile::tempdir;
 
     use super::*;
 
@@ -292,5 +295,302 @@ mod tests {
         };
         probe.run().expect("probe succeeds");
         responder.join().expect("responder exits");
+    }
+
+    fn test_options(address: Option<IpAddr>, port: Option<u16>, name: &str) -> Options<'_> {
+        Options {
+            address,
+            port,
+            name,
+            timeout: Duration::from_secs(2),
+            tcp: false,
+        }
+    }
+
+    fn probe(address: SocketAddr, tcp: bool) -> Probe {
+        Probe {
+            address,
+            name: Name::from_ascii("localhost.").expect("valid name"),
+            timeout: Duration::from_secs(2),
+            tcp,
+        }
+    }
+
+    #[test]
+    fn explicit_address_and_port_override_the_configuration() {
+        let mut config = Config::default();
+        config.server.port = 5353;
+        let options = test_options(
+            Some("127.0.0.1".parse().expect("address")),
+            Some(5355),
+            "example.com",
+        );
+        let resolved = probe_from_config(&config, &options).expect("probe");
+        assert_eq!(resolved.address, "127.0.0.1:5355".parse().expect("socket"));
+        assert_eq!(resolved.name.to_ascii(), "example.com.");
+        assert!(!resolved.tcp);
+
+        let options = test_options(Some("::1".parse().expect("address")), None, "localhost.");
+        let resolved = probe_from_config(&config, &options).expect("probe");
+        assert_eq!(resolved.address, "[::1]:5353".parse().expect("socket"));
+        assert_eq!(resolved.name.to_ascii(), "localhost.");
+    }
+
+    #[test]
+    fn tcp_can_be_forced_for_an_explicit_address() {
+        let mut config = Config::default();
+        config.server.do_udp = false;
+        let options = test_options(
+            Some("127.0.0.1".parse().expect("address")),
+            None,
+            "localhost.",
+        );
+        let resolved = probe_from_config(&config, &options).expect("probe");
+        assert_eq!(resolved.address, "127.0.0.1:53".parse().expect("socket"));
+        assert!(resolved.tcp);
+
+        config.server.do_udp = true;
+        let mut forced = test_options(
+            Some("127.0.0.1".parse().expect("address")),
+            None,
+            "localhost.",
+        );
+        forced.tcp = true;
+        assert!(probe_from_config(&config, &forced).expect("probe").tcp);
+    }
+
+    #[test]
+    fn invalid_probe_names_are_rejected() {
+        let config = Config::default();
+        let long_name = format!("{}.", "a".repeat(64));
+        let options = test_options(
+            Some("127.0.0.1".parse().expect("address")),
+            None,
+            &long_name,
+        );
+        let error = probe_from_config(&config, &options).expect_err("invalid name");
+        assert!(error.to_string().contains("invalid probe name"));
+    }
+
+    #[test]
+    fn listener_selection_skips_disabled_families_and_transports() {
+        let mut config = Config::default();
+        config.server.port = 53;
+        config.server.interfaces = vec![listener("::", 53), listener("0.0.0.0", 53)];
+
+        config.server.do_ip6 = false;
+        let (address, _) = select_listener(&config).expect("IPv4 listener");
+        assert_eq!(address, "127.0.0.1:53".parse().expect("socket"));
+
+        config.server.do_ip4 = false;
+        config.server.do_ip6 = true;
+        let (address, _) = select_listener(&config).expect("IPv6 listener");
+        assert_eq!(address, "[::1]:53".parse().expect("socket"));
+
+        config.server.do_ip6 = false;
+        assert!(select_listener(&config).is_none());
+
+        config.server.do_ip4 = true;
+        config.server.do_udp = false;
+        config.server.do_tcp = false;
+        assert!(select_listener(&config).is_none());
+    }
+
+    #[test]
+    fn wildcard_addresses_are_reached_through_loopback() {
+        let ipv4: IpAddr = "0.0.0.0".parse().expect("address");
+        let ipv6: IpAddr = "::".parse().expect("address");
+        let specific: IpAddr = "192.0.2.1".parse().expect("address");
+        assert_eq!(
+            loopback_for(ipv4, 53),
+            "127.0.0.1:53".parse().expect("socket")
+        );
+        assert_eq!(loopback_for(ipv6, 53), "[::1]:53".parse().expect("socket"));
+        assert_eq!(
+            loopback_for(specific, 53),
+            "192.0.2.1:53".parse().expect("socket")
+        );
+    }
+
+    fn udp_responder<F>(respond: F) -> (SocketAddr, thread::JoinHandle<()>)
+    where
+        F: FnOnce(&Message) -> Vec<u8> + Send + 'static,
+    {
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind responder");
+        let address = server.local_addr().expect("responder address");
+        let handle = thread::spawn(move || {
+            let mut buffer = [0_u8; 4096];
+            let (len, peer) = server.recv_from(&mut buffer).expect("receive query");
+            let query = decode(&buffer[..len]).expect("decode query");
+            let response = respond(&query);
+            server.send_to(&response, peer).expect("send response");
+        });
+        (address, handle)
+    }
+
+    #[test]
+    fn mismatched_and_malformed_responses_fail_the_probe() {
+        let (address, responder) = udp_responder(|query| {
+            let response =
+                Message::new(query.metadata.id ^ 1, MessageType::Response, OpCode::Query);
+            encode(&response).expect("encode response")
+        });
+        let error = probe(address, false).run().expect_err("id mismatch");
+        assert!(error.to_string().contains("did not match"));
+        responder.join().expect("responder exits");
+
+        let (address, responder) = udp_responder(|query| {
+            let response = Message::new(query.metadata.id, MessageType::Query, OpCode::Query);
+            encode(&response).expect("encode response")
+        });
+        let error = probe(address, false)
+            .run()
+            .expect_err("query instead of response");
+        assert!(error.to_string().contains("did not match"));
+        responder.join().expect("responder exits");
+
+        let (address, responder) = udp_responder(|query| {
+            let mut response =
+                Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+            response.metadata.response_code = ResponseCode::ServFail;
+            encode(&response).expect("encode response")
+        });
+        let error = probe(address, false).run().expect_err("SERVFAIL");
+        assert!(error.to_string().contains("healthcheck query returned"));
+        responder.join().expect("responder exits");
+
+        let (address, responder) = udp_responder(|_| vec![0, 1, 2]);
+        let error = probe(address, false)
+            .run()
+            .expect_err("undecodable response");
+        assert!(error.to_string().contains("failed to decode"));
+        responder.join().expect("responder exits");
+    }
+
+    #[test]
+    fn udp_timeouts_are_reported() {
+        let reserved = UdpSocket::bind("127.0.0.1:0").expect("reserve a port");
+        let address = reserved.local_addr().expect("local address");
+        drop(reserved);
+        let mut timed = probe(address, false);
+        timed.timeout = Duration::from_millis(50);
+
+        let error = timed.run().expect_err("no responder");
+        assert!(error.to_string().contains("no DNS response"));
+    }
+
+    #[test]
+    fn tcp_probes_exchange_length_prefixed_messages() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind TCP responder");
+        let address = listener.local_addr().expect("responder address");
+        let responder = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept probe");
+            let mut prefix = [0_u8; 2];
+            stream.read_exact(&mut prefix).expect("read length");
+            let mut query = vec![0_u8; usize::from(u16::from_be_bytes(prefix))];
+            stream.read_exact(&mut query).expect("read query");
+            let query = decode(&query).expect("decode query");
+            let mut response =
+                Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+            response.add_query(query.queries[0].clone());
+            let wire = encode(&response).expect("encode response");
+            stream
+                .write_all(
+                    &u16::try_from(wire.len())
+                        .expect("short response")
+                        .to_be_bytes(),
+                )
+                .expect("write length");
+            stream.write_all(&wire).expect("write response");
+        });
+
+        probe(address, true).run().expect("TCP probe succeeds");
+        responder.join().expect("responder exits");
+    }
+
+    #[test]
+    fn tcp_connection_failures_are_reported() {
+        let reserved = TcpListener::bind("127.0.0.1:0").expect("reserve a port");
+        let address = reserved.local_addr().expect("local address");
+        drop(reserved);
+        let mut timed = probe(address, true);
+        timed.timeout = Duration::from_millis(200);
+
+        let error = timed.run().expect_err("no listener");
+        assert!(error.to_string().contains("no DNS response"));
+    }
+
+    #[test]
+    fn run_probes_the_first_listener_from_the_configuration() {
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind responder");
+        let address = server.local_addr().expect("responder address");
+        let responder = thread::spawn(move || {
+            let mut buffer = [0_u8; 512];
+            let (len, peer) = server.recv_from(&mut buffer).expect("receive query");
+            let query = decode(&buffer[..len]).expect("decode query");
+            let mut response =
+                Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+            response.add_query(query.queries[0].clone());
+            server
+                .send_to(&encode(&response).expect("encode response"), peer)
+                .expect("send response");
+        });
+
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("dns-rs.conf");
+        fs::write(
+            &path,
+            format!("server:\n    interface: 127.0.0.1@{}\n", address.port()),
+        )
+        .expect("write config");
+
+        run(&path, &test_options(None, None, "localhost.")).expect("healthcheck succeeds");
+        responder.join().expect("responder exits");
+    }
+
+    #[test]
+    fn run_reports_tcp_probes_as_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind TCP responder");
+        let address = listener.local_addr().expect("responder address");
+        let responder = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept probe");
+            let mut prefix = [0_u8; 2];
+            stream.read_exact(&mut prefix).expect("read length");
+            let mut query = vec![0_u8; usize::from(u16::from_be_bytes(prefix))];
+            stream.read_exact(&mut query).expect("read query");
+            let query = decode(&query).expect("decode query");
+            let mut response =
+                Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+            response.add_query(query.queries[0].clone());
+            let wire = encode(&response).expect("encode response");
+            stream
+                .write_all(
+                    &u16::try_from(wire.len())
+                        .expect("short response")
+                        .to_be_bytes(),
+                )
+                .expect("write length");
+            stream.write_all(&wire).expect("write response");
+        });
+
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("dns-rs.conf");
+        fs::write(&path, "server:\n    interface: 127.0.0.1@5353\n").expect("write config");
+        let mut options = test_options(Some(address.ip()), Some(address.port()), "localhost.");
+        options.tcp = true;
+
+        run(&path, &options).expect("healthcheck succeeds");
+        responder.join().expect("responder exits");
+    }
+
+    #[test]
+    fn run_reports_a_missing_configuration() {
+        let directory = tempdir().expect("tempdir");
+        let error = run(
+            &directory.path().join("missing.conf"),
+            &test_options(None, None, "localhost."),
+        )
+        .expect_err("missing config");
+        assert!(error.to_string().contains("failed to load configuration"));
     }
 }

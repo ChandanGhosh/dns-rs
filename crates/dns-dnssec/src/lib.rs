@@ -12,6 +12,8 @@
 mod autotrust;
 mod crypto;
 mod denial;
+#[cfg(test)]
+mod test_support;
 mod trust;
 mod validator;
 
@@ -166,7 +168,7 @@ mod tests {
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    use super::{DnssecError, verify_ed25519};
+    use super::{BogusReason, DnssecError, Security, verify_ed25519};
 
     #[test]
     fn verifies_ed25519_signatures() {
@@ -195,5 +197,39 @@ mod tests {
         )
         .expect_err("signature must not verify");
         assert!(matches!(error, DnssecError::BadSignature));
+    }
+
+    #[test]
+    fn every_dnssec_error_maps_to_a_bogus_reason() {
+        let cases = [
+            (DnssecError::InvalidKey, BogusReason::Malformed),
+            (DnssecError::BadSignature, BogusReason::Signature),
+            (DnssecError::Expired, BogusReason::Expired),
+            (DnssecError::NotYetValid, BogusReason::NotYetValid),
+            (
+                DnssecError::UnsupportedAlgorithm,
+                BogusReason::UnsupportedAlgorithm,
+            ),
+            (DnssecError::KeyTagMismatch, BogusReason::KeyTagMismatch),
+            (DnssecError::MissingKey, BogusReason::MissingKey),
+            (DnssecError::MissingSignature, BogusReason::MissingSignature),
+            (DnssecError::Malformed, BogusReason::Malformed),
+            (
+                DnssecError::DenialOfExistence,
+                BogusReason::DenialOfExistence,
+            ),
+            (DnssecError::IterationLimit, BogusReason::IterationLimit),
+        ];
+        for (error, expected) in cases {
+            let message = format!("{error}");
+            assert_eq!(BogusReason::from(error), expected, "{message}");
+        }
+    }
+
+    #[test]
+    fn only_bogus_security_states_are_unacceptable() {
+        assert!(Security::Secure.is_acceptable());
+        assert!(Security::Insecure.is_acceptable());
+        assert!(!Security::Bogus(BogusReason::Signature).is_acceptable());
     }
 }

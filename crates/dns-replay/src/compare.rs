@@ -221,4 +221,123 @@ mod tests {
         let problems = compare_answer(&entry, &actual, &HashMap::new());
         assert!(problems.iter().any(|problem| problem.starts_with("rcode:")));
     }
+
+    #[test]
+    fn compares_all_sections_flags_and_address_aliases() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use dns_proto::{RData, Record};
+
+        let name = Name::from_ascii("www.example.com.").expect("name");
+        let mut actual = Message::new(7, MessageType::Response, OpCode::Query);
+        actual.metadata.authoritative = true;
+        actual.metadata.truncation = true;
+        actual.metadata.recursion_desired = true;
+        actual.metadata.recursion_available = true;
+        actual.metadata.authentic_data = true;
+        actual.metadata.checking_disabled = true;
+        actual
+            .queries
+            .push(Query::query(name.clone(), RecordType::A));
+        for section in [
+            &mut actual.answers,
+            &mut actual.authorities,
+            &mut actual.additionals,
+        ] {
+            section.push(Record::from_rdata(
+                name.clone(),
+                60,
+                RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+            ));
+        }
+        let aliases = HashMap::from([(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )]);
+        let record_line = RecordLine {
+            owner: "WWW.EXAMPLE.COM".to_owned(),
+            ttl: None,
+            class: "in".to_owned(),
+            rtype: "a".to_owned(),
+            rdata: vec!["127.0.0.1".to_owned()],
+        };
+        let entry = Entry {
+            replies: vec![Reply {
+                flags: crate::model::EntryFlags {
+                    qr: true,
+                    aa: true,
+                    tc: true,
+                    rd: true,
+                    ra: true,
+                    ad: true,
+                    cd: true,
+                },
+                question: vec![RecordLine {
+                    rdata: Vec::new(),
+                    ..record_line.clone()
+                }],
+                answer: vec![record_line.clone()],
+                authority: vec![record_line.clone()],
+                additional: vec![record_line],
+                ..Reply::default()
+            }],
+            ..Entry::default()
+        };
+
+        assert!(compare_answer(&entry, &actual, &aliases).is_empty());
+
+        let mut mismatched = entry.clone();
+        mismatched.replies[0].answer[0].rdata = vec!["192.0.2.9".to_owned()];
+        let problems = compare_answer(&mismatched, &actual, &aliases);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.starts_with("answer:"))
+        );
+    }
+
+    #[test]
+    fn reports_every_asserted_flag_mismatch() {
+        let actual = Message::new(7, MessageType::Query, OpCode::Query);
+        let entry = Entry {
+            replies: vec![Reply {
+                flags: EntryFlags {
+                    qr: true,
+                    aa: true,
+                    tc: true,
+                    rd: true,
+                    ra: true,
+                    ad: true,
+                    cd: true,
+                },
+                ..Reply::default()
+            }],
+            ..Entry::default()
+        };
+
+        let problems = compare_answer(&entry, &actual, &HashMap::new());
+        for expected in [
+            "QR flag: expected response",
+            "AA flag: expected authoritative answer",
+            "TC flag: expected truncated answer",
+            "RD flag: expected recursion desired",
+            "RA flag: expected recursion available",
+            "AD flag: expected authentic data",
+            "CD flag: expected checking disabled",
+        ] {
+            assert!(
+                problems.iter().any(|problem| problem == expected),
+                "{expected} missing from {problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reports_an_entry_without_a_reply() {
+        let actual = Message::new(7, MessageType::Response, OpCode::Query);
+        assert_eq!(
+            compare_answer(&Entry::default(), &actual, &HashMap::new()),
+            vec!["entry has no reply".to_owned()]
+        );
+    }
 }

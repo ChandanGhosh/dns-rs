@@ -150,4 +150,13 @@ mod tests {
         assert!(!append_empty_opt(&mut wire, 1232, false));
         assert_eq!(wire.len(), 11);
     }
+
+    #[test]
+    fn append_opt_rejects_arcount_overflow() {
+        let mut wire = response_wire();
+        wire[10..12].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(!append_empty_opt(&mut wire, 1232, false));
+        assert_eq!(wire.len(), response_wire().len());
+        assert_eq!(u16::from_be_bytes([wire[10], wire[11]]), u16::MAX);
+    }
 }

@@ -1883,10 +1883,11 @@ fn parse_port(value: &str) -> Result<u16, String> {
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
+    use std::path::PathBuf;
 
     use super::{
-        AccessAction, AccessControl, Config, ForwardTarget, ListenAddress, LocalZoneType,
-        ThreadCount,
+        AccessAction, AccessControl, AccessControlView, Config, ForwardTarget, ListenAddress,
+        LocalZoneType, ThreadCount, validate_target,
     };
 
     #[test]
@@ -2260,5 +2261,1122 @@ mod tests {
         };
         let error = config.validate().expect_err("duplicate must fail");
         assert!(error.to_string().contains("duplicate private-domain"));
+    }
+
+    fn assert_validation_error(mutate: impl FnOnce(&mut Config), fragment: &str) {
+        let mut config = Config::default();
+        mutate(&mut config);
+        let error = config
+            .validate()
+            .expect_err("configuration must be invalid");
+        assert!(
+            error.to_string().contains(fragment),
+            "expected error containing {fragment:?}, got {error}"
+        );
+    }
+
+    #[test]
+    fn default_config_is_valid() {
+        Config::default()
+            .validate()
+            .expect("default config is valid");
+    }
+
+    #[test]
+    fn server_validation_rejects_missing_interfaces() {
+        assert_validation_error(
+            |config| config.server.interfaces.clear(),
+            "at least one interface must be configured",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_zero_port() {
+        assert_validation_error(
+            |config| config.server.port = 0,
+            "server port must be between 1 and 65535",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_zero_thread_count() {
+        assert_validation_error(
+            |config| config.server.num_threads = ThreadCount::Fixed(0),
+            "num-threads must be between",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_disabled_ip_families() {
+        assert_validation_error(
+            |config| {
+                config.server.do_ip4 = false;
+                config.server.do_ip6 = false;
+            },
+            "at least one of do-ip4 or do-ip6 must be enabled",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_disabled_transports() {
+        assert_validation_error(
+            |config| {
+                config.server.do_udp = false;
+                config.server.do_tcp = false;
+            },
+            "at least one of do-udp or do-tcp must be enabled",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_empty_username() {
+        assert_validation_error(
+            |config| config.server.username = Some(String::new()),
+            "username must not be empty",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_small_edns_buffer() {
+        assert_validation_error(
+            |config| config.server.edns_buffer_size = 511,
+            "edns-buffer-size and max-udp-size must be at least 512",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_small_max_udp_size() {
+        assert_validation_error(
+            |config| config.server.max_udp_size = 511,
+            "edns-buffer-size and max-udp-size must be at least 512",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_inverted_cache_ttl_bounds() {
+        assert_validation_error(
+            |config| {
+                config.server.cache_min_ttl = 100;
+                config.server.cache_max_ttl = 99;
+            },
+            "cache-min-ttl must not exceed cache-max-ttl",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_zero_rrset_cache_budget() {
+        assert_validation_error(
+            |config| config.server.rrset_cache_max_bytes = 0,
+            "cache byte budgets must be greater than zero",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_inverted_ttl_bounds() {
+        assert_validation_error(
+            |config| {
+                config.server.min_ttl = 2;
+                config.server.max_ttl = 1;
+            },
+            "min-ttl must not exceed max-ttl",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_zero_concurrency_limit() {
+        assert_validation_error(
+            |config| config.server.max_concurrent_queries_per_client = 0,
+            "max-concurrent-queries-per-client must be at least 1",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_zero_infra_cache_size() {
+        assert_validation_error(
+            |config| config.server.infra_cache_numhosts = 0,
+            "infra-cache-numhosts must be at least 1",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_empty_private_address() {
+        assert_validation_error(
+            |config| config.server.private_address = vec![String::new()],
+            "private-address must not be empty",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_empty_do_not_query_address() {
+        assert_validation_error(
+            |config| config.server.do_not_query_address = vec![String::new()],
+            "do-not-query-address must not be empty",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_invalid_do_not_query_address() {
+        assert_validation_error(
+            |config| config.server.do_not_query_address = vec!["nope".to_owned()],
+            "invalid do-not-query-address",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_invalid_domain_insecure() {
+        assert_validation_error(
+            |config| config.server.domain_insecure = vec![format!("{}.", "a".repeat(64))],
+            "invalid domain name",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_tls_key_without_certificate() {
+        assert_validation_error(
+            |config| config.server.tls_service_key = Some(PathBuf::from("/tmp/key.pem")),
+            "tls-service-key and tls-service-pem must be set together",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_zero_tls_port() {
+        assert_validation_error(
+            |config| config.server.tls_port = 0,
+            "tls-port and https-port must be between 1 and 65535",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_zero_https_port() {
+        assert_validation_error(
+            |config| config.server.https_port = 0,
+            "tls-port and https-port must be between 1 and 65535",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_equal_tls_ports() {
+        assert_validation_error(
+            |config| config.server.https_port = config.server.tls_port,
+            "tls-port and https-port must differ",
+        );
+    }
+
+    #[test]
+    fn server_validation_rejects_relative_http_endpoint() {
+        assert_validation_error(
+            |config| config.server.http_endpoint = "dns-query".to_owned(),
+            "http-endpoint must start with '/'",
+        );
+    }
+
+    #[test]
+    fn server_validation_accepts_one_ip_family_and_one_transport() {
+        for (do_ip4, do_ip6) in [(true, false), (false, true)] {
+            let mut config = Config::default();
+            config.server.do_ip4 = do_ip4;
+            config.server.do_ip6 = do_ip6;
+            config.validate().expect("one IP family is enough");
+        }
+        for (do_udp, do_tcp) in [(true, false), (false, true)] {
+            let mut config = Config::default();
+            config.server.do_udp = do_udp;
+            config.server.do_tcp = do_tcp;
+            config.validate().expect("one transport is enough");
+        }
+    }
+
+    #[test]
+    fn zone_validation_accepts_host_and_url_only_zones() {
+        let mut config = Config {
+            forward_zones: vec![super::ForwardZoneConfig {
+                name: ".".to_owned(),
+                forward_hosts: vec!["resolver.example".to_owned()],
+                ..super::ForwardZoneConfig::default()
+            }],
+            stub_zones: vec![super::StubZoneConfig {
+                name: "stub.example.".to_owned(),
+                stub_hosts: vec!["ns.example".to_owned()],
+                ..super::StubZoneConfig::default()
+            }],
+            auth_zones: vec![super::AuthZoneConfig {
+                name: "auth.example.".to_owned(),
+                urls: vec!["https://example.invalid/zone".to_owned()],
+                ..super::AuthZoneConfig::default()
+            }],
+            ..Config::default()
+        };
+        config
+            .validate()
+            .expect("host and URL lists satisfy the zones");
+
+        config.auth_zones = vec![super::AuthZoneConfig {
+            name: "auth.example.".to_owned(),
+            primaries: vec!["192.0.2.1".to_owned()],
+            ..super::AuthZoneConfig::default()
+        }];
+        config
+            .validate()
+            .expect("a primary satisfies the auth zone");
+
+        config.auth_zones = vec![super::AuthZoneConfig {
+            name: "auth.example.".to_owned(),
+            fallback_enabled: true,
+            ..super::AuthZoneConfig::default()
+        }];
+        let error = config
+            .validate()
+            .expect_err("fallback alone is not a source");
+        assert!(error.to_string().contains("no zonefile, primary, or url"));
+    }
+
+    #[test]
+    fn zone_validation_rejects_incomplete_hand_built_targets() {
+        let mut config = Config {
+            forward_zones: vec![super::ForwardZoneConfig {
+                name: ".".to_owned(),
+                forward_addrs: vec![super::ForwardTarget {
+                    addr: None,
+                    host: Some("resolver.example".to_owned()),
+                    tls_name: None,
+                    https_path: None,
+                    port: 53,
+                }],
+                ..super::ForwardZoneConfig::default()
+            }],
+            ..Config::default()
+        };
+        let error = config
+            .validate()
+            .expect_err("plain target needs an address");
+        assert!(error.to_string().contains("target without an address"));
+
+        config.forward_zones[0].forward_addrs = vec![super::ForwardTarget {
+            addr: None,
+            host: None,
+            tls_name: None,
+            https_path: Some("/dns-query".to_owned()),
+            port: 443,
+        }];
+        let error = config
+            .validate()
+            .expect_err("HTTPS target needs a hostname");
+        assert!(
+            error
+                .to_string()
+                .contains("HTTPS target without a hostname")
+        );
+
+        let target = super::ForwardTarget {
+            addr: None,
+            host: None,
+            tls_name: None,
+            https_path: None,
+            port: 53,
+        };
+        assert_eq!(target.to_string(), "");
+    }
+
+    #[test]
+    fn validate_target_checks_https_hosts_and_plain_addresses() {
+        let plain = ForwardTarget::new("192.0.2.1:53".parse().expect("socket address"), None);
+        let https =
+            ForwardTarget::https("resolver.example".to_owned(), 443, "/dns-query".to_owned());
+        validate_target("stub-zone", "stub.example.", &plain).expect("plain target");
+        validate_target("stub-zone", "stub.example.", &https).expect("HTTPS target");
+
+        let https_without_host = ForwardTarget {
+            addr: None,
+            host: None,
+            tls_name: None,
+            https_path: Some("/dns-query".to_owned()),
+            port: 443,
+        };
+        let error = validate_target("stub-zone", "stub.example.", &https_without_host)
+            .expect_err("HTTPS target needs a hostname");
+        assert!(
+            error
+                .to_string()
+                .contains("HTTPS target without a hostname")
+        );
+
+        let plain_without_address = ForwardTarget {
+            addr: None,
+            host: Some("resolver.example".to_owned()),
+            tls_name: None,
+            https_path: None,
+            port: 53,
+        };
+        let error = validate_target("stub-zone", "stub.example.", &plain_without_address)
+            .expect_err("plain target needs an address");
+        assert!(error.to_string().contains("target without an address"));
+    }
+
+    #[test]
+    fn remote_control_validation_rejects_enabled_without_interfaces() {
+        assert_validation_error(
+            |config| {
+                config.remote_control.enabled = true;
+                config.remote_control.interfaces.clear();
+            },
+            "control-interface must be set when control-enable is enabled",
+        );
+    }
+
+    fn forward_zone(name: &str) -> super::ForwardZoneConfig {
+        super::ForwardZoneConfig {
+            name: name.to_owned(),
+            forward_addrs: vec!["192.0.2.1".parse().expect("valid forward target")],
+            ..super::ForwardZoneConfig::default()
+        }
+    }
+
+    fn stub_zone(name: &str) -> super::StubZoneConfig {
+        super::StubZoneConfig {
+            name: name.to_owned(),
+            stub_addrs: vec!["192.0.2.53".parse().expect("valid stub target")],
+            ..super::StubZoneConfig::default()
+        }
+    }
+
+    fn auth_zone(name: &str) -> super::AuthZoneConfig {
+        super::AuthZoneConfig {
+            name: name.to_owned(),
+            zonefile: Some(PathBuf::from("/tmp/auth.zone")),
+            ..super::AuthZoneConfig::default()
+        }
+    }
+
+    fn local_zone(name: &str) -> super::LocalZoneConfig {
+        super::LocalZoneConfig {
+            name: name.to_owned(),
+            ..super::LocalZoneConfig::default()
+        }
+    }
+
+    #[test]
+    fn thread_count_display_and_serde_round_trip() {
+        assert_eq!(ThreadCount::Fixed(4).to_string(), "4");
+        assert!(ThreadCount::Auto.to_string().starts_with("auto ("));
+
+        let auto: Config = toml::from_str("[server]\nnum_threads = \"auto\"\n")
+            .expect("deserialize automatic thread count");
+        assert_eq!(auto.server.num_threads, ThreadCount::Auto);
+        assert!(
+            toml::to_string(&auto)
+                .expect("serialize automatic thread count")
+                .contains("num_threads = \"auto\"")
+        );
+
+        let fixed = Config {
+            server: super::ServerConfig {
+                num_threads: ThreadCount::Fixed(4),
+                ..super::ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(
+            toml::to_string(&fixed)
+                .expect("serialize fixed thread count")
+                .contains("num_threads = 4")
+        );
+    }
+
+    #[test]
+    fn thread_count_deserialization_rejects_invalid_values() {
+        let negative = toml::from_str::<Config>("[server]\nnum_threads = -1\n")
+            .expect_err("negative thread count must fail")
+            .to_string();
+        assert!(negative.contains("thread count must not be negative"));
+
+        let invalid = toml::from_str::<Config>("[server]\nnum_threads = \"sometimes\"\n")
+            .expect_err("non-numeric thread count must fail")
+            .to_string();
+        assert!(invalid.contains("expected a thread count or \"auto\""));
+    }
+
+    #[test]
+    fn listen_address_display_parse_errors_and_serde() {
+        let ipv6 = "::1"
+            .parse::<ListenAddress>()
+            .expect("valid IPv6 listen address");
+        assert_eq!(ipv6.port, None);
+        assert_eq!(ipv6.to_string(), "::1");
+
+        assert_eq!(
+            "".parse::<ListenAddress>()
+                .expect_err("empty address must fail"),
+            "empty interface address"
+        );
+        assert!(
+            "eth0"
+                .parse::<ListenAddress>()
+                .expect_err("interface names are unsupported")
+                .contains("interface names are not supported yet")
+        );
+        assert!(
+            "127.0.0.1@abc"
+                .parse::<ListenAddress>()
+                .expect_err("non-numeric port must fail")
+                .contains("invalid port")
+        );
+        assert!(
+            "127.0.0.1@0"
+                .parse::<ListenAddress>()
+                .expect_err("zero port must fail")
+                .contains("port must be between 1 and 65535")
+        );
+
+        let config: Config = toml::from_str("[server]\ninterfaces = [\"127.0.0.1@5353\"]\n")
+            .expect("deserialize listen address");
+        assert_eq!(config.server.interfaces[0].to_string(), "127.0.0.1@5353");
+        assert!(
+            toml::to_string(&config)
+                .expect("serialize listen address")
+                .contains("interfaces = [\"127.0.0.1@5353\"]")
+        );
+    }
+
+    #[test]
+    fn access_action_display_parse_and_aliases() {
+        for action in [
+            AccessAction::Allow,
+            AccessAction::Deny,
+            AccessAction::Refuse,
+            AccessAction::AllowSnoop,
+            AccessAction::AllowSetrd,
+            AccessAction::AllowCookie,
+            AccessAction::DenyNonLocal,
+            AccessAction::RefuseNonLocal,
+        ] {
+            assert_eq!(
+                action
+                    .to_string()
+                    .parse::<AccessAction>()
+                    .expect("action round-trip"),
+                action
+            );
+        }
+        assert_eq!(AccessAction::AllowSnoop.to_string(), "allow_snoop");
+        assert_eq!(AccessAction::AllowCookie.to_string(), "allow_cookie");
+        assert_eq!(
+            "deny-non-local"
+                .parse::<AccessAction>()
+                .expect("hyphenated alias"),
+            AccessAction::DenyNonLocal
+        );
+        assert!(
+            "bogus"
+                .parse::<AccessAction>()
+                .expect_err("unknown action must fail")
+                .to_string()
+                .contains("unknown access-control action")
+        );
+    }
+
+    #[test]
+    fn access_control_parse_errors_and_serde() {
+        assert_eq!(
+            "".parse::<AccessControl>()
+                .expect_err("missing network must fail"),
+            "missing network in access-control entry"
+        );
+        assert_eq!(
+            "192.0.2.0/24"
+                .parse::<AccessControl>()
+                .expect_err("missing action must fail"),
+            "missing action in access-control entry"
+        );
+        assert!(
+            "192.0.2.0/24 allow extra"
+                .parse::<AccessControl>()
+                .expect_err("trailing data must fail")
+                .to_string()
+                .contains("unexpected trailing data")
+        );
+        assert!(
+            "bad allow"
+                .parse::<AccessControl>()
+                .expect_err("invalid network must fail")
+                .to_string()
+                .contains("invalid access-control network")
+        );
+
+        let control = "192.0.2.0/24 allow_snoop"
+            .parse::<AccessControl>()
+            .expect("valid access control");
+        assert_eq!(control.to_string(), "192.0.2.0/24 allow_snoop");
+
+        let config: Config =
+            toml::from_str("[server]\naccess_control = [\"192.0.2.0/24 allow_snoop\"]\n")
+                .expect("deserialize access control");
+        assert_eq!(config.server.access_control, vec![control]);
+        assert!(
+            toml::to_string(&config)
+                .expect("serialize access control")
+                .contains("access_control = [\"192.0.2.0/24 allow_snoop\"]")
+        );
+    }
+
+    #[test]
+    fn access_control_view_parse_errors_and_serde() {
+        let mapping = "10.0.0.0/8 trusted"
+            .parse::<AccessControlView>()
+            .expect("valid access-control-view");
+        assert_eq!(mapping.to_string(), "10.0.0.0/8 trusted");
+
+        assert_eq!(
+            "".parse::<AccessControlView>()
+                .expect_err("missing network must fail"),
+            "missing network in access-control-view entry"
+        );
+        assert_eq!(
+            "10.0.0.0/8"
+                .parse::<AccessControlView>()
+                .expect_err("missing view must fail"),
+            "missing view name in access-control-view entry"
+        );
+        assert!(
+            "10.0.0.0/8 trusted extra"
+                .parse::<AccessControlView>()
+                .expect_err("trailing data must fail")
+                .to_string()
+                .contains("unexpected trailing data")
+        );
+        assert!(
+            "bad trusted"
+                .parse::<AccessControlView>()
+                .expect_err("invalid network must fail")
+                .to_string()
+                .contains("invalid network")
+        );
+
+        let config: Config =
+            toml::from_str("[server]\naccess_control_view = [\"10.0.0.0/8 trusted\"]\n")
+                .expect("deserialize access-control-view");
+        assert_eq!(config.server.access_control_view, vec![mapping]);
+        assert!(
+            toml::to_string(&config)
+                .expect("serialize access-control-view")
+                .contains("access_control_view = [\"10.0.0.0/8 trusted\"]")
+        );
+    }
+
+    #[test]
+    fn local_zone_type_round_trip_and_defaults() {
+        for zone_type in [
+            LocalZoneType::Deny,
+            LocalZoneType::Refuse,
+            LocalZoneType::Static,
+            LocalZoneType::Transparent,
+            LocalZoneType::Redirect,
+            LocalZoneType::Typetransparent,
+            LocalZoneType::Inform,
+            LocalZoneType::InformDeny,
+            LocalZoneType::InformRedirect,
+            LocalZoneType::AlwaysTransparent,
+            LocalZoneType::AlwaysRefuse,
+            LocalZoneType::AlwaysNxdomain,
+            LocalZoneType::AlwaysNodata,
+            LocalZoneType::AlwaysDeny,
+            LocalZoneType::AlwaysNull,
+            LocalZoneType::BlockA,
+            LocalZoneType::BlockAaaa,
+            LocalZoneType::BlockAWdata,
+            LocalZoneType::BlockAaaaWdata,
+            LocalZoneType::Nodefault,
+        ] {
+            assert_eq!(
+                zone_type
+                    .to_string()
+                    .parse::<LocalZoneType>()
+                    .expect("zone type round-trip"),
+                zone_type
+            );
+        }
+
+        assert_eq!(LocalZoneType::default(), LocalZoneType::Static);
+        assert_eq!(
+            LocalZoneType::Typetransparent.to_string(),
+            "typetransparent"
+        );
+        assert_eq!(
+            "type-transparent"
+                .parse::<LocalZoneType>()
+                .expect("hyphenated alias"),
+            LocalZoneType::Typetransparent
+        );
+        assert_eq!(
+            "block-a-wdata"
+                .parse::<LocalZoneType>()
+                .expect("hyphenated alias"),
+            LocalZoneType::BlockAWdata
+        );
+        assert!(
+            "bogus"
+                .parse::<LocalZoneType>()
+                .expect_err("unknown zone type must fail")
+                .to_string()
+                .contains("unknown local-zone type")
+        );
+
+        assert!(LocalZoneType::Static.uses_local_data());
+        assert!(LocalZoneType::BlockAWdata.uses_local_data());
+        assert!(!LocalZoneType::AlwaysNodata.uses_local_data());
+        assert!(!LocalZoneType::BlockA.uses_local_data());
+
+        let zone = super::LocalZoneConfig::default();
+        assert!(zone.name.is_empty());
+        assert_eq!(zone.zone_type, LocalZoneType::Static);
+        assert!(zone.data.is_empty());
+    }
+
+    #[test]
+    fn forward_target_parse_errors_and_serde() {
+        assert_eq!(
+            "".parse::<ForwardTarget>()
+                .expect_err("empty target must fail"),
+            "empty forwarder address"
+        );
+        assert!(
+            "192.0.2.1#"
+                .parse::<ForwardTarget>()
+                .expect_err("empty TLS name must fail")
+                .to_string()
+                .contains("empty TLS name after '#'")
+        );
+        assert!(
+            "192.0.2.1@abc"
+                .parse::<ForwardTarget>()
+                .expect_err("non-numeric port must fail")
+                .to_string()
+                .contains("invalid port")
+        );
+        assert!(
+            "192.0.2.1@0"
+                .parse::<ForwardTarget>()
+                .expect_err("zero port must fail")
+                .to_string()
+                .contains("port must be between 1 and 65535")
+        );
+        assert!(
+            "example.com"
+                .parse::<ForwardTarget>()
+                .expect_err("hostname must be rejected")
+                .to_string()
+                .contains("is not an IP address; use forward-host")
+        );
+        assert!(
+            "https://"
+                .parse::<ForwardTarget>()
+                .expect_err("missing HTTPS host must fail")
+                .to_string()
+                .contains("HTTPS forwarder is missing a hostname")
+        );
+        assert!(
+            "https://dns.example:"
+                .parse::<ForwardTarget>()
+                .expect_err("invalid HTTPS port must fail")
+                .to_string()
+                .contains("invalid port")
+        );
+        assert!(
+            "https://[::1/dns-query"
+                .parse::<ForwardTarget>()
+                .expect_err("invalid IPv6 authority must fail")
+                .to_string()
+                .contains("invalid IPv6 HTTPS authority")
+        );
+        assert!(
+            "https://[::1]x/dns-query"
+                .parse::<ForwardTarget>()
+                .expect_err("malformed IPv6 authority must fail")
+                .to_string()
+                .contains("invalid HTTPS authority")
+        );
+        assert!(
+            "https://:443/x"
+                .parse::<ForwardTarget>()
+                .expect_err("empty HTTPS host must fail")
+                .to_string()
+                .contains("HTTPS forwarder is missing a hostname")
+        );
+
+        let plain = "192.0.2.1".parse::<ForwardTarget>().expect("plain target");
+        assert_eq!(plain.to_string(), "192.0.2.1@53");
+        let tls = "192.0.2.1@853#tls.example"
+            .parse::<ForwardTarget>()
+            .expect("TLS target");
+        assert_eq!(tls.to_string(), "192.0.2.1@853#tls.example");
+        let https = "https://dns.example"
+            .parse::<ForwardTarget>()
+            .expect("HTTPS target");
+        assert_eq!(https.host.as_deref(), Some("dns.example"));
+        assert_eq!(https.port(), 443);
+        assert_eq!(https.https_path.as_deref(), Some("/dns-query"));
+        assert_eq!(https.to_string(), "https://dns.example/dns-query");
+        let ipv6 = "https://[::1]:8443/x"
+            .parse::<ForwardTarget>()
+            .expect("IPv6 HTTPS target");
+        assert_eq!(ipv6.host.as_deref(), Some("::1"));
+        assert_eq!(ipv6.port(), 8443);
+        assert_eq!(ipv6.https_path.as_deref(), Some("/x"));
+
+        let config: Config = toml::from_str(
+            "[[forward_zones]]\nname = \".\"\nforward_addrs = [\n  \"192.0.2.1@853#tls.example\",\n  \"https://dns.example:8443/custom\",\n]\n",
+        )
+        .expect("deserialize forward targets");
+        assert_eq!(config.forward_zones[0].forward_addrs.len(), 2);
+        let serialized = toml::to_string(&config).expect("serialize forward targets");
+        assert!(serialized.contains("192.0.2.1@853#tls.example"));
+        assert!(serialized.contains("https://dns.example:8443/custom"));
+    }
+
+    #[test]
+    fn parses_https_ipv6_authorities_without_explicit_port() {
+        let bracketed = "https://[2001:db8::1]/dns-query"
+            .parse::<ForwardTarget>()
+            .expect("bracketed IPv6 HTTPS target");
+        assert_eq!(bracketed.host.as_deref(), Some("2001:db8::1"));
+        assert_eq!(bracketed.port(), 443);
+
+        let unbracketed = "https://2001:db8::1/dns-query"
+            .parse::<ForwardTarget>()
+            .expect("unbracketed IPv6 HTTPS target");
+        assert_eq!(unbracketed.host.as_deref(), Some("2001:db8::1"));
+        assert_eq!(unbracketed.port(), 443);
+    }
+
+    #[test]
+    fn server_accessors_skip_invalid_entries_and_apply_defaults() {
+        let server = super::ServerConfig {
+            do_not_query_localhost: false,
+            do_not_query_address: vec!["203.0.113.7".to_owned()],
+            ..super::ServerConfig::default()
+        };
+        let networks = server.do_not_query_networks();
+        assert_eq!(networks.len(), 1);
+        assert_eq!(networks[0].to_string(), "203.0.113.7/32");
+        let loopback = "127.0.0.1".parse::<IpAddr>().expect("IPv4 address");
+        assert!(!networks.iter().any(|network| network.contains(&loopback)));
+
+        let server = super::ServerConfig {
+            insecure_lan_zones: false,
+            domain_insecure: vec!["bad..name".to_owned()],
+            ..super::ServerConfig::default()
+        };
+        assert!(server.insecure_domains().is_empty());
+
+        let server = super::ServerConfig {
+            insecure_lan_zones: true,
+            ..super::ServerConfig::default()
+        };
+        assert!(
+            server
+                .insecure_domains()
+                .iter()
+                .any(|name| name.to_ascii() == "10.in-addr.arpa.")
+        );
+
+        let server = super::ServerConfig {
+            private_address: vec!["bad".to_owned(), "192.168.1.1".to_owned()],
+            private_domain: vec![
+                "home.example".to_owned(),
+                "HOME.EXAMPLE.".to_owned(),
+                "bad..name".to_owned(),
+            ],
+            ..super::ServerConfig::default()
+        };
+        let networks = server.private_networks();
+        assert_eq!(networks.len(), 1);
+        assert_eq!(networks[0].to_string(), "192.168.1.1/32");
+        assert_eq!(
+            server.private_domains(),
+            vec![super::Name::from_ascii("home.example.").expect("name")]
+        );
+
+        let domains = super::local_domains();
+        assert!(domains.iter().any(|name| name.to_ascii() == "local."));
+        assert!(
+            domains
+                .iter()
+                .any(|name| name.to_ascii() == "10.in-addr.arpa.")
+        );
+        assert!(!domains.iter().any(|name| name.to_ascii() == "test."));
+    }
+
+    #[test]
+    fn do_not_query_networks_includes_localhost_by_default() {
+        let networks = Config::default().server.do_not_query_networks();
+        assert!(
+            networks
+                .iter()
+                .any(|network| network.to_string() == "127.0.0.0/8")
+        );
+        assert!(
+            networks
+                .iter()
+                .any(|network| network.to_string() == "::1/128")
+        );
+    }
+
+    #[test]
+    fn config_validation_rejects_duplicate_and_malformed_forward_zones() {
+        assert_validation_error(
+            |config| {
+                config.forward_zones = vec![forward_zone("."), forward_zone(".")];
+            },
+            "duplicate forward-zone",
+        );
+        assert_validation_error(
+            |config| {
+                config.forward_zones = vec![forward_zone("")];
+            },
+            "forward-zone is missing a name",
+        );
+        assert_validation_error(
+            |config| {
+                config.forward_zones = vec![forward_zone(&format!("{}.", "a".repeat(64)))];
+            },
+            "invalid forward-zone name",
+        );
+        assert_validation_error(
+            |config| {
+                config.forward_zones = vec![super::ForwardZoneConfig {
+                    name: ".".to_owned(),
+                    ..super::ForwardZoneConfig::default()
+                }];
+            },
+            "has no forward-addr or forward-host",
+        );
+        assert_validation_error(
+            |config| {
+                let mut target = "192.0.2.1".parse::<ForwardTarget>().expect("target");
+                target.port = 0;
+                config.forward_zones = vec![super::ForwardZoneConfig {
+                    name: ".".to_owned(),
+                    forward_addrs: vec![target],
+                    ..super::ForwardZoneConfig::default()
+                }];
+            },
+            "target with port 0",
+        );
+        assert_validation_error(
+            |config| {
+                config.forward_zones = vec![super::ForwardZoneConfig {
+                    name: ".".to_owned(),
+                    forward_addrs: vec![super::ForwardTarget {
+                        addr: None,
+                        host: None,
+                        tls_name: None,
+                        https_path: Some("/dns-query".to_owned()),
+                        port: 443,
+                    }],
+                    ..super::ForwardZoneConfig::default()
+                }];
+            },
+            "HTTPS target without a hostname",
+        );
+        assert_validation_error(
+            |config| {
+                config.forward_zones = vec![super::ForwardZoneConfig {
+                    name: ".".to_owned(),
+                    forward_addrs: vec![super::ForwardTarget {
+                        port: 53,
+                        ..super::ForwardTarget {
+                            addr: None,
+                            host: None,
+                            tls_name: None,
+                            https_path: None,
+                            port: 53,
+                        }
+                    }],
+                    ..super::ForwardZoneConfig::default()
+                }];
+            },
+            "target without an address",
+        );
+    }
+
+    #[test]
+    fn config_validation_rejects_duplicate_and_malformed_stub_zones() {
+        assert_validation_error(
+            |config| {
+                config.stub_zones = vec![stub_zone("corp.test."), stub_zone("CORP.TEST.")];
+            },
+            "duplicate stub-zone",
+        );
+        assert_validation_error(
+            |config| {
+                config.stub_zones = vec![stub_zone("")];
+            },
+            "stub-zone is missing a name",
+        );
+        assert_validation_error(
+            |config| {
+                config.stub_zones = vec![stub_zone("corp.test")];
+            },
+            "must be fully qualified",
+        );
+        assert_validation_error(
+            |config| {
+                config.stub_zones = vec![super::StubZoneConfig {
+                    name: "corp.test.".to_owned(),
+                    ..super::StubZoneConfig::default()
+                }];
+            },
+            "has no stub-addr or stub-host",
+        );
+        assert_validation_error(
+            |config| {
+                let mut target = "192.0.2.53".parse::<ForwardTarget>().expect("target");
+                target.port = 0;
+                config.stub_zones = vec![super::StubZoneConfig {
+                    name: "corp.test.".to_owned(),
+                    stub_addrs: vec![target],
+                    ..super::StubZoneConfig::default()
+                }];
+            },
+            "target with port 0",
+        );
+    }
+
+    #[test]
+    fn config_validation_rejects_duplicate_and_malformed_auth_zones() {
+        assert_validation_error(
+            |config| {
+                config.auth_zones = vec![auth_zone("auth.test."), auth_zone("AUTH.TEST.")];
+            },
+            "duplicate auth-zone",
+        );
+        assert_validation_error(
+            |config| {
+                config.auth_zones = vec![auth_zone("")];
+            },
+            "auth-zone is missing a name",
+        );
+        assert_validation_error(
+            |config| {
+                config.auth_zones = vec![auth_zone("auth.test")];
+            },
+            "must be fully qualified",
+        );
+        assert_validation_error(
+            |config| {
+                config.auth_zones = vec![super::AuthZoneConfig {
+                    name: "auth.test.".to_owned(),
+                    ..super::AuthZoneConfig::default()
+                }];
+            },
+            "has no zonefile, primary, or url",
+        );
+    }
+
+    #[test]
+    fn config_validation_rejects_duplicate_and_malformed_local_zones() {
+        assert_validation_error(
+            |config| {
+                config.local_zones = vec![local_zone("local.test."), local_zone("LOCAL.TEST.")];
+            },
+            "duplicate local-zone",
+        );
+        assert_validation_error(
+            |config| {
+                config.local_zones = vec![local_zone("")];
+            },
+            "local-zone is missing a name",
+        );
+        assert_validation_error(
+            |config| {
+                config.local_zones = vec![local_zone("local.test")];
+            },
+            "must be fully qualified",
+        );
+        assert_validation_error(
+            |config| {
+                config.local_zones = vec![super::LocalZoneConfig {
+                    name: "local.test.".to_owned(),
+                    data: vec!["not valid record".to_owned()],
+                    ..super::LocalZoneConfig::default()
+                }];
+            },
+            "invalid local-data",
+        );
+        assert_validation_error(
+            |config| {
+                config.local_data = vec!["router.lan.".to_owned()];
+            },
+            "contains no records",
+        );
+    }
+
+    #[test]
+    fn config_validation_rejects_duplicate_and_unknown_views() {
+        assert_validation_error(
+            |config| {
+                config.views = vec![
+                    super::ViewConfig {
+                        name: "trusted".to_owned(),
+                        ..super::ViewConfig::default()
+                    },
+                    super::ViewConfig {
+                        name: "TRUSTED".to_owned(),
+                        ..super::ViewConfig::default()
+                    },
+                ];
+            },
+            "duplicate view",
+        );
+        assert_validation_error(
+            |config| {
+                config.views = vec![super::ViewConfig::default()];
+            },
+            "view is missing a name",
+        );
+        assert_validation_error(
+            |config| {
+                config.views = vec![super::ViewConfig {
+                    name: "trusted".to_owned(),
+                    local_data: vec!["router.lan.".to_owned()],
+                    ..super::ViewConfig::default()
+                }];
+            },
+            "contains no records",
+        );
+        assert_validation_error(
+            |config| {
+                config.server.access_control_view = vec![
+                    "10.0.0.0/8 missing"
+                        .parse::<AccessControlView>()
+                        .expect("access-control-view"),
+                ];
+            },
+            "refers to unknown view",
+        );
+    }
+
+    #[test]
+    fn remote_control_validation_rejects_unsupported_settings() {
+        assert_validation_error(
+            |config| config.remote_control.port = 8952,
+            "control-port is not supported",
+        );
+        assert_validation_error(
+            |config| {
+                config.remote_control.enabled = true;
+                config.remote_control.interfaces = vec![PathBuf::from("dns-rs.sock")];
+            },
+            "must be an absolute Unix socket path",
+        );
+        assert_validation_error(
+            |config| {
+                config.remote_control.enabled = true;
+                config.remote_control.interfaces = vec![
+                    PathBuf::from("/tmp/dns-rs.sock"),
+                    PathBuf::from("/tmp/dns-rs.sock"),
+                ];
+            },
+            "duplicate control-interface",
+        );
     }
 }

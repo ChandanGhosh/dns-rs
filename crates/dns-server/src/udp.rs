@@ -25,6 +25,24 @@ pub fn bind(
     send_buffer_size: usize,
 ) -> std::io::Result<UdpSocket> {
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    configure_socket(&socket, recv_buffer_size, send_buffer_size)?;
+    socket.bind(&addr.into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// Apply address reuse, buffer sizes, and non-blocking mode to a UDP socket.
+///
+/// Buffer sizes are best-effort: a size the kernel refuses is logged and the
+/// default is kept.
+///
+/// # Errors
+///
+/// Returns an I/O error when address reuse or non-blocking mode cannot be set.
+fn configure_socket(
+    socket: &Socket,
+    recv_buffer_size: usize,
+    send_buffer_size: usize,
+) -> std::io::Result<()> {
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
     socket.set_reuse_port(true)?;
@@ -38,9 +56,8 @@ pub fn bind(
     {
         warn!(%err, "failed to set UDP send buffer size");
     }
-    socket.bind(&addr.into())?;
     socket.set_nonblocking(true)?;
-    UdpSocket::from_std(socket.into())
+    Ok(())
 }
 
 /// Spawn a reply send under the per-listener deferred-send cap.
@@ -297,5 +314,235 @@ fn dispatch(
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dns_config::{Config, ListenAddress, ThreadCount};
+    use dns_proto::{RecordType, ResponseCode, decode, encode};
+    use dns_testutil::{query_bytes, query_with_id};
+    use socket2::{Domain, Protocol, Socket, Type};
+    use tokio::net::UdpSocket;
+    use tokio::sync::Semaphore;
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{MAX_DATAGRAM, configure_socket, defer_send};
+
+    #[cfg(target_os = "linux")]
+    use super::{recycle_answers, recycle_prefix};
+
+    #[test]
+    fn refused_buffer_sizes_are_logged_but_not_fatal() {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .expect("create datagram socket");
+        configure_socket(&socket, usize::MAX, usize::MAX).expect("configure socket");
+        assert!(socket.nonblocking().expect("non-blocking mode"));
+    }
+
+    #[test]
+    fn zero_buffer_sizes_keep_the_kernel_defaults() {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            .expect("create datagram socket");
+        configure_socket(&socket, 0, 0).expect("configure socket");
+        assert!(socket.nonblocking().expect("non-blocking mode"));
+    }
+
+    #[tokio::test]
+    async fn defer_send_drops_a_reply_when_the_queue_is_full() {
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+        let sender = UdpSocket::bind("127.0.0.1:0").await.expect("bind sender");
+        let address = client.local_addr().expect("client address");
+
+        defer_send(
+            &Arc::new(sender),
+            b"reply".to_vec(),
+            address,
+            &Arc::new(Semaphore::new(0)),
+        );
+
+        let mut buf = [0u8; 16];
+        assert!(
+            timeout(Duration::from_millis(50), client.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "no reply task can start without a permit"
+        );
+    }
+
+    #[tokio::test]
+    async fn defer_send_delivers_a_reply_when_a_permit_is_available() {
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+        let sender = UdpSocket::bind("127.0.0.1:0").await.expect("bind sender");
+        let address = client.local_addr().expect("client address");
+
+        defer_send(
+            &Arc::new(sender),
+            b"reply".to_vec(),
+            address,
+            &Arc::new(Semaphore::new(1)),
+        );
+
+        let mut buf = [0u8; 16];
+        let (len, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .expect("reply")
+            .expect("receive");
+        assert_eq!(&buf[..len], b"reply");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recycle_answers_returns_buffers_to_the_pool() {
+        let address: SocketAddr = "127.0.0.1:53".parse().expect("address");
+        let mut pool = Vec::new();
+        recycle_answers(
+            &mut pool,
+            vec![(b"one".to_vec(), address), (b"two".to_vec(), address)],
+        );
+
+        assert_eq!(pool.len(), 2);
+        assert!(pool.iter().all(Vec::is_empty));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recycle_prefix_keeps_only_the_unsent_answers() {
+        let address: SocketAddr = "127.0.0.1:53".parse().expect("address");
+        let mut pool = vec![Vec::new()];
+        let mut answers = vec![
+            (b"one".to_vec(), address),
+            (b"two".to_vec(), address),
+            (b"three".to_vec(), address),
+        ];
+
+        recycle_prefix(&mut pool, &mut answers, 2);
+        assert_eq!(pool.len(), 3);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].0, b"three");
+
+        recycle_prefix(&mut pool, &mut answers, usize::MAX);
+        assert_eq!(pool.len(), 4);
+        assert!(answers.is_empty());
+    }
+
+    struct TestServer {
+        addr: SocketAddr,
+        shutdown: CancellationToken,
+    }
+
+    impl TestServer {
+        async fn start() -> Self {
+            let port = free_port();
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            let mut config = Config::default();
+            config.server.interfaces = vec![ListenAddress::new(addr.ip(), Some(port))];
+            config.server.port = port;
+            config.server.num_threads = ThreadCount::Fixed(1);
+            config.server.do_tcp = false;
+            config.server.do_ip6 = false;
+            config.server.dnssec_validation = false;
+            config.local_data = vec!["localhost. 60 IN A 127.0.0.1".to_owned()];
+
+            let shutdown = CancellationToken::new();
+            let server_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                crate::serve(Arc::new(config), server_shutdown)
+                    .await
+                    .expect("UDP server runs");
+            });
+
+            let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind probe");
+            let mut buf = [0u8; MAX_DATAGRAM];
+            for _ in 0..100 {
+                let _ = client
+                    .send_to(&query_bytes("localhost.", RecordType::A), addr)
+                    .await;
+                if timeout(Duration::from_millis(50), client.recv_from(&mut buf))
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+            Self { addr, shutdown }
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.shutdown.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_datagrams_are_dropped_without_stopping_the_listener() {
+        let server = TestServer::start().await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+        let mut buf = [0u8; MAX_DATAGRAM];
+
+        client
+            .send_to(b"not a DNS message", server.addr)
+            .await
+            .expect("send malformed datagram");
+        assert!(
+            timeout(Duration::from_millis(100), client.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "malformed datagrams must not produce a reply"
+        );
+
+        client
+            .send_to(&query_bytes("localhost.", RecordType::A), server.addr)
+            .await
+            .expect("send query");
+        let (len, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .expect("reply")
+            .expect("receive");
+        assert_eq!(
+            decode(&buf[..len])
+                .expect("decode reply")
+                .metadata
+                .response_code,
+            ResponseCode::NoError
+        );
+    }
+
+    #[tokio::test]
+    async fn a_udp_burst_receives_every_reply() {
+        let server = TestServer::start().await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+        let mut buf = [0u8; MAX_DATAGRAM];
+
+        for id in 0..16_u16 {
+            let query =
+                encode(&query_with_id(id, "localhost.", RecordType::A)).expect("encode query");
+            client
+                .send_to(&query, server.addr)
+                .await
+                .expect("send burst query");
+        }
+
+        let mut ids = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let (len, _) = timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+                .await
+                .expect("burst reply")
+                .expect("receive");
+            ids.push(decode(&buf[..len]).expect("decode reply").metadata.id);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (0..16).collect::<Vec<u16>>());
+    }
+
+    fn free_port() -> u16 {
+        let listener = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("local address").port()
     }
 }

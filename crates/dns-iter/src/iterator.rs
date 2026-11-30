@@ -306,7 +306,17 @@ pub struct IteratorResolver {
     pub(crate) zones: Arc<std::sync::Mutex<ZoneCache>>,
     pub(crate) prime_state: Arc<std::sync::RwLock<RootPrimeState>>,
     prime_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    pub(crate) test_udp: Option<Arc<TestUdp>>,
+    #[cfg(test)]
+    pub(crate) test_fetch: Option<Arc<TestFetch>>,
 }
+
+#[cfg(test)]
+type TestUdp = dyn Fn(SocketAddr, &Message) -> Option<Result<Message, ResolveError>> + Send + Sync;
+
+#[cfg(test)]
+type TestFetch = dyn Fn(&Name, RecordType) -> Option<Result<Message, ResolveError>> + Send + Sync;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct ResponseChecks {
@@ -463,6 +473,10 @@ impl IteratorResolver {
             zones: Arc::new(std::sync::Mutex::new(ZoneCache::default())),
             prime_state: Arc::new(std::sync::RwLock::new(RootPrimeState::default())),
             prime_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            test_udp: None,
+            #[cfg(test)]
+            test_fetch: None,
         })
     }
 
@@ -1559,6 +1573,13 @@ impl IteratorResolver {
         query: &Message,
         deadline: Instant,
     ) -> Result<Message, ResolveError> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_udp
+            && let Some(response) = hook(server, query)
+        {
+            return response;
+        }
+
         let timeout = remaining(deadline, UDP_TIMEOUT);
         if timeout.is_zero() {
             return Err(ResolveError::Timeout);
@@ -2273,14 +2294,29 @@ fn randomize_case(name: &Name) -> Name {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, VecDeque};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
     use dns_cache::{InfraCache, RrsetCache};
-    use dns_proto::{Name, RecordType, ResponseCode};
+    use dns_dnssec::{TrustAnchor, TrustStore};
+    use dns_proto::{
+        Algorithm, CNAME, DNSKEY, DNSSECRData, Edns, EdnsCode, EdnsOption, Message, MessageType,
+        NS, Name, OpCode, PublicKeyBuf, Query, RData, RRSIG, Record, RecordType, ResponseCode, SOA,
+        SerialNumber, SigInput, TBS,
+    };
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
 
     use super::{
-        ForwardServer, ForwardTransport, ForwardZone, IteratorConfig, IteratorResolver,
-        group_rrsets, is_local_name, randomize_case,
+        Budget, ForwardServer, ForwardTransport, ForwardZone, IteratorConfig, IteratorResolver,
+        MAX_CNAME_CHAIN, MAX_DEPTH, Minimized, ResponseChecks, StubZone, WalkContext, group_rrsets,
+        is_local_name, is_reachability_error, note_origins, randomize_case, select_rrset,
+        strip_dnssec_records,
     };
-    use dns_proto::{RData, Record};
+    use crate::scrub::Referral;
+    use crate::{ResolveError, ResolveOptions, Security};
 
     #[test]
     fn do_not_query_blocks_matching_candidates() {
@@ -2447,6 +2483,507 @@ mod tests {
         assert!(!server.is_local_plain());
     }
 
+    type Script =
+        Arc<Mutex<HashMap<(SocketAddr, Name, u16), VecDeque<Result<Message, ResolveError>>>>>;
+
+    fn n(text: &str) -> Name {
+        Name::from_ascii(text).expect("valid name")
+    }
+
+    fn response(rcode: ResponseCode) -> Message {
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.metadata.response_code = rcode;
+        message
+    }
+
+    fn a(owner: &str, octets: [u8; 4]) -> Record {
+        Record::from_rdata(n(owner), 300, RData::A(Ipv4Addr::from(octets).into()))
+    }
+
+    fn sign_rrset(
+        rrset: &[Record],
+        signer: &Name,
+        pair: &Ed25519KeyPair,
+        key_tag: u16,
+        now: u32,
+    ) -> Record {
+        let first = rrset.first().expect("non-empty RRset");
+        let input = SigInput {
+            type_covered: first.record_type(),
+            algorithm: Algorithm::ED25519,
+            num_labels: first.name.num_labels(),
+            original_ttl: first.ttl,
+            sig_expiration: SerialNumber::from(now + 3600),
+            sig_inception: SerialNumber::from(now - 60),
+            key_tag,
+            signer_name: signer.clone(),
+        };
+        let tbs = TBS::from_input(&first.name, first.dns_class, &input, rrset.iter())
+            .expect("canonical signed bytes");
+        let signature = pair.sign(tbs.as_ref());
+        Record::from_rdata(
+            first.name.clone(),
+            first.ttl,
+            RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(
+                input,
+                signature.as_ref().to_vec(),
+            ))),
+        )
+    }
+
+    fn ns(owner: &str, target: &str) -> Record {
+        Record::from_rdata(n(owner), 300, RData::NS(NS(n(target))))
+    }
+
+    fn soa(zone: &str) -> Record {
+        Record::from_rdata(
+            n(zone),
+            300,
+            RData::SOA(SOA::new(
+                n("ns.example.com."),
+                n("hostmaster.example.com."),
+                1,
+                3600,
+                600,
+                86_400,
+                60,
+            )),
+        )
+    }
+
+    fn referral_message(zone: &str, target: &str, server: SocketAddr) -> Message {
+        let mut message = response(ResponseCode::NoError);
+        message.add_authority(ns(zone, target));
+        message.add_additional(Record::from_rdata(
+            n(target),
+            300,
+            RData::A(
+                server
+                    .ip()
+                    .to_string()
+                    .parse::<Ipv4Addr>()
+                    .expect("IPv4 glue")
+                    .into(),
+            ),
+        ));
+        message
+    }
+
+    fn empty_script() -> Script {
+        Arc::new(Mutex::new(HashMap::new()))
+    }
+
+    fn queue(script: &Script, server: SocketAddr, name: &str, qtype: RecordType, message: Message) {
+        let key = (server, n(name), u16::from(qtype));
+        script
+            .lock()
+            .expect("script")
+            .entry(key)
+            .or_default()
+            .push_back(Ok(message));
+    }
+
+    fn queue_error(
+        script: &Script,
+        server: SocketAddr,
+        name: &str,
+        qtype: RecordType,
+        error: ResolveError,
+    ) {
+        let key = (server, n(name), u16::from(qtype));
+        script
+            .lock()
+            .expect("script")
+            .entry(key)
+            .or_default()
+            .push_back(Err(error));
+    }
+
+    fn scripted_resolver(config: IteratorConfig, script: Script) -> IteratorResolver {
+        let mut resolver = IteratorResolver::with_config(config, None).expect("resolver");
+        resolver.test_udp = Some(Arc::new(move |server, query| {
+            let question = query.queries.first()?;
+            let key = (
+                server,
+                question.name.clone(),
+                u16::from(question.query_type),
+            );
+            let reply = script.lock().expect("script").get_mut(&key)?.pop_front()?;
+            Some(reply.map(|mut message| {
+                message.metadata.id = query.metadata.id;
+                message.queries = query.queries.clone();
+                message
+            }))
+        }));
+        resolver
+    }
+
+    fn plain_config(root: SocketAddr) -> IteratorConfig {
+        IteratorConfig {
+            root_servers: Some(vec![root]),
+            case_randomization: false,
+            cookies: false,
+            qname_minimization: false,
+            ..IteratorConfig::default()
+        }
+    }
+
+    fn context<'a>(
+        ancestors: &'a std::collections::HashSet<(Name, u16)>,
+        depth: u32,
+    ) -> WalkContext<'a> {
+        WalkContext {
+            depth,
+            ancestors,
+            deadline: Instant::now() + Duration::from_secs(10),
+            budget: Arc::new(Budget::new(32)),
+            recursion_desired: false,
+            dnssec_ok: false,
+            validating: false,
+            checking_disabled: false,
+            forward_only: false,
+        }
+    }
+
+    #[test]
+    fn budget_stops_after_the_configured_number_of_exchanges() {
+        let budget = Budget::new(2);
+        assert!(budget.spend());
+        assert!(budget.spend());
+        assert!(!budget.spend());
+    }
+
+    #[test]
+    fn reachability_errors_are_distinguished_from_data_errors() {
+        for error in [
+            ResolveError::NoNameservers,
+            ResolveError::Timeout,
+            ResolveError::Io("refused".to_owned()),
+        ] {
+            assert!(is_reachability_error(&error), "{error}");
+        }
+        for error in [
+            ResolveError::Cycle,
+            ResolveError::DepthExceeded,
+            ResolveError::CnameChainTooLong,
+            ResolveError::InvalidResponse("bad".to_owned()),
+        ] {
+            assert!(!is_reachability_error(&error), "{error}");
+        }
+    }
+
+    #[test]
+    fn answering_zones_are_noted_for_each_answer_owner() {
+        let mut origins = HashMap::new();
+        let records = vec![a("www.example.com.", [192, 0, 2, 1])];
+        note_origins(&mut origins, &records, None);
+        assert!(origins.is_empty());
+
+        note_origins(&mut origins, &records, Some(&n("example.com.")));
+        assert_eq!(
+            origins.get(&n("www.example.com.")),
+            Some(&n("example.com."))
+        );
+    }
+
+    #[test]
+    fn answer_records_are_stripped_for_clients_without_dnssec() {
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.add_answer(a("www.example.com.", [192, 0, 2, 1]));
+        message.add_answer(Record::from_rdata(
+            n("example.com."),
+            300,
+            RData::DNSSEC(dns_proto::DNSSECRData::DNSKEY(
+                dns_proto::DNSKEY::with_flags(
+                    257,
+                    dns_proto::PublicKeyBuf::new(vec![7; 32], dns_proto::Algorithm::ED25519),
+                ),
+            )),
+        ));
+        message.add_answer(Record::from_rdata(
+            n("example.com."),
+            300,
+            RData::DNSSEC(dns_proto::DNSSECRData::DS(dns_proto::DS::new(
+                1,
+                dns_proto::Algorithm::ED25519,
+                dns_proto::DigestType::SHA256,
+                vec![3; 32],
+            ))),
+        ));
+
+        strip_dnssec_records(&mut message, RecordType::DNSKEY);
+        assert_eq!(message.answers.len(), 2);
+        assert_eq!(message.answers[1].record_type(), RecordType::DNSKEY);
+
+        strip_dnssec_records(&mut message, RecordType::A);
+        assert_eq!(message.answers.len(), 1);
+    }
+
+    #[test]
+    fn finish_response_removes_upstream_edns_and_clamps_ttls() {
+        let resolver = IteratorResolver::with_config(
+            IteratorConfig {
+                min_ttl: 30,
+                max_ttl: 120,
+                ..IteratorConfig::default()
+            },
+            None,
+        )
+        .expect("resolver");
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.edns = Some(Edns::new());
+        message.add_answer(Record::from_rdata(
+            n("www.example.com."),
+            999,
+            RData::A(Ipv4Addr::LOCALHOST.into()),
+        ));
+
+        let finished = resolver.finish_response(message);
+
+        assert!(finished.edns.is_none());
+        assert_eq!(finished.answers[0].ttl, 120);
+    }
+
+    #[test]
+    fn locally_built_responses_keep_the_question_and_authorities() {
+        let resolver =
+            IteratorResolver::with_config(IteratorConfig::default(), None).expect("resolver");
+        let authorities = vec![Record::from_rdata(
+            n("example.com."),
+            60,
+            RData::SOA(SOA::new(
+                n("ns.example.com."),
+                n("hostmaster.example.com."),
+                1,
+                3600,
+                600,
+                86_400,
+                60,
+            )),
+        )];
+        let negative = resolver.negative_message(n("www.example.com."), RecordType::A, {
+            let mut message = response(ResponseCode::NXDomain);
+            message.authorities = authorities.clone();
+            message
+        });
+        assert_eq!(negative.metadata.response_code, ResponseCode::NXDomain);
+        assert_eq!(negative.queries[0].name, n("www.example.com."));
+        assert_eq!(negative.authorities.len(), 1);
+
+        let refused = resolver.refused(&n("host.localdomain."), RecordType::A);
+        assert_eq!(
+            refused.message.metadata.response_code,
+            ResponseCode::Refused
+        );
+        assert!(refused.message.answers.is_empty());
+    }
+
+    #[test]
+    fn build_query_controls_edns_flags_and_cookies() {
+        let resolver = IteratorResolver::with_config(
+            IteratorConfig {
+                cookies: true,
+                edns_payload: 1232,
+                ..IteratorConfig::default()
+            },
+            None,
+        )
+        .expect("resolver");
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let query =
+            resolver.build_query(&n("www.example.com."), RecordType::A, server, false, true);
+        let edns = query.edns.as_ref().expect("EDNS");
+        assert_eq!(edns.version(), 0);
+        assert_eq!(edns.max_payload(), 1232);
+        assert!(edns.flags().dnssec_ok);
+        assert!(edns.option(EdnsCode::Cookie).is_some());
+        assert!(!query.metadata.recursion_desired);
+
+        let query = resolver.build_query_with_cookies(
+            &n("www.example.com."),
+            RecordType::A,
+            server,
+            true,
+            false,
+            false,
+        );
+        let edns = query.edns.as_ref().expect("EDNS");
+        assert!(!edns.flags().dnssec_ok);
+        assert!(edns.option(EdnsCode::Cookie).is_none());
+        assert!(query.metadata.recursion_desired);
+    }
+
+    #[test]
+    fn response_valid_enforces_identity_question_and_cookie() {
+        let resolver = IteratorResolver::with_config(
+            IteratorConfig {
+                cookies: true,
+                case_randomization: false,
+                ..IteratorConfig::default()
+            },
+            None,
+        )
+        .expect("resolver");
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let name = n("www.example.com.");
+        let query = resolver.build_query(&name, RecordType::A, server, false, false);
+        let mut reply = response(ResponseCode::NoError);
+        reply.metadata.id = query.metadata.id;
+        reply.queries = query.queries.clone();
+        let mut edns = Edns::new();
+        edns.options_mut()
+            .insert(resolver.cookies().option_for(server));
+        reply.edns = Some(edns);
+        let checks = ResponseChecks {
+            require_case: false,
+            require_cookie: true,
+        };
+
+        assert!(resolver.response_valid(&query, &name, RecordType::A, checks, &reply, server));
+
+        let mut bad = reply.clone();
+        bad.metadata.id = bad.metadata.id.wrapping_add(1);
+        assert!(!resolver.response_valid(&query, &name, RecordType::A, checks, &bad, server));
+
+        let mut bad = reply.clone();
+        bad.metadata.message_type = MessageType::Query;
+        assert!(!resolver.response_valid(&query, &name, RecordType::A, checks, &bad, server));
+
+        let mut bad = reply.clone();
+        bad.metadata.op_code = OpCode::Update;
+        assert!(!resolver.response_valid(&query, &name, RecordType::A, checks, &bad, server));
+
+        let mut bad = reply.clone();
+        bad.queries[0].query_type = RecordType::AAAA;
+        assert!(!resolver.response_valid(&query, &name, RecordType::A, checks, &bad, server));
+
+        let mut bad = reply.clone();
+        edns = Edns::new();
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(10, vec![0u8; 8]));
+        bad.edns = Some(edns);
+        assert!(!resolver.response_valid(&query, &name, RecordType::A, checks, &bad, server));
+
+        let mixed_case = n("WwW.ExAmPlE.CoM.");
+        let case_checks = ResponseChecks {
+            require_case: true,
+            require_cookie: false,
+        };
+        assert!(resolver.response_valid(&query, &name, RecordType::A, case_checks, &reply, server));
+        assert!(!resolver.response_valid(
+            &query,
+            &mixed_case,
+            RecordType::A,
+            case_checks,
+            &reply,
+            server
+        ));
+    }
+
+    #[test]
+    fn root_addresses_filter_glue_by_bailiwick_family_and_policy() {
+        let root: SocketAddr = "192.0.2.53:53".parse().expect("root");
+        let mut message = response(ResponseCode::NoError);
+        message.add_authority(ns(".", "a.root-servers.net."));
+        message.add_authority(ns(".", "b.root-servers.net."));
+        message.add_additional(a("a.root-servers.net.", [192, 0, 2, 1]));
+        message.add_additional(a("a.root-servers.net.", [192, 0, 2, 1]));
+        message.add_additional(Record::from_rdata(
+            n("a.root-servers.net."),
+            300,
+            RData::AAAA(Ipv6Addr::LOCALHOST.into()),
+        ));
+        message.add_additional(a("b.root-servers.net.", [127, 0, 0, 1]));
+        message.add_additional(a("unrelated.root-servers.net.", [192, 0, 2, 9]));
+        message.add_authority(ns("com.", "a.gtld-servers.net."));
+
+        let config = IteratorConfig {
+            nameserver_port: 5353,
+            allow_ipv6: false,
+            do_not_query: vec!["127.0.0.0/8".parse().expect("netblock")],
+            ..plain_config(root)
+        };
+        let resolver = IteratorResolver::with_config(config, None).expect("resolver");
+        assert_eq!(
+            resolver.root_addresses(&message),
+            vec!["192.0.2.1:5353".parse().expect("glue")]
+        );
+
+        let config = IteratorConfig {
+            nameserver_port: 5353,
+            ..plain_config(root)
+        };
+        let resolver = IteratorResolver::with_config(config, None).expect("resolver");
+        let addresses = resolver.root_addresses(&message);
+        assert_eq!(addresses.len(), 3);
+        assert!(addresses.contains(&"[::1]:5353".parse().expect("IPv6 glue")));
+        assert!(addresses.contains(&"127.0.0.1:5353".parse().expect("permitted glue")));
+    }
+
+    #[test]
+    fn zone_selection_prefers_the_longest_suffix() {
+        let server = ForwardServer::from("192.0.2.53:53".parse::<SocketAddr>().expect("server"));
+        let config = IteratorConfig {
+            forward_zones: vec![
+                ForwardZone {
+                    zone: n("com."),
+                    servers: vec![server.clone()],
+                    forward_first: false,
+                    forward_fallback: false,
+                },
+                ForwardZone {
+                    zone: n("example.com."),
+                    servers: vec![server.clone()],
+                    forward_first: false,
+                    forward_fallback: false,
+                },
+            ],
+            stub_zones: vec![
+                StubZone {
+                    zone: n("example.com."),
+                    servers: vec![server.clone()],
+                    stub_first: false,
+                    prime: false,
+                    no_cache: false,
+                },
+                StubZone {
+                    zone: n("internal.example.com."),
+                    servers: vec![server],
+                    stub_first: false,
+                    prime: false,
+                    no_cache: false,
+                },
+            ],
+            ..IteratorConfig::default()
+        };
+        let resolver = IteratorResolver::with_config(config, None).expect("resolver");
+
+        assert_eq!(
+            resolver
+                .forward_zone(&n("www.example.com."))
+                .map(|zone| zone.zone.clone()),
+            Some(n("example.com."))
+        );
+        assert_eq!(
+            resolver
+                .forward_zone(&n("other.net."))
+                .map(|zone| zone.zone.clone()),
+            None
+        );
+        assert_eq!(
+            resolver
+                .stub_zone(&n("host.internal.example.com."))
+                .map(|zone| zone.zone.clone()),
+            Some(n("internal.example.com."))
+        );
+        assert_eq!(
+            resolver
+                .stub_zone(&n("www.other.net."))
+                .map(|zone| zone.zone.clone()),
+            None
+        );
+    }
+
     #[test]
     fn skips_disabled_address_families() {
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -2475,5 +3012,1859 @@ mod tests {
             vec![v6],
             "do_ip4 = false must drop IPv4 upstreams"
         );
+    }
+
+    #[tokio::test]
+    async fn minimisation_walks_labels_and_follows_referrals() {
+        let root: SocketAddr = "127.0.0.1:5300".parse().expect("root");
+        let tld: SocketAddr = "127.0.0.2:53".parse().expect("TLD");
+        let child: SocketAddr = "127.0.0.3:53".parse().expect("child");
+        let script = empty_script();
+        queue(
+            &script,
+            root,
+            "com.",
+            RecordType::NS,
+            response(ResponseCode::NoError),
+        );
+        queue(
+            &script,
+            root,
+            "www.example.com.",
+            RecordType::A,
+            referral_message("com.", "ns.com.", tld),
+        );
+        queue(
+            &script,
+            tld,
+            "www.example.com.",
+            RecordType::A,
+            referral_message("example.com.", "ns.example.com.", child),
+        );
+        let mut answer = response(ResponseCode::NoError);
+        answer.add_answer(a("www.example.com.", [192, 0, 2, 7]));
+        queue(&script, child, "www.example.com.", RecordType::A, answer);
+
+        let config = IteratorConfig {
+            qname_minimization: true,
+            ..plain_config(root)
+        };
+        let resolver = scripted_resolver(config, Arc::clone(&script));
+        let message = resolver
+            .resolve("www.example.com.", RecordType::A)
+            .await
+            .expect("resolved answer");
+
+        assert_eq!(message.answers.len(), 1);
+        assert_eq!(
+            message.answers[0].data,
+            RData::A(Ipv4Addr::new(192, 0, 2, 7).into())
+        );
+        assert!(
+            script
+                .lock()
+                .expect("script")
+                .values()
+                .all(|queued| queued.is_empty()),
+            "every minimisation step should have been queried"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_minimisation_returns_an_intermediate_nxdomain() {
+        let root: SocketAddr = "127.0.0.1:5300".parse().expect("root");
+        let script = empty_script();
+        let mut denial = response(ResponseCode::NXDomain);
+        denial.add_authority(Record::from_rdata(
+            n("."),
+            60,
+            RData::SOA(SOA::new(
+                n("ns.root."),
+                n("hostmaster.root."),
+                1,
+                3600,
+                600,
+                86_400,
+                60,
+            )),
+        ));
+        queue(&script, root, "com.", RecordType::NS, denial);
+
+        let config = IteratorConfig {
+            qname_minimization: true,
+            qname_minimization_strict: true,
+            ..plain_config(root)
+        };
+        let resolver = scripted_resolver(config, Arc::clone(&script));
+        let message = resolver
+            .resolve("www.example.com.", RecordType::A)
+            .await
+            .expect("minimised denial");
+
+        assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+        assert_eq!(message.queries[0].name, n("www.example.com."));
+        assert!(
+            script
+                .lock()
+                .expect("script")
+                .values()
+                .all(|q| q.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn minimisation_relaxes_after_an_alias_answer() {
+        let root: SocketAddr = "127.0.0.1:5300".parse().expect("root");
+        let script = empty_script();
+        let mut step = response(ResponseCode::NoError);
+        step.add_answer(Record::from_rdata(
+            n("com."),
+            300,
+            RData::CNAME(CNAME(n("other-com."))),
+        ));
+        queue(&script, root, "com.", RecordType::NS, step);
+        let mut answer = response(ResponseCode::NoError);
+        answer.add_answer(a("www.example.com.", [192, 0, 2, 5]));
+        queue(&script, root, "www.example.com.", RecordType::A, answer);
+
+        let config = IteratorConfig {
+            qname_minimization: true,
+            ..plain_config(root)
+        };
+        let resolver = scripted_resolver(config, Arc::clone(&script));
+        let message = resolver
+            .resolve("www.example.com.", RecordType::A)
+            .await
+            .expect("resolved after relaxation");
+
+        assert_eq!(message.answers.len(), 1);
+        assert!(
+            script
+                .lock()
+                .expect("script")
+                .values()
+                .all(|q| q.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn referral_outside_the_query_ancestry_is_rejected() {
+        let root: SocketAddr = "127.0.0.1:5300".parse().expect("root");
+        let script = empty_script();
+        queue(
+            &script,
+            root,
+            "www.example.com.",
+            RecordType::A,
+            referral_message(
+                "other.net.",
+                "ns.other.net.",
+                "127.0.0.1:5301".parse().expect("ns"),
+            ),
+        );
+
+        let resolver = scripted_resolver(plain_config(root), script);
+        let error = resolver
+            .resolve("www.example.com.", RecordType::A)
+            .await
+            .expect_err("foreign referral");
+        assert!(matches!(error, ResolveError::NoNameservers), "{error}");
+    }
+
+    #[tokio::test]
+    async fn out_of_bailiwick_glue_is_resolved_separately() {
+        let root: SocketAddr = "127.0.0.1:5300".parse().expect("root");
+        let tld: SocketAddr = "127.0.0.2:53".parse().expect("TLD");
+        let child: SocketAddr = "192.0.2.99:53".parse().expect("child");
+        let script = empty_script();
+        queue(
+            &script,
+            root,
+            "www.example.com.",
+            RecordType::A,
+            referral_message("com.", "ns.com.", tld),
+        );
+        let mut poisoned = response(ResponseCode::NoError);
+        poisoned.add_authority(ns("example.com.", "ns.other.net."));
+        poisoned.add_additional(a("ns.other.net.", [192, 0, 2, 99]));
+        queue(&script, tld, "www.example.com.", RecordType::A, poisoned);
+        let mut address_answer = response(ResponseCode::NoError);
+        address_answer.add_answer(a("ns.other.net.", [192, 0, 2, 99]));
+        queue(
+            &script,
+            root,
+            "ns.other.net.",
+            RecordType::A,
+            address_answer,
+        );
+        let mut answer = response(ResponseCode::NoError);
+        answer.add_answer(a("www.example.com.", [192, 0, 2, 7]));
+        queue(&script, child, "www.example.com.", RecordType::A, answer);
+
+        let resolver = scripted_resolver(plain_config(root), Arc::clone(&script));
+        let message = resolver
+            .resolve("www.example.com.", RecordType::A)
+            .await
+            .expect("resolved with a separately resolved nameserver");
+
+        assert_eq!(message.answers.len(), 1);
+        assert_eq!(
+            message.answers[0].data,
+            RData::A(Ipv4Addr::new(192, 0, 2, 7).into())
+        );
+        assert!(
+            script
+                .lock()
+                .expect("script")
+                .values()
+                .all(|q| q.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn stub_zone_with_no_cache_does_not_populate_the_rrset_cache() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("stub server");
+        let cache = Arc::new(RrsetCache::new(64));
+        let script = empty_script();
+        let mut answer = response(ResponseCode::NoError);
+        answer.add_answer(a("www.example.com.", [192, 0, 2, 1]));
+        queue(&script, server, "www.example.com.", RecordType::A, answer);
+
+        let config = IteratorConfig {
+            stub_zones: vec![StubZone {
+                zone: n("example.com."),
+                servers: vec![ForwardServer::from(server)],
+                stub_first: false,
+                prime: false,
+                no_cache: true,
+            }],
+            ..plain_config(server)
+        };
+        let resolver = scripted_resolver(config, script)
+            .with_caches(Arc::clone(&cache), Arc::new(InfraCache::new(16)));
+
+        let message = resolver
+            .resolve("www.example.com.", RecordType::A)
+            .await
+            .expect("stub answer");
+        assert_eq!(message.answers.len(), 1);
+        assert!(cache.get(&n("www.example.com."), RecordType::A).is_none());
+    }
+
+    #[tokio::test]
+    async fn forward_zone_answers_directly_and_caches_the_result() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("forwarder");
+        let cache = Arc::new(RrsetCache::new(64));
+        let script = empty_script();
+        let mut answer = response(ResponseCode::NoError);
+        answer.add_answer(a("www.example.com.", [192, 0, 2, 1]));
+        queue(&script, server, "www.example.com.", RecordType::A, answer);
+
+        let config = IteratorConfig {
+            forward_zones: vec![ForwardZone {
+                zone: n("example.com."),
+                servers: vec![ForwardServer::from(server)],
+                forward_first: false,
+                forward_fallback: false,
+            }],
+            ..plain_config(server)
+        };
+        let resolver = scripted_resolver(config, script)
+            .with_caches(Arc::clone(&cache), Arc::new(InfraCache::new(16)));
+
+        let message = resolver
+            .resolve("www.example.com.", RecordType::A)
+            .await
+            .expect("forwarded answer");
+        assert_eq!(message.answers.len(), 1);
+        assert!(cache.get(&n("www.example.com."), RecordType::A).is_some());
+    }
+
+    #[tokio::test]
+    async fn resolve_with_options_honours_checking_disabled() {
+        let forwarder: SocketAddr = "192.0.2.53:53".parse().expect("forwarder");
+        let zone = n("example.com.");
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).expect("key seed");
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("key pair");
+        let dnskey = DNSKEY::with_flags(
+            257,
+            PublicKeyBuf::new(pair.public_key().as_ref().to_vec(), Algorithm::ED25519),
+        );
+        let key_tag = dnskey.calculate_key_tag().expect("key tag");
+        let key_record = Record::from_rdata(
+            zone.clone(),
+            3600,
+            RData::DNSSEC(DNSSECRData::DNSKEY(dnskey)),
+        );
+        let now = u32::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock")
+                .as_secs(),
+        )
+        .expect("Unix time fits in u32");
+
+        let addresses = vec![a("www.example.com.", [192, 0, 2, 1])];
+        let mut answer = response(ResponseCode::NoError);
+        answer.answers = addresses.clone();
+        answer
+            .answers
+            .push(sign_rrset(&addresses, &zone, &pair, key_tag, now));
+
+        let mut dnskeys = response(ResponseCode::NoError);
+        dnskeys.answers.push(key_record.clone());
+        dnskeys.answers.push(sign_rrset(
+            std::slice::from_ref(&key_record),
+            &zone,
+            &pair,
+            key_tag,
+            now,
+        ));
+
+        let trust_store = TrustStore::default();
+        trust_store.insert(TrustAnchor::from_keys(zone.clone(), vec![key_record]));
+        let config = IteratorConfig {
+            forward_zones: vec![ForwardZone {
+                zone: zone.clone(),
+                servers: vec![ForwardServer::from(forwarder)],
+                forward_first: false,
+                forward_fallback: false,
+            }],
+            dnssec_validation: true,
+            trust_store,
+            val_clean_additional: true,
+            cookies: false,
+            case_randomization: false,
+            qname_minimization: false,
+            ..plain_config(forwarder)
+        };
+        let script = empty_script();
+        queue(
+            &script,
+            forwarder,
+            "www.example.com.",
+            RecordType::A,
+            answer.clone(),
+        );
+        queue(
+            &script,
+            forwarder,
+            "www.example.com.",
+            RecordType::A,
+            answer,
+        );
+        let mut resolver = scripted_resolver(config, script);
+        resolver.test_fetch = Some(Arc::new(move |name, qtype| {
+            (name == &zone && qtype == RecordType::DNSKEY).then(|| Ok(dnskeys.clone()))
+        }));
+
+        for checking_disabled in [false, true] {
+            let resolved = resolver
+                .resolve_with_options(
+                    "www.example.com.",
+                    RecordType::A,
+                    ResolveOptions {
+                        dnssec_ok: true,
+                        checking_disabled,
+                    },
+                )
+                .await
+                .expect("validated answer");
+            assert_eq!(resolved.security, Security::Secure);
+            assert_eq!(resolved.message.metadata.authentic_data, !checking_disabled);
+            assert_eq!(resolved.message.answers.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failing_local_forwarder_returns_refused() {
+        let server: SocketAddr = "127.0.0.1:5300".parse().expect("local forwarder");
+        let script = empty_script();
+        queue_error(
+            &script,
+            server,
+            "host.localdomain.",
+            RecordType::A,
+            ResolveError::Io("connection refused".to_owned()),
+        );
+        let config = IteratorConfig {
+            forward_zones: vec![ForwardZone {
+                zone: n("."),
+                servers: vec![ForwardServer::from(server)],
+                forward_first: false,
+                forward_fallback: false,
+            }],
+            ..plain_config(server)
+        };
+        let resolver = scripted_resolver(config, script);
+
+        let message = resolver
+            .resolve("host.localdomain.", RecordType::A)
+            .await
+            .expect("local refusal");
+        assert_eq!(message.metadata.response_code, ResponseCode::Refused);
+    }
+
+    #[tokio::test]
+    async fn resolve_inner_guards_depth_deadlines_and_cycles() {
+        let resolver =
+            IteratorResolver::with_config(IteratorConfig::default(), None).expect("resolver");
+        let name = n("example.com.");
+        let ancestors = std::collections::HashSet::new();
+
+        let deep = context(&ancestors, MAX_DEPTH + 1);
+        assert!(matches!(
+            resolver
+                .resolve_inner(name.clone(), RecordType::A, deep)
+                .await,
+            Err(ResolveError::DepthExceeded)
+        ));
+
+        let expired = WalkContext {
+            deadline: Instant::now() - Duration::from_secs(1),
+            ..context(&ancestors, 0)
+        };
+        assert!(matches!(
+            resolver
+                .resolve_inner(name.clone(), RecordType::A, expired)
+                .await,
+            Err(ResolveError::Timeout)
+        ));
+
+        let visited = std::collections::HashSet::from([(name.clone(), u16::from(RecordType::A))]);
+        let cyclic = context(&visited, 0);
+        assert!(matches!(
+            resolver.resolve_inner(name, RecordType::A, cyclic).await,
+            Err(ResolveError::Cycle)
+        ));
+    }
+
+    #[tokio::test]
+    async fn answer_chain_keeps_in_bailiwick_aliases_with_origins() {
+        let resolver =
+            IteratorResolver::with_config(IteratorConfig::default(), None).expect("resolver");
+        let ancestors = std::collections::HashSet::new();
+        let mut message = response(ResponseCode::NoError);
+        message.add_answer(Record::from_rdata(
+            n("alias.example.com."),
+            300,
+            RData::CNAME(CNAME(n("www.example.com."))),
+        ));
+        message.add_answer(a("www.example.com.", [192, 0, 2, 1]));
+
+        let answer = resolver
+            .answer_chain(
+                &n("alias.example.com."),
+                RecordType::A,
+                &message,
+                context(&ancestors, 0),
+                Some(&n("example.com.")),
+            )
+            .await
+            .expect("chain result")
+            .expect("chained answer");
+
+        assert_eq!(answer.message.answers.len(), 2);
+        assert_eq!(
+            answer.origins.get(&n("alias.example.com.")),
+            Some(&n("example.com."))
+        );
+        assert_eq!(
+            answer.origins.get(&n("www.example.com.")),
+            Some(&n("example.com."))
+        );
+    }
+
+    #[tokio::test]
+    async fn answer_chain_detects_cycles_and_overlong_chains() {
+        let resolver =
+            IteratorResolver::with_config(IteratorConfig::default(), None).expect("resolver");
+        let ancestors = std::collections::HashSet::new();
+        let mut cycle = response(ResponseCode::NoError);
+        cycle.add_answer(Record::from_rdata(
+            n("a.example.com."),
+            300,
+            RData::CNAME(CNAME(n("b.example.com."))),
+        ));
+        cycle.add_answer(Record::from_rdata(
+            n("b.example.com."),
+            300,
+            RData::CNAME(CNAME(n("a.example.com."))),
+        ));
+        assert!(matches!(
+            resolver
+                .answer_chain(
+                    &n("a.example.com."),
+                    RecordType::A,
+                    &cycle,
+                    context(&ancestors, 0),
+                    Some(&n("example.com.")),
+                )
+                .await,
+            Err(ResolveError::Cycle)
+        ));
+
+        let mut long = response(ResponseCode::NoError);
+        for index in 0..=MAX_CNAME_CHAIN {
+            long.add_answer(Record::from_rdata(
+                n(&format!("cname{index}.example.com.")),
+                300,
+                RData::CNAME(CNAME(n(&format!("cname{}.example.com.", index + 1)))),
+            ));
+        }
+        assert!(matches!(
+            resolver
+                .answer_chain(
+                    &n("cname0.example.com."),
+                    RecordType::A,
+                    &long,
+                    context(&ancestors, 0),
+                    Some(&n("example.com.")),
+                )
+                .await,
+            Err(ResolveError::CnameChainTooLong)
+        ));
+    }
+
+    #[tokio::test]
+    async fn answer_chain_resolves_out_of_bailiwick_targets_separately() {
+        let root: SocketAddr = "192.0.2.53:53".parse().expect("root");
+        let script = empty_script();
+        let mut target_answer = response(ResponseCode::NoError);
+        target_answer.add_answer(a("target.example.net.", [192, 0, 2, 8]));
+        queue(
+            &script,
+            root,
+            "target.example.net.",
+            RecordType::A,
+            target_answer,
+        );
+        let resolver = scripted_resolver(plain_config(root), Arc::clone(&script));
+        let ancestors = std::collections::HashSet::new();
+        let mut message = response(ResponseCode::NoError);
+        message.add_answer(Record::from_rdata(
+            n("alias.example.com."),
+            300,
+            RData::CNAME(CNAME(n("target.example.net."))),
+        ));
+        message.add_answer(a("target.example.net.", [6, 6, 6, 6]));
+
+        let answer = resolver
+            .answer_chain(
+                &n("alias.example.com."),
+                RecordType::A,
+                &message,
+                context(&ancestors, 0),
+                Some(&n("example.com.")),
+            )
+            .await
+            .expect("chain result")
+            .expect("separately resolved target");
+
+        assert_eq!(answer.message.answers.len(), 2);
+        assert_eq!(
+            answer.message.answers[1].data,
+            RData::A(Ipv4Addr::new(192, 0, 2, 8).into())
+        );
+        assert_eq!(
+            answer.origins.get(&n("target.example.net.")),
+            Some(&Name::root())
+        );
+        assert!(
+            script
+                .lock()
+                .expect("script")
+                .values()
+                .all(|q| q.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn referral_servers_uses_only_allowed_glue_addresses() {
+        let config = IteratorConfig {
+            nameserver_port: 5353,
+            allow_ipv6: false,
+            ..IteratorConfig::default()
+        };
+        let resolver = IteratorResolver::with_config(config, None).expect("resolver");
+        let referral = Referral {
+            zone: n("example.com."),
+            nameservers: vec![n("ns1.example.com."), n("ns2.example.com.")],
+            nameserver_records: Vec::new(),
+            glue: vec![
+                a("ns1.example.com.", [192, 0, 2, 1]),
+                Record::from_rdata(
+                    n("ns2.example.com."),
+                    300,
+                    RData::AAAA(Ipv6Addr::LOCALHOST.into()),
+                ),
+            ],
+        };
+        let ancestors = std::collections::HashSet::new();
+
+        let servers = resolver
+            .referral_servers(&referral, &context(&ancestors, 0))
+            .await
+            .expect("IPv4 glue");
+        assert_eq!(servers, vec!["192.0.2.1:5353".parse().expect("glue")]);
+
+        let config = IteratorConfig {
+            nameserver_port: 5353,
+            allow_ipv4: false,
+            ..IteratorConfig::default()
+        };
+        let resolver = IteratorResolver::with_config(config, None).expect("resolver");
+        let servers = resolver
+            .referral_servers(&referral, &context(&ancestors, 0))
+            .await
+            .expect("IPv6 glue");
+        assert_eq!(servers, vec!["[::1]:5353".parse().expect("glue")]);
+    }
+
+    #[tokio::test]
+    async fn cached_delegations_and_cache_writes_respect_bailiwick() {
+        let cache = Arc::new(RrsetCache::new(64));
+        let resolver = IteratorResolver::with_config(IteratorConfig::default(), None)
+            .expect("resolver")
+            .with_caches(Arc::clone(&cache), Arc::new(InfraCache::new(16)));
+        cache.insert(
+            n("example.com."),
+            RecordType::NS,
+            vec![ns("example.com.", "ns.example.com.")],
+            Duration::from_secs(300),
+        );
+        cache.insert(
+            n("ns.example.com."),
+            RecordType::A,
+            vec![a("ns.example.com.", [192, 0, 2, 1])],
+            Duration::from_secs(300),
+        );
+
+        assert_eq!(
+            resolver.cached_delegation(&n("www.example.com.")),
+            Some((
+                n("example.com."),
+                vec!["192.0.2.1:53".parse().expect("glue")]
+            ))
+        );
+        assert_eq!(resolver.cached_delegation(&n("other.net.")), None);
+
+        let referral = Referral {
+            zone: n("sub.example.com."),
+            nameservers: vec![n("ns.sub.example.com.")],
+            nameserver_records: vec![ns("sub.example.com.", "ns.sub.example.com.")],
+            glue: vec![a("ns.sub.example.com.", [192, 0, 2, 2])],
+        };
+        resolver.cache_referral(&referral);
+        assert!(cache.get(&n("sub.example.com."), RecordType::NS).is_some());
+        assert!(
+            cache
+                .get(&n("ns.sub.example.com."), RecordType::A)
+                .is_some()
+        );
+
+        let mut message = response(ResponseCode::NoError);
+        message.add_answer(a("www.sub.example.com.", [192, 0, 2, 3]));
+        message.add_answer(a("foreign.net.", [6, 6, 6, 6]));
+        resolver.cache_answers(&message, Some(&n("sub.example.com.")));
+        assert!(
+            cache
+                .get(&n("www.sub.example.com."), RecordType::A)
+                .is_some()
+        );
+        assert!(cache.get(&n("foreign.net."), RecordType::A).is_none());
+
+        resolver.cache_answers(&message, None);
+        assert!(cache.get(&n("foreign.net."), RecordType::A).is_some());
+    }
+
+    #[tokio::test]
+    async fn root_priming_learns_addresses_and_disables_pinned_roots() {
+        let seed: SocketAddr = "192.0.2.53:53".parse().expect("seed");
+        let script = empty_script();
+        let mut priming = response(ResponseCode::NoError);
+        priming.add_authority(ns(".", "a.root-servers.net."));
+        priming.add_additional(a("a.root-servers.net.", [192, 0, 2, 4]));
+        queue(&script, seed, ".", RecordType::NS, priming);
+
+        let config = IteratorConfig {
+            root_servers: None,
+            bootstrap_servers: Some(vec![seed]),
+            ..plain_config(seed)
+        };
+        let resolver = scripted_resolver(config, Arc::clone(&script));
+        resolver.prime().await.expect("priming");
+
+        assert_eq!(
+            resolver.root_servers(),
+            vec!["192.0.2.4:53".parse().expect("primed root")]
+        );
+        assert!(
+            script
+                .lock()
+                .expect("script")
+                .values()
+                .all(|q| q.is_empty())
+        );
+        resolver
+            .prime_if_stale()
+            .await
+            .expect("fresh priming is skipped");
+
+        let pinned: SocketAddr = "192.0.2.9:53".parse().expect("pinned root");
+        let config = IteratorConfig {
+            root_servers: Some(vec![pinned]),
+            ..IteratorConfig::default()
+        };
+        let resolver = IteratorResolver::with_config(config, None).expect("resolver");
+        assert_eq!(resolver.root_servers(), vec![pinned]);
+        resolver
+            .prime()
+            .await
+            .expect("pinned roots need no priming");
+        resolver
+            .prime_if_stale()
+            .await
+            .expect("pinned roots need no refresh");
+    }
+
+    #[tokio::test]
+    async fn priming_without_root_addresses_reports_an_error() {
+        let seed: SocketAddr = "192.0.2.53:53".parse().expect("seed");
+        let script = empty_script();
+        let mut priming = response(ResponseCode::NoError);
+        priming.add_authority(ns(".", "a.root-servers.net."));
+        queue(&script, seed, ".", RecordType::NS, priming);
+
+        let config = IteratorConfig {
+            root_servers: None,
+            bootstrap_servers: Some(vec![seed]),
+            ..plain_config(seed)
+        };
+        let resolver = scripted_resolver(config, script);
+        let error = resolver.prime().await.expect_err("no glue");
+        assert!(matches!(error, ResolveError::InvalidResponse(_)), "{error}");
+
+        assert!(
+            resolver
+                .prime_state
+                .read()
+                .expect("prime state")
+                .last_success
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_and_helper_edge_cases_cover_zero_and_empty_paths() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let name = n("www.example.com.");
+        let resolver = IteratorResolver::with_config(plain_config(server), None).expect("resolver");
+        let ancestors = std::collections::HashSet::new();
+
+        assert!(!Budget::new(0).spend());
+
+        let encrypted = ForwardServer {
+            transport: ForwardTransport::Tls,
+            ..ForwardServer::from(server)
+        };
+        assert!(!encrypted.is_local_plain());
+
+        let query = resolver.build_query(&name, RecordType::A, server, false, false);
+        let no_budget = WalkContext {
+            budget: Arc::new(Budget::new(0)),
+            ..context(&ancestors, 0)
+        };
+        assert!(matches!(
+            resolver
+                .exchange(server, &name, RecordType::A, &no_budget)
+                .await,
+            Err(ResolveError::DepthExceeded)
+        ));
+        assert!(matches!(
+            resolver
+                .forward_exchange(&encrypted, &name, RecordType::A, &no_budget)
+                .await,
+            Err(ResolveError::DepthExceeded)
+        ));
+
+        let expired = WalkContext {
+            deadline: Instant::now() - Duration::from_secs(1),
+            ..context(&ancestors, 0)
+        };
+        assert!(matches!(
+            resolver
+                .udp_exchange(server, &query, expired.deadline)
+                .await,
+            Err(ResolveError::Timeout)
+        ));
+        assert!(matches!(
+            resolver
+                .udp_exchange_with_retry(server, &query, expired.deadline)
+                .await,
+            Err(ResolveError::Timeout)
+        ));
+        assert!(matches!(
+            resolver
+                .query_servers(&[], &name, RecordType::A, &context(&ancestors, 0))
+                .await,
+            Err(ResolveError::NoNameservers)
+        ));
+        assert!(matches!(
+            resolver
+                .query_stub_servers(&[], &name, RecordType::A, &context(&ancestors, 0))
+                .await,
+            Err(ResolveError::NoNameservers)
+        ));
+        let empty_referral = Referral {
+            zone: name.clone(),
+            nameservers: Vec::new(),
+            nameserver_records: Vec::new(),
+            glue: Vec::new(),
+        };
+        assert!(matches!(
+            resolver
+                .referral_servers(&empty_referral, &context(&ancestors, 0))
+                .await,
+            Err(ResolveError::NoNameservers)
+        ));
+
+        assert!(
+            resolver
+                .root_addresses(&response(ResponseCode::NoError))
+                .is_empty()
+        );
+        let records = vec![a("www.example.com.", [192, 0, 2, 1])];
+        assert_eq!(
+            select_rrset(&records, &name, RecordType::ANY).len(),
+            records.len()
+        );
+        assert_eq!(randomize_case(&Name::root()), Name::root());
+
+        let mut reply = response(ResponseCode::NoError);
+        reply.metadata.id = query.metadata.id;
+        reply.queries = query.queries.clone();
+        assert!(resolver.response_valid(
+            &query,
+            &name,
+            RecordType::A,
+            ResponseChecks {
+                require_case: false,
+                require_cookie: true,
+            },
+            &reply,
+            server,
+        ));
+    }
+
+    #[tokio::test]
+    async fn udp_retry_covers_timeout_backoff_and_transport_errors() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let name = "www.example.com.";
+        let script = empty_script();
+        queue_error(&script, server, name, RecordType::A, ResolveError::Timeout);
+        queue(
+            &script,
+            server,
+            name,
+            RecordType::A,
+            response(ResponseCode::NoError),
+        );
+        let mut resolver = scripted_resolver(plain_config(server), Arc::clone(&script));
+        resolver.infra = Some(Arc::new(InfraCache::new(16)));
+        let query = resolver.build_query(&n(name), RecordType::A, server, false, false);
+
+        let reply = resolver
+            .udp_exchange_with_retry(server, &query, Instant::now() + Duration::from_secs(2))
+            .await
+            .expect("retry succeeds");
+        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+        assert!(
+            resolver
+                .infra
+                .as_ref()
+                .expect("infra")
+                .get(&server)
+                .is_some()
+        );
+
+        queue_error(&script, server, name, RecordType::A, ResolveError::Timeout);
+        assert!(matches!(
+            resolver
+                .udp_exchange_with_retry(server, &query, Instant::now() - Duration::from_secs(1))
+                .await,
+            Err(ResolveError::Timeout)
+        ));
+
+        for _ in 0..2 {
+            queue_error(&script, server, name, RecordType::A, ResolveError::Timeout);
+        }
+        assert!(matches!(
+            resolver
+                .udp_exchange_with_retry(server, &query, Instant::now() + Duration::from_secs(2),)
+                .await,
+            Err(ResolveError::Timeout)
+        ));
+
+        queue_error(
+            &script,
+            server,
+            name,
+            RecordType::A,
+            ResolveError::Io("connection refused".to_owned()),
+        );
+        assert!(matches!(
+            resolver
+                .udp_exchange_with_retry(server, &query, Instant::now() + Duration::from_secs(2),)
+                .await,
+            Err(ResolveError::Io(_))
+        ));
+
+        let no_hook = IteratorResolver::with_config(plain_config(server), None).expect("resolver");
+        assert!(matches!(
+            no_hook
+                .udp_exchange(server, &query, Instant::now() - Duration::from_secs(1))
+                .await,
+            Err(ResolveError::Timeout)
+        ));
+    }
+
+    #[tokio::test]
+    async fn exchange_retries_caps_mismatch_and_records_successful_rtt() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let name = n("www.example.com.");
+        let ancestors = std::collections::HashSet::new();
+        let config = IteratorConfig {
+            case_randomization: true,
+            cookies: false,
+            ..plain_config(server)
+        };
+
+        let calls = Arc::new(Mutex::new(0usize));
+        let mut resolver = IteratorResolver::with_config(config, None).expect("resolver");
+        resolver.infra = Some(Arc::new(InfraCache::new(16)));
+        let retry_name = name.clone();
+        let retry_calls = Arc::clone(&calls);
+        resolver.test_udp = Some(Arc::new(move |_server, query| {
+            let question = query.queries.first()?.clone();
+            let mut reply = response(ResponseCode::NoError);
+            reply.metadata.id = query.metadata.id;
+            let mut calls = retry_calls.lock().expect("call count");
+            *calls += 1;
+            match *calls {
+                1 => reply
+                    .queries
+                    .push(Query::query(retry_name.clone(), RecordType::A)),
+                _ => reply.queries.push(question),
+            }
+            reply.answers.push(a("www.example.com.", [192, 0, 2, 1]));
+            Some(Ok(reply))
+        }));
+        let answer = resolver
+            .exchange(server, &name, RecordType::A, &context(&ancestors, 0))
+            .await
+            .expect("case retry succeeds");
+        assert_eq!(answer.answers.len(), 1);
+        assert_eq!(*calls.lock().expect("call count"), 2);
+        assert!(
+            !resolver
+                .infra
+                .as_ref()
+                .expect("infra")
+                .caps_supported(&server)
+        );
+
+        let mut always_mismatched = IteratorResolver::with_config(
+            IteratorConfig {
+                case_randomization: true,
+                cookies: false,
+                ..plain_config(server)
+            },
+            None,
+        )
+        .expect("resolver");
+        always_mismatched.infra = Some(Arc::new(InfraCache::new(16)));
+        let retry_name = name.clone();
+        let retry_calls = Arc::new(Mutex::new(0usize));
+        let second_calls = Arc::clone(&retry_calls);
+        always_mismatched.test_udp = Some(Arc::new(move |_server, query| {
+            let _ = query.queries.first()?;
+            let mut reply = response(ResponseCode::NoError);
+            reply.metadata.id = query.metadata.id;
+            let mut calls = second_calls.lock().expect("call count");
+            *calls += 1;
+            match *calls {
+                1 => reply
+                    .queries
+                    .push(Query::query(retry_name.clone(), RecordType::A)),
+                _ => reply
+                    .queries
+                    .push(Query::query(retry_name.clone(), RecordType::AAAA)),
+            }
+            Some(Ok(reply))
+        }));
+        assert!(matches!(
+            always_mismatched
+                .exchange(server, &name, RecordType::A, &context(&ancestors, 0))
+                .await,
+            Err(ResolveError::InvalidResponse(_))
+        ));
+
+        let script = empty_script();
+        queue(
+            &script,
+            server,
+            "www.example.com.",
+            RecordType::A,
+            response(ResponseCode::NoError),
+        );
+        let mut measured = scripted_resolver(plain_config(server), script);
+        measured.infra = Some(Arc::new(InfraCache::new(16)));
+        measured
+            .exchange(server, &name, RecordType::A, &context(&ancestors, 0))
+            .await
+            .expect("plain exchange succeeds");
+        assert!(
+            measured
+                .infra
+                .as_ref()
+                .expect("infra")
+                .get(&server)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn minimisation_guards_short_circuit_without_extra_queries() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let name = n("www.example.com.");
+        let ancestors = std::collections::HashSet::new();
+
+        let no_work = IteratorResolver::with_config(plain_config(server), None).expect("resolver");
+        let mut servers = vec![server];
+        let mut zone = n("example.com.");
+        assert!(matches!(
+            no_work
+                .minimize(
+                    &name,
+                    RecordType::A,
+                    &mut servers,
+                    &mut zone,
+                    &context(&ancestors, 0),
+                )
+                .await,
+            Ok(Minimized::Continue)
+        ));
+
+        let script = empty_script();
+        let empty_name = n("www.example.com.");
+        queue(
+            &script,
+            server,
+            "com.",
+            RecordType::NS,
+            response(ResponseCode::NXDomain),
+        );
+        let strict = IteratorConfig {
+            qname_minimization_strict: true,
+            ..plain_config(server)
+        };
+        let resolver = scripted_resolver(strict, script);
+        let mut servers = vec![server];
+        let mut zone = Name::root();
+        assert!(matches!(
+            resolver
+                .minimize(
+                    &empty_name,
+                    RecordType::A,
+                    &mut servers,
+                    &mut zone,
+                    &context(&ancestors, 0),
+                )
+                .await,
+            Ok(Minimized::Answer(_))
+        ));
+
+        let script = empty_script();
+        let mut authoritative = response(ResponseCode::NoError);
+        authoritative.add_answer(ns("com.", "ns.com."));
+        authoritative.add_authority(ns("com.", "ns.com."));
+        authoritative.add_additional(a("ns.com.", [192, 0, 2, 10]));
+        queue(&script, server, "com.", RecordType::NS, authoritative);
+        let resolver = scripted_resolver(plain_config(server), script);
+        let mut servers = vec![server];
+        let mut zone = Name::root();
+        assert!(matches!(
+            resolver
+                .minimize(
+                    &name,
+                    RecordType::A,
+                    &mut servers,
+                    &mut zone,
+                    &context(&ancestors, 0),
+                )
+                .await,
+            Ok(Minimized::Continue)
+        ));
+        assert_eq!(zone, n("com."));
+
+        let script = empty_script();
+        let mut nodata = response(ResponseCode::NoError);
+        nodata.add_authority(soa("example.com."));
+        queue(&script, server, "www.example.com.", RecordType::NS, nodata);
+        let strict = IteratorConfig {
+            qname_minimization_strict: true,
+            ..plain_config(server)
+        };
+        let resolver = scripted_resolver(strict, script);
+        let mut servers = vec![server];
+        let mut zone = n("example.com.");
+        assert!(matches!(
+            resolver
+                .minimize(
+                    &name,
+                    RecordType::A,
+                    &mut servers,
+                    &mut zone,
+                    &context(&ancestors, 0),
+                )
+                .await,
+            Ok(Minimized::Continue)
+        ));
+    }
+
+    #[tokio::test]
+    async fn iterate_rejects_stale_referrals_and_respects_validation_context() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let name = n("www.example.com.");
+        let ancestors = std::collections::HashSet::new();
+
+        let script = empty_script();
+        queue_error(
+            &script,
+            server,
+            "www.example.com.",
+            RecordType::A,
+            ResolveError::Timeout,
+        );
+        let resolver = scripted_resolver(plain_config(server), script);
+        let validating = WalkContext {
+            validating: true,
+            ..context(&ancestors, 0)
+        };
+        assert!(matches!(
+            resolver
+                .iterate(name.clone(), RecordType::A, validating, None, false)
+                .await,
+            Err(ResolveError::NoNameservers)
+        ));
+
+        let script = empty_script();
+        queue(
+            &script,
+            server,
+            "www.example.com.",
+            RecordType::A,
+            referral_message("com.", "ns.com.", server),
+        );
+        let resolver = scripted_resolver(plain_config(server), script);
+        let start = Some((n("com."), vec![ForwardServer::from(server)]));
+        assert!(matches!(
+            resolver
+                .iterate(
+                    name.clone(),
+                    RecordType::A,
+                    context(&ancestors, 0),
+                    start,
+                    false
+                )
+                .await,
+            Err(ResolveError::InvalidResponse(_))
+        ));
+
+        let script = empty_script();
+        queue(
+            &script,
+            server,
+            "www.example.com.",
+            RecordType::A,
+            referral_message("example.com.", "ns.example.com.", server),
+        );
+        queue(
+            &script,
+            server,
+            "www.example.com.",
+            RecordType::A,
+            response(ResponseCode::NXDomain),
+        );
+        let resolver = scripted_resolver(plain_config(server), script);
+        assert!(
+            resolver
+                .iterate(
+                    name.clone(),
+                    RecordType::A,
+                    context(&ancestors, 0),
+                    None,
+                    true
+                )
+                .await
+                .is_ok()
+        );
+        assert!(resolver.rrsets.is_none());
+    }
+
+    #[tokio::test]
+    async fn forward_fallback_uses_forwarders_after_reachability_failures() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let forwarder: SocketAddr = "192.0.2.54:53".parse().expect("forwarder");
+        let script = empty_script();
+        queue_error(
+            &script,
+            server,
+            "www.example.com.",
+            RecordType::A,
+            ResolveError::Timeout,
+        );
+        let mut answer = response(ResponseCode::NoError);
+        answer.add_answer(a("www.example.com.", [192, 0, 2, 1]));
+        queue(
+            &script,
+            forwarder,
+            "www.example.com.",
+            RecordType::A,
+            answer,
+        );
+        let config = IteratorConfig {
+            forward_zones: vec![ForwardZone {
+                zone: n("example.com."),
+                servers: vec![ForwardServer::from(forwarder)],
+                forward_first: false,
+                forward_fallback: true,
+            }],
+            ..plain_config(server)
+        };
+        let resolver = scripted_resolver(config, script);
+        let message = resolver
+            .resolve("www.example.com.", RecordType::A)
+            .await
+            .expect("forwarded answer");
+        assert_eq!(message.answers.len(), 1);
+
+        let script = empty_script();
+        queue_error(
+            &script,
+            server,
+            "www.example.com.",
+            RecordType::A,
+            ResolveError::Timeout,
+        );
+        queue(
+            &script,
+            forwarder,
+            "www.example.com.",
+            RecordType::A,
+            response(ResponseCode::NoError),
+        );
+        let config = IteratorConfig {
+            forward_zones: vec![ForwardZone {
+                zone: n("example.com."),
+                servers: vec![ForwardServer::from(forwarder)],
+                forward_first: false,
+                forward_fallback: true,
+            }],
+            ..plain_config(server)
+        };
+        let resolver = scripted_resolver(config, script);
+        let ancestors = std::collections::HashSet::new();
+        let validating = WalkContext {
+            validating: true,
+            ..context(&ancestors, 0)
+        };
+        let fallback = resolver
+            .walk(n("www.example.com."), RecordType::A, validating)
+            .await
+            .expect("forward fallback answer");
+        assert_eq!(
+            fallback.message.metadata.response_code,
+            ResponseCode::NoError
+        );
+    }
+
+    #[tokio::test]
+    async fn validating_walk_skips_qname_minimisation() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let script = empty_script();
+        let mut answer = response(ResponseCode::NoError);
+        answer.add_answer(a("www.example.com.", [192, 0, 2, 1]));
+        queue(&script, server, "www.example.com.", RecordType::A, answer);
+        let config = IteratorConfig {
+            qname_minimization: true,
+            ..plain_config(server)
+        };
+        let resolver = scripted_resolver(config, script);
+        let ancestors = std::collections::HashSet::new();
+        let validating = WalkContext {
+            validating: true,
+            ..context(&ancestors, 0)
+        };
+        let answered = resolver
+            .iterate(
+                n("www.example.com."),
+                RecordType::A,
+                validating,
+                None,
+                false,
+            )
+            .await
+            .expect("validating walk skips minimisation");
+        assert_eq!(answered.message.answers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn val_clean_additional_is_ignored_without_validation() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let mut answer = response(ResponseCode::NoError);
+        answer.add_answer(a("www.example.com.", [192, 0, 2, 1]));
+        answer.add_additional(a("ns.example.com.", [192, 0, 2, 9]));
+        let script = empty_script();
+        queue(&script, server, "www.example.com.", RecordType::A, answer);
+        let config = IteratorConfig {
+            dnssec_validation: false,
+            val_clean_additional: true,
+            ..plain_config(server)
+        };
+        let resolver = scripted_resolver(config, script);
+        let resolved = resolver
+            .resolve_with_options(
+                "www.example.com.",
+                RecordType::A,
+                ResolveOptions {
+                    dnssec_ok: true,
+                    checking_disabled: false,
+                },
+            )
+            .await
+            .expect("resolved answer");
+        assert_eq!(resolved.security, Security::Insecure);
+        assert!(resolved.message.additionals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn query_servers_handles_backoff_lame_and_failure_responses() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let infra = Arc::new(InfraCache::new(16));
+        infra.record_failure(&server);
+        assert!(infra.is_backed_off(&server));
+
+        let script = empty_script();
+        let mut answer = response(ResponseCode::NoError);
+        answer.add_answer(a("www.example.com.", [192, 0, 2, 1]));
+        queue(&script, server, "www.example.com.", RecordType::A, answer);
+        let mut resolver = scripted_resolver(plain_config(server), script);
+        resolver.infra = Some(Arc::clone(&infra));
+        let ancestors = std::collections::HashSet::new();
+        let answered = resolver
+            .query_servers(
+                &[server],
+                &n("www.example.com."),
+                RecordType::A,
+                &context(&ancestors, 0),
+            )
+            .await
+            .expect("backed-off server is still tried");
+        assert_eq!(answered.answers.len(), 1);
+
+        let script = empty_script();
+        queue(
+            &script,
+            server,
+            "www.example.com.",
+            RecordType::A,
+            response(ResponseCode::NoError),
+        );
+        let lame_script = Arc::clone(&script);
+        resolver.test_udp = Some(Arc::new(move |server, query| {
+            let question = query.queries.first()?;
+            let key = (
+                server,
+                question.name.clone(),
+                u16::from(question.query_type),
+            );
+            let queued = lame_script
+                .lock()
+                .expect("script")
+                .get_mut(&key)?
+                .pop_front()?;
+            let mut reply = queued.ok()?;
+            reply.metadata.id = query.metadata.id;
+            reply.queries = query.queries.clone();
+            Some(Ok(reply))
+        }));
+        assert!(matches!(
+            resolver
+                .query_servers(
+                    &[server],
+                    &n("www.example.com."),
+                    RecordType::A,
+                    &context(&ancestors, 0),
+                )
+                .await,
+            Err(ResolveError::NoNameservers)
+        ));
+        assert!(infra.is_lame(&server));
+
+        let script = empty_script();
+        queue(
+            &script,
+            server,
+            "www.example.com.",
+            RecordType::A,
+            response(ResponseCode::ServFail),
+        );
+        let failure_script = Arc::clone(&script);
+        resolver.test_udp = Some(Arc::new(move |server, query| {
+            let question = query.queries.first()?;
+            let key = (
+                server,
+                question.name.clone(),
+                u16::from(question.query_type),
+            );
+            let queued = failure_script
+                .lock()
+                .expect("script")
+                .get_mut(&key)?
+                .pop_front()?;
+            let mut reply = queued.ok()?;
+            reply.metadata.id = query.metadata.id;
+            reply.queries = query.queries.clone();
+            Some(Ok(reply))
+        }));
+        assert!(matches!(
+            resolver
+                .query_servers(
+                    &[server],
+                    &n("www.example.com."),
+                    RecordType::A,
+                    &context(&ancestors, 0),
+                )
+                .await,
+            Err(ResolveError::NoNameservers)
+        ));
+    }
+
+    #[tokio::test]
+    async fn retry_without_infra_returns_the_original_timeout() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let mut resolver =
+            IteratorResolver::with_config(plain_config(server), None).expect("resolver");
+        let query =
+            resolver.build_query(&n("www.example.com."), RecordType::A, server, false, false);
+        resolver.test_udp = Some(Arc::new(|_, _| Some(Err(ResolveError::Timeout))));
+        assert!(matches!(
+            resolver
+                .udp_exchange_with_retry(server, &query, Instant::now() + Duration::from_secs(1),)
+                .await,
+            Err(ResolveError::Timeout)
+        ));
+    }
+
+    #[tokio::test]
+    async fn cached_stub_delegation_wins_and_failed_priming_uses_saved_roots() {
+        let root: SocketAddr = "192.0.2.53:53".parse().expect("root");
+        let child: SocketAddr = "192.0.2.54:53".parse().expect("child");
+        let stub: SocketAddr = "192.0.2.254:53".parse().expect("stub");
+        let ancestors = std::collections::HashSet::new();
+
+        let cache = Arc::new(RrsetCache::new(64));
+        cache.insert(
+            n("sub.example.com."),
+            RecordType::NS,
+            vec![ns("sub.example.com.", "ns.sub.example.com.")],
+            Duration::from_secs(300),
+        );
+        cache.insert(
+            n("ns.sub.example.com."),
+            RecordType::A,
+            vec![a("ns.sub.example.com.", [192, 0, 2, 54])],
+            Duration::from_secs(300),
+        );
+        let script = empty_script();
+        let mut answer = response(ResponseCode::NoError);
+        answer.add_answer(a("www.sub.example.com.", [192, 0, 2, 3]));
+        queue(
+            &script,
+            child,
+            "www.sub.example.com.",
+            RecordType::A,
+            answer,
+        );
+        let resolver = scripted_resolver(plain_config(root), script)
+            .with_caches(cache, Arc::new(InfraCache::new(16)));
+        let start = Some((n("example.com."), vec![ForwardServer::from(stub)]));
+        let answered = resolver
+            .iterate(
+                n("www.sub.example.com."),
+                RecordType::A,
+                context(&ancestors, 0),
+                start,
+                false,
+            )
+            .await
+            .expect("cached child delegation is preferred");
+        assert_eq!(answered.message.answers.len(), 1);
+
+        let script = empty_script();
+        queue_error(&script, root, ".", RecordType::NS, ResolveError::Timeout);
+        let mut answer = response(ResponseCode::NoError);
+        answer.add_answer(a("www.example.com.", [192, 0, 2, 1]));
+        queue(&script, root, "www.example.com.", RecordType::A, answer);
+        let config = IteratorConfig {
+            root_servers: None,
+            bootstrap_servers: Some(vec![root]),
+            ..plain_config(root)
+        };
+        let resolver = scripted_resolver(config, script);
+        {
+            let mut state = resolver.prime_state.write().expect("prime state lock");
+            state.servers = vec![root];
+            state.last_success = Some(Instant::now() - Duration::from_secs(86_400));
+            state.last_attempt = None;
+        }
+        let answered = resolver
+            .iterate(
+                n("www.example.com."),
+                RecordType::A,
+                context(&ancestors, 0),
+                None,
+                false,
+            )
+            .await
+            .expect("failed priming falls back to saved roots");
+        assert_eq!(answered.message.answers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn forward_fallback_guards_reject_unusable_fallbacks() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let forwarder: SocketAddr = "192.0.2.54:53".parse().expect("forwarder");
+        let ancestors = std::collections::HashSet::new();
+        let qname = n("www.example.com.");
+
+        let fallback_zone = |first, fallback| ForwardZone {
+            zone: n("example.com."),
+            servers: vec![ForwardServer::from(forwarder)],
+            forward_first: first,
+            forward_fallback: fallback,
+        };
+
+        let script = empty_script();
+        queue_error(
+            &script,
+            forwarder,
+            "www.example.com.",
+            RecordType::A,
+            ResolveError::Timeout,
+        );
+        queue_error(
+            &script,
+            server,
+            "www.example.com.",
+            RecordType::A,
+            ResolveError::Timeout,
+        );
+        let resolver = scripted_resolver(
+            IteratorConfig {
+                forward_zones: vec![fallback_zone(true, false)],
+                ..plain_config(server)
+            },
+            script,
+        );
+        assert!(matches!(
+            resolver
+                .walk(qname.clone(), RecordType::A, context(&ancestors, 0))
+                .await,
+            Err(ResolveError::NoNameservers)
+        ));
+
+        let script = empty_script();
+        queue_error(
+            &script,
+            server,
+            "www.example.com.",
+            RecordType::A,
+            ResolveError::Timeout,
+        );
+        let resolver = scripted_resolver(
+            IteratorConfig {
+                forward_zones: vec![fallback_zone(false, true)],
+                ..plain_config(server)
+            },
+            script,
+        );
+        let forward_only = WalkContext {
+            forward_only: true,
+            ..context(&ancestors, 0)
+        };
+        assert!(matches!(
+            resolver
+                .walk(qname.clone(), RecordType::A, forward_only)
+                .await,
+            Err(ResolveError::NoNameservers)
+        ));
+
+        let script = empty_script();
+        queue_error(
+            &script,
+            server,
+            "www.example.com.",
+            RecordType::A,
+            ResolveError::InvalidResponse("bad".to_owned()),
+        );
+        let resolver = scripted_resolver(
+            IteratorConfig {
+                forward_zones: vec![fallback_zone(false, true)],
+                ..plain_config(server)
+            },
+            script,
+        );
+        assert!(matches!(
+            resolver
+                .walk(qname.clone(), RecordType::A, context(&ancestors, 0))
+                .await,
+            Err(ResolveError::InvalidResponse(_))
+        ));
+
+        let script = empty_script();
+        queue_error(
+            &script,
+            forwarder,
+            "www.example.com.",
+            RecordType::A,
+            ResolveError::Timeout,
+        );
+        queue_error(
+            &script,
+            server,
+            "www.example.com.",
+            RecordType::A,
+            ResolveError::Timeout,
+        );
+        let resolver = scripted_resolver(
+            IteratorConfig {
+                forward_zones: vec![fallback_zone(false, true)],
+                ..plain_config(server)
+            },
+            script,
+        );
+        assert!(matches!(
+            resolver
+                .walk(qname, RecordType::A, context(&ancestors, 1))
+                .await,
+            Err(ResolveError::Timeout)
+        ));
+    }
+
+    #[tokio::test]
+    async fn stub_delegation_guard_ignores_a_shorter_cached_zone() {
+        let root: SocketAddr = "192.0.2.53:53".parse().expect("root");
+        let stub: SocketAddr = "192.0.2.254:53".parse().expect("stub");
+        let cache = Arc::new(RrsetCache::new(64));
+        cache.insert(
+            n("com."),
+            RecordType::NS,
+            vec![ns("com.", "ns.com.")],
+            Duration::from_secs(300),
+        );
+        cache.insert(
+            n("ns.com."),
+            RecordType::A,
+            vec![a("ns.com.", [192, 0, 2, 10])],
+            Duration::from_secs(300),
+        );
+        let resolver = scripted_resolver(plain_config(root), empty_script())
+            .with_caches(cache, Arc::new(InfraCache::new(16)));
+        let start = Some((n("example.com."), vec![ForwardServer::from(stub)]));
+        let ancestors = std::collections::HashSet::new();
+
+        assert!(matches!(
+            resolver
+                .iterate(
+                    n("www.example.com."),
+                    RecordType::A,
+                    context(&ancestors, 0),
+                    start,
+                    false,
+                )
+                .await,
+            Err(ResolveError::NoNameservers)
+        ));
+    }
+
+    #[tokio::test]
+    async fn minimisation_relaxes_after_a_nodata_step_without_a_referral() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let script = empty_script();
+        let mut nodata = response(ResponseCode::NoError);
+        nodata.add_authority(soa("example.com."));
+        queue(&script, server, "www.example.com.", RecordType::NS, nodata);
+        let resolver = scripted_resolver(plain_config(server), script);
+        let ancestors = std::collections::HashSet::new();
+        let mut servers = vec![server];
+        let mut zone = n("example.com.");
+
+        assert!(matches!(
+            resolver
+                .minimize(
+                    &n("www.example.com."),
+                    RecordType::A,
+                    &mut servers,
+                    &mut zone,
+                    &context(&ancestors, 0),
+                )
+                .await,
+            Ok(Minimized::Continue)
+        ));
+    }
+
+    #[test]
+    fn root_servers_uses_bootstrap_without_a_primed_delegation() {
+        let bootstrap: SocketAddr = "192.0.2.53:53".parse().expect("bootstrap");
+        let config = IteratorConfig {
+            root_servers: None,
+            bootstrap_servers: Some(vec![bootstrap]),
+            ..plain_config(bootstrap)
+        };
+        let resolver = IteratorResolver::with_config(config, None).expect("resolver");
+
+        assert_eq!(resolver.root_servers(), vec![bootstrap]);
+    }
+
+    #[tokio::test]
+    async fn priming_skips_recent_attempts_and_successes() {
+        let bootstrap: SocketAddr = "192.0.2.53:53".parse().expect("bootstrap");
+        let config = IteratorConfig {
+            root_servers: None,
+            bootstrap_servers: Some(vec![bootstrap]),
+            ..plain_config(bootstrap)
+        };
+        let resolver = IteratorResolver::with_config(config, None).expect("resolver");
+        {
+            let mut state = resolver.prime_state.write().expect("prime state lock");
+            state.last_success = Some(Instant::now() - Duration::from_secs(3_600));
+            state.last_attempt = Some(Instant::now());
+        }
+        resolver
+            .prime_if_stale()
+            .await
+            .expect("recent attempt is kept");
+
+        {
+            let mut state = resolver.prime_state.write().expect("prime state lock");
+            state.last_success = Some(Instant::now());
+            state.last_attempt = None;
+        }
+        resolver.prime().await.expect("recent success is kept");
+    }
+
+    #[tokio::test]
+    async fn root_priming_rejects_an_invalid_upstream_response() {
+        let bootstrap: SocketAddr = "192.0.2.53:53".parse().expect("bootstrap");
+        let config = IteratorConfig {
+            root_servers: None,
+            bootstrap_servers: Some(vec![bootstrap]),
+            ..plain_config(bootstrap)
+        };
+        let mut resolver = IteratorResolver::with_config(config, None).expect("resolver");
+        resolver.test_udp = Some(Arc::new(|_, _| Some(Ok(response(ResponseCode::NoError)))));
+
+        assert!(resolver.prime().await.is_err());
+    }
+
+    #[test]
+    fn root_addresses_ignores_non_ns_and_non_root_records() {
+        let resolver =
+            IteratorResolver::with_config(IteratorConfig::default(), None).expect("resolver");
+        let mut message = response(ResponseCode::NoError);
+        message.add_answer(a("www.example.com.", [192, 0, 2, 1]));
+        message.add_authority(ns("example.com.", "ns.example.com."));
+
+        assert!(resolver.root_addresses(&message).is_empty());
+    }
+
+    #[tokio::test]
+    async fn referral_servers_stops_after_four_glue_addresses() {
+        let root: SocketAddr = "192.0.2.53:53".parse().expect("root");
+        let resolver = IteratorResolver::with_config(plain_config(root), None).expect("resolver");
+        let mut glue = Vec::new();
+        for octet in 1_u8..=4 {
+            glue.push(a("ns.example.com.", [192, 0, 2, octet]));
+        }
+        let referral = Referral {
+            zone: n("example.com."),
+            nameservers: vec![n("ns.example.com.")],
+            nameserver_records: vec![ns("example.com.", "ns.example.com.")],
+            glue,
+        };
+        let ancestors = std::collections::HashSet::new();
+
+        let servers = resolver
+            .referral_servers(&referral, &context(&ancestors, 0))
+            .await
+            .expect("glue addresses");
+        assert_eq!(servers.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn referral_servers_reports_failed_address_probes() {
+        let root: SocketAddr = "192.0.2.53:53".parse().expect("root");
+        let script = empty_script();
+        queue_error(
+            &script,
+            root,
+            "ns.example.com.",
+            RecordType::A,
+            ResolveError::Timeout,
+        );
+        queue_error(
+            &script,
+            root,
+            "ns.example.com.",
+            RecordType::AAAA,
+            ResolveError::Timeout,
+        );
+        let resolver = scripted_resolver(plain_config(root), script);
+        let referral = Referral {
+            zone: n("example.com."),
+            nameservers: vec![n("ns.example.com.")],
+            nameserver_records: vec![ns("example.com.", "ns.example.com.")],
+            glue: Vec::new(),
+        };
+        let ancestors = std::collections::HashSet::new();
+
+        assert!(matches!(
+            resolver
+                .referral_servers(&referral, &context(&ancestors, 0))
+                .await,
+            Err(ResolveError::NoNameservers)
+        ));
+    }
+
+    #[test]
+    fn cache_referral_accepts_glue_without_ns_records() {
+        let root: SocketAddr = "192.0.2.53:53".parse().expect("root");
+        let cache = Arc::new(RrsetCache::new(16));
+        let resolver = IteratorResolver::with_config(plain_config(root), None)
+            .expect("resolver")
+            .with_caches(Arc::clone(&cache), Arc::new(InfraCache::new(16)));
+        let referral = Referral {
+            zone: n("example.com."),
+            nameservers: Vec::new(),
+            nameserver_records: Vec::new(),
+            glue: vec![a("ns.example.com.", [192, 0, 2, 10])],
+        };
+
+        resolver.cache_referral(&referral);
+        assert!(cache.get(&n("ns.example.com."), RecordType::A).is_some());
+        assert!(cache.get(&n("example.com."), RecordType::NS).is_none());
     }
 }

@@ -158,7 +158,8 @@ impl RecvBatch {
     /// Number of datagrams written into the slots (`>= 1`), or
     /// [`ErrorKind::WouldBlock`] when the socket held nothing to harvest
     fn recv_raw(&mut self, fd: RawFd) -> io::Result<usize> {
-        loop {
+        let messages = self.slots.messages.as_mut_ptr();
+        self.recv_raw_with(fd, |fd| {
             // SAFETY: the boxed `slots` header state and the `datagrams`
             // allocation are owned buffers of `self`, mutably borrowed for
             // the duration of this call, so every pointer the kernel
@@ -171,25 +172,35 @@ impl RecvBatch {
             let received = unsafe {
                 libc::recvmmsg(
                     fd,
-                    self.slots.messages.as_mut_ptr(),
+                    messages,
                     BATCH as _,
                     libc::MSG_DONTWAIT as _,
                     ptr::null_mut(),
                 )
             };
-
-            if received > 0 {
-                return Ok(received as usize);
+            if received < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(received)
             }
-            if received == 0 {
-                // No datagram was written: report not-ready so the caller's
-                // readiness wait re-arms instead of spinning on a stale flag.
-                return Err(ErrorKind::WouldBlock.into());
-            }
+        })
+    }
 
-            let error = io::Error::last_os_error();
-            if error.kind() != ErrorKind::Interrupted {
-                return Err(error);
+    /// Retry an injected raw receive until it makes progress or fails hard.
+    fn recv_raw_with<F>(&mut self, fd: RawFd, mut raw_recv: F) -> io::Result<usize>
+    where
+        F: FnMut(RawFd) -> io::Result<libc::c_int>,
+    {
+        loop {
+            match raw_recv(fd) {
+                Ok(received) if received > 0 => return Ok(received as usize),
+                Ok(_) => {
+                    // No datagram was written: report not-ready so the caller's
+                    // readiness wait re-arms instead of spinning on a stale flag.
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
             }
         }
     }
@@ -237,10 +248,14 @@ impl RecvBatch {
 
 #[cfg(test)]
 mod tests {
-    use super::{BATCH, RecvBatch};
+    use std::cell::Cell;
+    use std::io::{self, ErrorKind};
     use std::net::SocketAddr;
     use std::time::Duration;
+
     use tokio::net::UdpSocket;
+
+    use super::{BATCH, RecvBatch};
 
     /// A loopback receiver and a datagram sender with the sender's address.
     async fn sockets() -> (UdpSocket, std::net::UdpSocket, SocketAddr) {
@@ -321,5 +336,44 @@ mod tests {
 
         let idle = tokio::time::timeout(Duration::from_millis(20), batch.recv(&receiver)).await;
         assert!(idle.is_err(), "a drained socket must pend, got {idle:?}");
+    }
+
+    #[test]
+    fn zero_progress_is_reported_as_would_block() {
+        let mut batch = RecvBatch::new();
+        let error = batch
+            .recv_raw_with(-1, |_| Ok(0))
+            .expect_err("zero progress is not a datagram");
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn interrupted_syscall_is_retried() {
+        let mut batch = RecvBatch::new();
+        let attempts = Cell::new(0);
+        let received = batch
+            .recv_raw_with(-1, |_| {
+                let attempt = attempts.get() + 1;
+                attempts.set(attempt);
+                if attempt < 3 {
+                    Err(ErrorKind::Interrupted.into())
+                } else {
+                    Ok(2)
+                }
+            })
+            .expect("retry");
+        assert_eq!(received, 2);
+        assert_eq!(attempts.get(), 3);
+    }
+
+    #[test]
+    fn nonrecoverable_syscall_error_is_returned() {
+        let mut batch = RecvBatch::new();
+        let error = batch
+            .recv_raw_with(-1, |_| {
+                Err(io::Error::new(ErrorKind::ConnectionRefused, "refused"))
+            })
+            .expect_err("io error");
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
     }
 }

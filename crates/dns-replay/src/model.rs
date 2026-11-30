@@ -210,3 +210,44 @@ impl Default for RecordLine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry, Reply, StepKind};
+
+    #[test]
+    fn step_kinds_map_to_replay_event_names() {
+        let cases = [
+            (StepKind::Query, "QUERY", true),
+            (StepKind::CheckAnswer, "CHECK_ANSWER", true),
+            (StepKind::CheckOutQuery, "CHECK_OUT_QUERY", false),
+            (StepKind::TimePasses(5), "TIME_PASSES", true),
+            (StepKind::Reply, "REPLY", false),
+            (StepKind::Timeout, "TIMEOUT", false),
+            (StepKind::Traffic, "TRAFFIC", false),
+            (StepKind::CheckAutotrust, "CHECK_AUTOTRUST", false),
+            (StepKind::CheckTempfile, "CHECK_TEMPFILE", false),
+            (StepKind::InfraRtt, "INFRA_RTT", false),
+            (StepKind::FlushMessage, "FLUSH_MESSAGE", false),
+            (StepKind::ExpireMessage, "EXPIRE_MESSAGE", false),
+            (StepKind::Error, "ERROR", false),
+            (StepKind::Unsupported("STEP".to_owned()), "STEP", false),
+        ];
+        for (kind, name, supported) in cases {
+            assert_eq!(kind.name(), name);
+            assert_eq!(kind.is_supported(), supported, "{name}");
+        }
+    }
+
+    #[test]
+    fn entry_exposes_its_first_reply() {
+        let empty = Entry::default();
+        assert!(empty.first_reply().is_none());
+
+        let entry = Entry {
+            replies: vec![Reply::default(), Reply::default()],
+            ..Entry::default()
+        };
+        assert_eq!(entry.first_reply(), Some(&Reply::default()));
+    }
+}

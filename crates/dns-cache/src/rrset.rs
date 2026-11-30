@@ -18,7 +18,7 @@ fn entry_bytes(records: &[Record]) -> u32 {
                     let mut encoder = BinEncoder::new(&mut scratch);
                     record.emit(&mut encoder)
                 };
-                let wire = if encoded.is_ok() { scratch.len() } else { 0 };
+                let wire = encoded.map_or(0, |()| scratch.len());
                 size_of::<Record>() + size_of::<Name>() + wire + ENTRY_OVERHEAD
             })
             .sum::<usize>();
@@ -126,5 +126,20 @@ mod tests {
         let lowercase = Name::from_ascii("example.com.").expect("name");
         assert!(cache.get(&lowercase, RecordType::A).is_some());
         assert!(cache.get(&lowercase, RecordType::AAAA).is_none());
+    }
+
+    #[test]
+    fn expired_rrsets_are_invalidated() {
+        let cache = RrsetCache::new(64 * 1024);
+        let name = Name::from_ascii("example.com.").expect("name");
+        let record = Record::from_rdata(
+            name.clone(),
+            60,
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        );
+        cache.insert(name.clone(), RecordType::A, vec![record], Duration::ZERO);
+
+        assert!(cache.get(&name, RecordType::A).is_none());
+        assert_eq!(cache.cache.entry_count(), 0);
     }
 }

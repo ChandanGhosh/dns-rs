@@ -232,4 +232,107 @@ mod tests {
         // A bare client cookie that is too short is ignored.
         assert!(jar.answer_cookie(client, &[1u8; 4]).is_none());
     }
+
+    #[test]
+    fn responses_without_a_cookie_option_are_accepted() {
+        let jar = CookieJar::new(b"test-secret");
+        assert!(jar.validate_response(server(), None));
+
+        let mut edns = Edns::new();
+        edns.options_mut()
+            .insert(EdnsOption::Unknown(11, vec![1u8; 16]));
+        assert!(jar.validate_response(server(), Some(&edns)));
+    }
+
+    #[test]
+    fn rejects_cookie_options_outside_the_allowed_length_range() {
+        let jar = CookieJar::new(b"test-secret");
+        let client = jar.client_cookie(server());
+
+        for length in [7, 41] {
+            let mut data = client.to_vec();
+            data.resize(length, 7);
+            let mut edns = Edns::new();
+            edns.options_mut().insert(EdnsOption::Unknown(10, data));
+            assert!(
+                !jar.validate_response(server(), Some(&edns)),
+                "length {length}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_the_longest_cookie_and_replaces_a_stored_cookie() {
+        let jar = CookieJar::new(b"test-secret");
+        let client = jar.client_cookie(server());
+        let mut maximum = client.to_vec();
+        maximum.extend_from_slice(&[3u8; 32]);
+        let mut edns = Edns::new();
+        edns.options_mut().insert(EdnsOption::Unknown(10, maximum));
+
+        assert!(jar.validate_response(server(), Some(&edns)));
+        let EdnsOption::Unknown(_, sent) = jar.option_for(server()) else {
+            panic!("cookie option expected");
+        };
+        assert_eq!(sent.len(), 40);
+
+        let mut shorter = client.to_vec();
+        shorter.extend_from_slice(&[9u8; 8]);
+        let mut edns = Edns::new();
+        edns.options_mut().insert(EdnsOption::Unknown(10, shorter));
+        assert!(jar.validate_response(server(), Some(&edns)));
+        let EdnsOption::Unknown(_, sent) = jar.option_for(server()) else {
+            panic!("cookie option expected");
+        };
+        assert_eq!(sent.len(), 16);
+        assert_eq!(&sent[8..], &[9u8; 8]);
+    }
+
+    #[test]
+    fn ipv6_addresses_use_their_own_cookie_inputs() {
+        let jar = CookieJar::new(b"test-secret");
+        let server = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 53);
+        let client = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+        let cookie = jar.client_cookie(server);
+        assert_eq!(cookie, jar.client_cookie(server));
+        assert_ne!(
+            cookie,
+            jar.client_cookie(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+                53
+            ))
+        );
+
+        let answer = jar.answer_cookie(client, &cookie).expect("IPv6 cookie");
+        assert!(jar.verify_client_cookie(client, &answer));
+    }
+
+    #[test]
+    fn client_cookie_verification_rejects_wrong_lengths() {
+        let jar = CookieJar::new(b"test-secret");
+        let client = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+
+        assert!(!jar.verify_client_cookie(client, &[1u8; 8]));
+        assert!(!jar.verify_client_cookie(client, &[1u8; 17]));
+    }
+
+    #[test]
+    fn refreshing_a_known_server_does_not_evict_another_cookie() {
+        let jar = CookieJar::new(b"test-secret");
+        let known = server();
+        let other = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 1);
+
+        for address in [known, other] {
+            let mut data = jar.client_cookie(address).to_vec();
+            data.extend_from_slice(&[4u8; 8]);
+            let mut edns = Edns::new();
+            edns.options_mut().insert(EdnsOption::Unknown(10, data));
+            assert!(jar.validate_response(address, Some(&edns)));
+        }
+
+        let cookies = jar.server_cookies.lock().expect("cookie jar");
+        assert_eq!(cookies.len(), 2);
+        assert_eq!(cookies.get(&known), Some(&vec![4u8; 8]));
+    }
 }

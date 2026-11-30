@@ -30,10 +30,22 @@ pub(crate) fn send_batch(
     socket: &UdpSocket,
     messages: &[(&[u8], SocketAddr)],
 ) -> io::Result<usize> {
-    if messages.is_empty() {
-        return Ok(0);
+    send_batch_with(socket.as_raw_fd(), messages, sendmmsg_once)
+}
+
+fn sendmmsg_once(
+    fd: RawFd,
+    headers: *mut libc::mmsghdr,
+    count: libc::c_uint,
+) -> io::Result<libc::c_int> {
+    // SAFETY: `fd` is the borrowed socket, and the caller keeps `headers` and
+    // the iovecs it points to alive, with `count` initialised headers.
+    let sent = unsafe { libc::sendmmsg(fd, headers, count, libc::MSG_DONTWAIT as _) };
+    if sent < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(sent)
     }
-    send_raw(socket.as_raw_fd(), messages)
 }
 
 fn empty_header() -> libc::msghdr {
@@ -42,7 +54,18 @@ fn empty_header() -> libc::msghdr {
     unsafe { std::mem::zeroed() }
 }
 
-fn send_raw(fd: RawFd, messages: &[(&[u8], SocketAddr)]) -> io::Result<usize> {
+fn send_batch_with<F>(
+    fd: RawFd,
+    messages: &[(&[u8], SocketAddr)],
+    mut raw_send: F,
+) -> io::Result<usize>
+where
+    F: FnMut(RawFd, *mut libc::mmsghdr, libc::c_uint) -> io::Result<libc::c_int>,
+{
+    if messages.is_empty() {
+        return Ok(0);
+    }
+
     // `SockAddr` (socket2) keeps `sockaddr_storage`-sized data with a length.
     // Build owned address/storage and iovecs that live for the duration of the syscall.
     let mut addrs: Vec<SockAddr> = Vec::with_capacity(messages.len());
@@ -73,41 +96,26 @@ fn send_raw(fd: RawFd, messages: &[(&[u8], SocketAddr)]) -> io::Result<usize> {
 
     let mut sent_total = 0usize;
     while sent_total < hdrs.len() {
-        // SAFETY: `hdrs`, `iovecs`, and `addrs` are live for this call;
-        // iovecs point into `messages` payload slices borrowed for the call;
-        // `fd` is valid for the borrowed socket. `MSG_DONTWAIT` prevents
-        // blocking in the receive loop's context.
-        let rc = unsafe {
-            libc::sendmmsg(
-                fd,
-                hdrs[sent_total..].as_mut_ptr(),
-                (hdrs.len() - sent_total) as _,
-                libc::MSG_DONTWAIT as _,
-            )
-        };
-        if rc > 0 {
-            sent_total += rc as usize;
-            continue;
-        }
-        if rc == 0 {
-            // No messages sent; treat as would-block so caller can fall back.
-            if sent_total == 0 {
-                return Err(ErrorKind::WouldBlock.into());
+        let remaining = (hdrs.len() - sent_total) as libc::c_uint;
+        match raw_send(fd, hdrs[sent_total..].as_mut_ptr(), remaining) {
+            Ok(sent) if sent > 0 => sent_total += sent as usize,
+            Ok(_) => {
+                // No messages sent; treat as would-block so caller can fall back.
+                if sent_total == 0 {
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+                return Ok(sent_total);
             }
-            return Ok(sent_total);
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(sent_total),
+            Err(err) => {
+                if sent_total == 0 {
+                    return Err(err);
+                }
+                // Some messages were sent before an error; report partial progress.
+                return Ok(sent_total);
+            }
         }
-        let err = io::Error::last_os_error();
-        if err.kind() == ErrorKind::Interrupted {
-            continue;
-        }
-        if err.kind() == ErrorKind::WouldBlock {
-            return Ok(sent_total);
-        }
-        if sent_total == 0 {
-            return Err(err);
-        }
-        // Some messages were sent before an error; report partial progress.
-        return Ok(sent_total);
     }
 
     Ok(sent_total)
@@ -115,10 +123,105 @@ fn send_raw(fd: RawFd, messages: &[(&[u8], SocketAddr)]) -> io::Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::send_batch;
-    use std::collections::BTreeSet;
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeSet, VecDeque};
+    use std::io::{self, ErrorKind};
     use std::net::SocketAddr;
+    use std::os::fd::RawFd;
+
+    use libc::c_int;
     use tokio::net::UdpSocket;
+
+    use super::{send_batch, send_batch_with, sendmmsg_once};
+
+    fn messages() -> Vec<(&'static [u8], SocketAddr)> {
+        let dest: SocketAddr = "127.0.0.1:9".parse().expect("destination");
+        vec![(&b"one"[..], dest), (&b"two"[..], dest)]
+    }
+
+    #[test]
+    fn empty_input_skips_the_syscall() {
+        let sent = send_batch_with(-1, &[], |_, _, _| -> io::Result<c_int> {
+            panic!("no syscall for empty input")
+        })
+        .expect("empty send");
+        assert_eq!(sent, 0);
+    }
+
+    #[test]
+    fn interrupted_syscall_is_retried() {
+        let attempts = Cell::new(0);
+        let sent = send_batch_with(-1, &messages(), |_, _, _| -> io::Result<c_int> {
+            let attempt = attempts.get() + 1;
+            attempts.set(attempt);
+            if attempt < 3 {
+                Err(ErrorKind::Interrupted.into())
+            } else {
+                Ok(1)
+            }
+        })
+        .expect("retry");
+        assert_eq!(sent, 2);
+        assert_eq!(attempts.get(), 4);
+    }
+
+    #[test]
+    fn zero_progress_is_reported_as_would_block() {
+        let error = send_batch_with(-1, &messages(), |_, _, _| Ok(0)).expect_err("would block");
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn would_block_before_progress_returns_zero() {
+        let sent = send_batch_with(-1, &messages(), |_, _, _| Err(ErrorKind::WouldBlock.into()))
+            .expect("would block");
+        assert_eq!(sent, 0);
+    }
+
+    #[test]
+    fn would_block_after_progress_returns_partial_count() {
+        let attempts = Cell::new(0);
+        let sent = send_batch_with(-1, &messages(), |_, _, _| -> io::Result<c_int> {
+            let attempt = attempts.get() + 1;
+            attempts.set(attempt);
+            if attempt == 1 {
+                Ok(1)
+            } else {
+                Err(ErrorKind::WouldBlock.into())
+            }
+        })
+        .expect("partial send");
+        assert_eq!(sent, 1);
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
+    fn nonrecoverable_error_before_progress_is_returned() {
+        let result = send_batch_with(-1, &messages(), |_, _, _| {
+            Err(io::Error::new(ErrorKind::ConnectionRefused, "refused"))
+        });
+        assert_eq!(
+            result.expect_err("io error").kind(),
+            ErrorKind::ConnectionRefused
+        );
+    }
+
+    #[test]
+    fn nonrecoverable_error_after_progress_returns_partial_count() {
+        let attempts = Cell::new(0);
+        let sent = send_batch_with(-1, &messages(), |_, _, _| -> io::Result<c_int> {
+            let attempt = attempts.get() + 1;
+            attempts.set(attempt);
+            if attempt == 1 {
+                Ok(1)
+            } else {
+                Err(io::Error::new(ErrorKind::ConnectionRefused, "refused"))
+            }
+        })
+        .expect("partial send");
+        assert_eq!(sent, 1);
+        assert_eq!(attempts.get(), 2);
+    }
 
     #[tokio::test]
     async fn sends_multiple_datagrams() {
@@ -138,5 +241,69 @@ mod tests {
             received.insert(buf[..n].to_vec());
         }
         assert_eq!(received, BTreeSet::from([b"one".to_vec(), b"two".to_vec()]));
+    }
+
+    #[test]
+    fn injected_send_results_cover_every_retry_and_partial_path() {
+        let script: RefCell<VecDeque<io::Result<c_int>>> = RefCell::new(VecDeque::new());
+        let mut raw_send = |_: RawFd, _: *mut libc::mmsghdr, _: libc::c_uint| {
+            script
+                .borrow_mut()
+                .pop_front()
+                .expect("scripted send result")
+        };
+
+        let empty = send_batch_with(-1, &[], &mut raw_send).expect("empty send");
+        assert_eq!(empty, 0);
+
+        script.borrow_mut().extend([Ok(2)]);
+        let complete = send_batch_with(-1, &messages(), &mut raw_send).expect("complete send");
+        assert_eq!(complete, 2);
+
+        script.borrow_mut().extend([Ok(0)]);
+        let error = send_batch_with(-1, &messages(), &mut raw_send).expect_err("zero progress");
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+
+        script.borrow_mut().extend([Ok(1), Ok(0)]);
+        let partial = send_batch_with(-1, &messages(), &mut raw_send).expect("partial then zero");
+        assert_eq!(partial, 1);
+
+        script
+            .borrow_mut()
+            .extend([Err(ErrorKind::Interrupted.into()), Ok(2)]);
+        let retried = send_batch_with(-1, &messages(), &mut raw_send).expect("retry");
+        assert_eq!(retried, 2);
+
+        script
+            .borrow_mut()
+            .extend([Err(ErrorKind::WouldBlock.into())]);
+        let blocked = send_batch_with(-1, &messages(), &mut raw_send).expect("would block");
+        assert_eq!(blocked, 0);
+
+        script
+            .borrow_mut()
+            .extend([Ok(1), Err(ErrorKind::WouldBlock.into())]);
+        let partial = send_batch_with(-1, &messages(), &mut raw_send).expect("partial would block");
+        assert_eq!(partial, 1);
+
+        script
+            .borrow_mut()
+            .extend([Err(io::Error::new(ErrorKind::ConnectionRefused, "refused"))]);
+        let error = send_batch_with(-1, &messages(), &mut raw_send).expect_err("io error");
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+
+        script.borrow_mut().extend([
+            Ok(1),
+            Err(io::Error::new(ErrorKind::ConnectionRefused, "refused")),
+        ]);
+        let partial = send_batch_with(-1, &messages(), &mut raw_send).expect("partial io error");
+        assert_eq!(partial, 1);
+        assert_eq!(script.borrow().len(), 0);
+    }
+
+    #[test]
+    fn sendmmsg_once_reports_a_failed_syscall() {
+        let error = send_batch_with(-1, &messages(), sendmmsg_once).expect_err("invalid fd");
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
     }
 }

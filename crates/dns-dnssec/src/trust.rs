@@ -364,10 +364,25 @@ pub fn root_trust_anchor_keys() -> &'static [Record] {
 
 #[cfg(test)]
 mod tests {
-    use dns_proto::PublicKey;
+    use std::fs;
 
-    use super::{TrustStore, parse_trust_anchors, root_trust_anchor_keys};
+    use data_encoding::BASE64;
+    use dns_proto::{DigestType, Name, PublicKey};
+
+    use super::{
+        TrustAnchor, TrustAnchorError, TrustStore, load_trust_anchors, parse_anchor_record,
+        parse_trust_anchors, root_trust_anchor, root_trust_anchor_keys,
+    };
     use crate::crypto::dnskey_of;
+    use crate::test_support::{TestKey, ds_record, name, temp_dir};
+
+    fn ds_text(tag: u16) -> String {
+        format!("example.com. DS {tag} 8 2 0123456789abcdef")
+    }
+
+    fn dnskey_text() -> String {
+        format!("example.com. DNSKEY 257 3 8 {}", BASE64.encode(&[7u8; 32]))
+    }
 
     #[test]
     fn parses_ds_and_dnskey_anchors() {
@@ -428,5 +443,188 @@ example.org. DNSKEY 257 3 8 AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbz
                 dns_proto::Algorithm::RSASHA256
             );
         }
+    }
+
+    #[test]
+    fn records_accept_optional_ttl_and_class_and_ignore_case() {
+        let record =
+            parse_anchor_record(&format!("{} 3600 in ds 12345 8 2 00", name("example.com.")))
+                .expect("DS with TTL and class");
+        assert_eq!(record.ttl, 3600);
+        let ds = match record.data {
+            dns_proto::RData::DNSSEC(dns_proto::DNSSECRData::DS(ds)) => ds,
+            _ => panic!("expected DS rdata"),
+        };
+        assert_eq!(ds.key_tag(), 12345);
+        assert_eq!(ds.algorithm(), dns_proto::Algorithm::RSASHA256);
+        assert_eq!(ds.digest_type(), DigestType::SHA256);
+
+        let record = parse_anchor_record(&dnskey_text()).expect("DNSKEY");
+        assert_eq!(record.ttl, 0);
+        assert!(dnskey_of(&record).is_some());
+    }
+
+    #[test]
+    fn malformed_anchor_records_are_rejected() {
+        let invalid = [
+            "   ",
+            "example.com.",
+            "bad..name. DS 1 8 2 00",
+            "example.com. NS 1",
+            "example.com. DS 1 8 2",
+            "example.com. DS x 8 2 00",
+            "example.com. DS 1 x 2 00",
+            "example.com. DS 1 8 x 00",
+            "example.com. DS 1 8 2 zz",
+            "example.com. DNSKEY 1 8 2 key",
+            "example.com. DNSKEY x 3 8 key",
+            "example.com. DNSKEY 257 x 8 key",
+            "example.com. DNSKEY 257 4 8 key",
+            "example.com. DNSKEY 257 3 x key",
+            "example.com. DNSKEY 257 3 8 not-base64!",
+            "example.com. DNSKEY 257 3 8",
+        ];
+        for text in invalid {
+            assert!(
+                parse_anchor_record(text).is_err(),
+                "expected {text:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parsing_groups_records_and_strips_comments() {
+        let text = format!(
+            "\n ; leading comment\n{} ; trailing comment\n{}\n# whole line\n",
+            ds_text(1),
+            dnskey_text()
+        );
+        let anchors = parse_trust_anchors(&text).expect("anchors");
+        assert_eq!(anchors.len(), 1);
+        assert_eq!(anchors[0].name, name("example.com."));
+        assert_eq!(anchors[0].ds.len(), 1);
+        assert_eq!(anchors[0].keys.len(), 1);
+    }
+
+    #[test]
+    fn parsing_reports_empty_input_and_line_numbers() {
+        let error = parse_trust_anchors("\n; nothing here\n").expect_err("empty anchor file");
+        assert!(error.to_string().contains("no DS or DNSKEY records found"));
+
+        let error = parse_trust_anchors(&format!("{}\nexample.com. NS 1\n", ds_text(1)))
+            .expect_err("unsupported record");
+        assert!(
+            error.to_string().contains("line 2"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn quoted_comment_markers_are_preserved() {
+        assert_eq!(
+            super::strip_comment("owner \"value;with#markers\" ; trailing"),
+            "owner \"value;with#markers\" "
+        );
+        assert_eq!(super::strip_comment("owner # trailing"), "owner ");
+    }
+
+    #[test]
+    fn anchors_load_from_a_file_and_report_missing_files() {
+        let directory = temp_dir("trust-load");
+        let path = directory.join("root.key");
+        fs::write(&path, ds_text(9)).expect("write anchors");
+        let anchors = load_trust_anchors(&path).expect("load anchors");
+        assert_eq!(anchors.len(), 1);
+        assert_eq!(anchors[0].ds.len(), 1);
+
+        let missing = directory.join("missing.key");
+        let error = load_trust_anchors(&missing).expect_err("missing file");
+        assert!(matches!(error, TrustAnchorError::Io { .. }));
+        fs::remove_dir_all(&directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn configuration_merges_duplicate_zone_anchors() {
+        let directory = temp_dir("trust-config");
+        let path = directory.join("extra.key");
+        fs::write(&path, ds_text(5)).expect("write anchors");
+        let store = TrustStore::from_config(&[ds_text(1), ds_text(2)], std::slice::from_ref(&path))
+            .expect("store");
+
+        assert_eq!(store.anchors().len(), 2);
+        let zone = name("example.com.");
+        let anchor = store.anchor_for(&zone).expect("configured anchor");
+        assert_eq!(anchor.ds.len(), 3);
+        assert!(anchor.keys.is_empty());
+        assert!(store.anchor_for(&Name::root()).is_some());
+        assert!(store.anchor_for(&name("example.net.")).is_none());
+
+        assert!(
+            TrustStore::from_config(&["invalid anchor".to_owned()], &[]).is_err(),
+            "parse errors must propagate"
+        );
+        assert!(
+            TrustStore::from_config(&[], &[directory.join("missing.key")]).is_err(),
+            "file errors must propagate"
+        );
+        fs::remove_dir_all(&directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn insert_extends_and_replace_replaces_zone_anchors() {
+        let key = TestKey::new("example.com.", 257);
+        let other = TestKey::new("example.org.", 257);
+        let zone = name("example.com.");
+        let ds = ds_record(&zone, &key.dnskey, DigestType::SHA256);
+        let store = TrustStore::default();
+
+        assert!(store.is_empty());
+        store.insert(TrustAnchor::from_ds(zone.clone(), vec![ds.clone()]));
+        store.insert(TrustAnchor::from_keys(
+            zone.clone(),
+            vec![key.record.clone()],
+        ));
+        store.insert(TrustAnchor::from_ds(
+            other.record.name.clone(),
+            vec![ds.clone()],
+        ));
+        assert_eq!(store.anchors().len(), 2);
+
+        let anchor = store.anchor_for(&zone).expect("inserted anchor");
+        assert_eq!(anchor.ds.len(), 1);
+        assert_eq!(anchor.keys.len(), 1);
+
+        store.replace(TrustAnchor::from_ds(zone.clone(), vec![ds.clone()]));
+        let anchor = store.anchor_for(&zone).expect("replaced anchor");
+        assert_eq!(anchor.ds.len(), 1);
+        assert!(anchor.keys.is_empty());
+
+        store.replace(TrustAnchor::from_ds(name("example.net."), vec![ds]));
+        assert_eq!(store.anchors().len(), 3);
+        assert!(!store.is_empty());
+    }
+
+    #[test]
+    fn anchor_within_respects_domain_and_explicit_subanchors() {
+        let store = TrustStore::from_config(
+            &[ds_text(1), "child.example.com. DS 1 8 2 00".to_owned()],
+            &[],
+        )
+        .expect("store");
+
+        assert!(store.anchor_within(&name("example.com."), &name("www.example.com.")));
+        assert!(!store.anchor_within(&name("example.net."), &name("www.example.com.")));
+        assert!(store.anchor_within(&name("example.com."), &name("www.child.example.com.")));
+        assert!(!store.anchor_within(&name("example.com."), &name("unknown.")));
+    }
+
+    #[test]
+    fn store_clones_share_anchor_updates() {
+        let store = TrustStore::builtin();
+        let clone = store.clone();
+        clone.insert(TrustAnchor::from_ds(name("new.example."), vec![]));
+
+        assert!(store.anchor_for(&name("new.example.")).is_some());
+        assert_eq!(root_trust_anchor().keys.len(), 2);
     }
 }

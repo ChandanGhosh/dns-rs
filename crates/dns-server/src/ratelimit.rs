@@ -334,7 +334,11 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{ClientConcurrency, EVICTION_BATCH, RateDecision, RateLimiter};
+    use dashmap::DashMap;
+
+    use super::{
+        ClientConcurrency, EVICTION_BATCH, RateDecision, RateLimiter, for_rotating_entries,
+    };
 
     /// The maintained entry count must match the map, otherwise the hot-path
     /// cap check either never evicts or evicts too early.
@@ -393,7 +397,7 @@ mod tests {
         for last in 2..=5 {
             assert_eq!(limiter.check(ip(last)), RateDecision::Allow);
         }
-        let inner = limiter.inner.as_ref().map(Arc::clone).unwrap();
+        let inner = limiter.inner.as_ref().map(Arc::clone).expect("limiter");
         assert!(inner.buckets.len() > inner.max_clients);
         assert!(inner.buckets.contains_key(&client));
         // The active client keeps its drained bucket: it does not regain a
@@ -408,7 +412,7 @@ mod tests {
         let limiter = RateLimiter::with_max_clients(1, 1, 100);
         assert_eq!(limiter.check(ip(1)), RateDecision::Allow);
         assert_eq!(limiter.check(ip(2)), RateDecision::Allow);
-        let inner = limiter.inner.as_ref().map(Arc::clone).unwrap();
+        let inner = limiter.inner.as_ref().map(Arc::clone).expect("limiter");
 
         // A clock two seconds ahead: both buckets refilled a window ago.
         let future = Instant::now() + Duration::from_secs(2);
@@ -439,7 +443,7 @@ mod tests {
         // ... a fresh client pushes the table over its cap ...
         assert_eq!(limiter.check(ip(5)), RateDecision::Allow);
         // ... and the next check evicts only the aged buckets.
-        let inner = limiter.inner.as_ref().map(Arc::clone).unwrap();
+        let inner = limiter.inner.as_ref().map(Arc::clone).expect("limiter");
         assert_eq!(limiter.check(ip(1)), RateDecision::Drop);
         assert_eq!(inner.buckets.len(), 2);
         assert!(inner.buckets.contains_key(&ip(1)));
@@ -566,5 +570,118 @@ mod tests {
         assert_eq!(cc.tracked.load(Ordering::Relaxed), EVICTION_BATCH);
         assert!(busy.iter().all(|client| cc.per_client.contains_key(client)));
         assert!(!active.is_empty());
+    }
+
+    #[test]
+    fn rotating_iteration_ignores_an_empty_map() {
+        let map: DashMap<IpAddr, u8> = DashMap::new();
+        let mut visited = false;
+        for_rotating_entries(&map, 0, |_, _| {
+            visited = true;
+            true
+        });
+        assert!(!visited);
+    }
+
+    #[test]
+    fn rotating_iteration_stops_when_visit_returns_false() {
+        let map: DashMap<IpAddr, u8> = DashMap::new();
+        map.insert(ip(1), 1);
+        map.insert(ip(2), 2);
+        let mut visited = 0;
+        for_rotating_entries(&map, 0, |_, _| {
+            visited += 1;
+            false
+        });
+        assert_eq!(visited, 1);
+    }
+
+    #[test]
+    fn non_tick_over_cap_check_skips_stale_eviction() {
+        let limiter = RateLimiter::with_max_clients(1, 0, 1);
+        assert_eq!(limiter.check(ip(1)), RateDecision::Allow);
+        assert_eq!(limiter.check(ip(2)), RateDecision::Allow);
+        assert_eq!(limiter.check(ip(3)), RateDecision::Allow);
+        let inner = limiter.inner.as_ref().map(Arc::clone).expect("limiter");
+        for mut entry in inner.buckets.iter_mut() {
+            entry.value_mut().last = Instant::now();
+        }
+
+        inner.evict_clock.store(1, Ordering::Relaxed);
+        let future = Instant::now() + Duration::from_secs(2);
+        assert_eq!(limiter.evict_stale(&inner, future), 0);
+
+        assert_eq!(inner.buckets.len(), 3);
+        assert_tracked_matches_len(&limiter);
+    }
+
+    #[test]
+    fn stale_eviction_stops_after_one_batch() {
+        let client_count = EVICTION_BATCH + 10;
+        let limiter = RateLimiter::with_max_clients(1, 0, client_count * 2);
+        for index in 0..client_count as u16 {
+            assert_eq!(limiter.check(ip_index(index)), RateDecision::Allow);
+        }
+        let inner = limiter.inner.as_ref().map(Arc::clone).expect("limiter");
+
+        assert_eq!(
+            limiter.evict_stale_pass_at(&inner, Instant::now() + Duration::from_secs(2), 0),
+            EVICTION_BATCH
+        );
+
+        assert_eq!(inner.buckets.len(), client_count - EVICTION_BATCH);
+        assert_tracked_matches_len(&limiter);
+    }
+
+    #[test]
+    fn limited_count_tracks_only_limited_queries() {
+        let disabled = RateLimiter::new(0, 0);
+        assert_eq!(disabled.check(ip(1)), RateDecision::Allow);
+        assert_eq!(disabled.limited_count(), 0);
+
+        let limiter = RateLimiter::new(1, 0);
+        let shared = limiter.clone();
+        assert_eq!(limiter.check(ip(2)), RateDecision::Allow);
+        assert_eq!(limiter.limited_count(), 0);
+        assert_eq!(limiter.check(ip(2)), RateDecision::Drop);
+        assert_eq!(limiter.check(ip(2)), RateDecision::Drop);
+
+        assert_eq!(limiter.limited_count(), 2);
+        assert_eq!(shared.limited_count(), 2);
+    }
+
+    #[test]
+    fn non_tick_over_cap_check_skips_idle_eviction() {
+        let cc = ClientConcurrency::with_max_clients(1, 8, 1);
+        let first = cc.try_acquire(ip(1)).expect("first acquire");
+        cc.evict_clock.store(1, Ordering::Relaxed);
+        let second = cc.try_acquire(ip(2)).expect("second acquire");
+        let third = cc.try_acquire(ip(3)).expect("third acquire");
+        assert_eq!(cc.per_client.len(), 3);
+        drop((first, second, third));
+
+        cc.evict_clock.store(1, Ordering::Relaxed);
+        assert_eq!(cc.evict_idle(), 0);
+
+        assert_eq!(cc.per_client.len(), 3);
+        assert_eq!(cc.tracked.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn idle_eviction_stops_after_one_batch() {
+        let client_count = EVICTION_BATCH + 10;
+        let cc = ClientConcurrency::with_max_clients(1, client_count, client_count * 2);
+        let permits: Vec<_> = (0..client_count as u16)
+            .map(|index| cc.try_acquire(ip_index(index)).expect("client acquires"))
+            .collect();
+        drop(permits);
+
+        assert_eq!(cc.evict_idle_pass_at(0), EVICTION_BATCH);
+
+        assert_eq!(cc.per_client.len(), client_count - EVICTION_BATCH);
+        assert_eq!(
+            cc.tracked.load(Ordering::Relaxed),
+            client_count - EVICTION_BATCH
+        );
     }
 }

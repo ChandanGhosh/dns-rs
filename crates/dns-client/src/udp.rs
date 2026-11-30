@@ -8,7 +8,7 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 use crate::ClientError;
-use crate::limits::{SHARD_COUNT, idle_pool_capacity, pool_parameters};
+use crate::limits::{SHARD_COUNT, evict_server, idle_pool_capacity, pool_parameters, push_idle};
 
 /// Ideal number of idle sockets per upstream server before the descriptor
 /// budget scales it down.
@@ -200,18 +200,10 @@ impl UdpClient {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(idle) = pool.get_mut(&server) {
-            if idle.len() < self.pool.idle_per_server {
-                idle.push(socket);
-            }
+            push_idle(idle, socket, self.pool.idle_per_server);
             return;
         }
-        if pool.len() >= self.pool.servers_per_shard
-            && let Some(evicted) = pool.keys().next().copied()
-        {
-            // Drop one server's idle sockets so a zone that keeps rotating
-            // nameserver addresses cannot grow the map without bound.
-            pool.remove(&evicted);
-        }
+        evict_server(&mut pool, &server, self.pool.servers_per_shard);
         pool.insert(server, vec![socket]);
     }
 }
@@ -273,6 +265,64 @@ mod tests {
             .expect("second exchange");
         assert_eq!(&second[..2], &query[..2]);
 
+        handler.await.expect("handler");
+    }
+
+    #[tokio::test]
+    async fn skips_stale_and_short_datagrams_before_accepting_a_reply() {
+        let listener = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("local address");
+        let handler = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (len, peer) = listener.recv_from(&mut buf).await.expect("receive query");
+            let query = buf[..len].to_vec();
+
+            let mut wrong_id = query.clone();
+            wrong_id[0] ^= 0xff;
+            listener
+                .send_to(&wrong_id, peer)
+                .await
+                .expect("send stale reply");
+            listener
+                .send_to(&[1], peer)
+                .await
+                .expect("send short reply");
+            listener.send_to(&query, peer).await.expect("send reply");
+        });
+
+        let client = UdpClient::new(None).expect("client");
+        let query = [0xaa, 0xbb, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        let reply = client
+            .send_recv(addr, &query, Duration::from_secs(2))
+            .await
+            .expect("matching reply");
+        assert_eq!(&reply[..], &query);
+        handler.await.expect("handler");
+    }
+
+    #[tokio::test]
+    async fn a_query_without_a_transaction_id_never_matches() {
+        let listener = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("local address");
+        let handler = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let (len, peer) = listener.recv_from(&mut buf).await.expect("receive query");
+            listener
+                .send_to(&buf[..len.max(2)], peer)
+                .await
+                .expect("send reply");
+        });
+
+        let client = UdpClient::new(None).expect("client");
+        let error = client
+            .send_recv(addr, &[0x42], Duration::from_millis(100))
+            .await
+            .expect_err("a one-byte query has no transaction ID");
+        assert!(matches!(error, ClientError::Timeout), "{error}");
         handler.await.expect("handler");
     }
 

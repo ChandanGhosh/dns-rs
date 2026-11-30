@@ -94,3 +94,41 @@ where
         .map_err(|_| ClientError::Timeout)??;
     Ok(response)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{ClientError, exchange};
+
+    #[tokio::test]
+    async fn exchange_rejects_a_zero_length_response() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut length = [0u8; 2];
+            stream
+                .read_exact(&mut length)
+                .await
+                .expect("request length");
+            let mut body = vec![0u8; usize::from(u16::from_be_bytes(length))];
+            stream.read_exact(&mut body).await.expect("request body");
+            stream.write_all(&[0, 0]).await.expect("zero length reply");
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect loopback");
+        let error = exchange(&mut stream, &[1, 2, 3, 4], Duration::from_secs(2))
+            .await
+            .expect_err("zero length reply");
+        assert!(matches!(error, ClientError::Truncated), "{error}");
+        server.await.expect("server task");
+    }
+}

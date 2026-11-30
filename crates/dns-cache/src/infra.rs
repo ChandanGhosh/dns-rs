@@ -298,6 +298,18 @@ mod tests {
     }
 
     #[test]
+    fn repeated_failures_mark_the_server_lame() {
+        let cache = InfraCache::new(16);
+        for _ in 0..5 {
+            cache.record_failure(&address());
+        }
+        let entry = cache.get(&address()).expect("entry");
+        assert_eq!(entry.failures, 5);
+        assert!(entry.lame);
+        assert!(cache.is_backed_off(&address()));
+    }
+
+    #[test]
     fn snapshot_reports_state_and_respects_the_limit() {
         let cache = InfraCache::new(16);
         let second = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 53);
