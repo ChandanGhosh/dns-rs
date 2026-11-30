@@ -1,4 +1,5 @@
 /target/
+/coverage-html/
 **/*.rs.bk
 *.log
 *.pid

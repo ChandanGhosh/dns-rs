@@ -1,3 +1,14 @@
+[![CI](https://img.shields.io/github/actions/workflow/status/ChandanGhosh/dns-rs/ci.yml?branch=main&label=CI)](https://github.com/ChandanGhosh/dns-rs/actions/workflows/ci.yml)
+[![Coverage](https://chandanghosh.github.io/dns-rs/coverage-badge.svg "Code coverage")](https://chandanghosh.github.io/dns-rs/)
+[![Latest version](https://img.shields.io/github/v/release/ChandanGhosh/dns-rs "Latest version")](https://github.com/ChandanGhosh/dns-rs/releases)
+[![Latest release date](https://img.shields.io/github/release-date/ChandanGhosh/dns-rs "Latest release date")](https://github.com/ChandanGhosh/dns-rs/releases)
+[![Stage](https://img.shields.io/badge/stage-pre--1.0-yellow "Current stage")](docs/limitations.md)
+[![Rust MSRV](https://img.shields.io/badge/rust-1.100%2B-orange "Minimum supported Rust version")](Cargo.toml)
+[![Edition](https://img.shields.io/badge/edition-2024-blue "Rust edition")](Cargo.toml)
+[![License](https://img.shields.io/github/license/ChandanGhosh/dns-rs "License")](LICENSE)
+[![Docker pulls](https://img.shields.io/docker/pulls/chandanghosh/dns-rs "Docker pulls")](https://hub.docker.com/r/chandanghosh/dns-rs)
+[![Docker image size](https://img.shields.io/docker/image-size/chandanghosh/dns-rs/latest "Latest image size")](https://hub.docker.com/r/chandanghosh/dns-rs)
+
 # dns-rs
 
 A validating, recursive, caching DNS resolver written in Rust. dns-rs follows the
@@ -5,7 +16,7 @@ operational model of [Unbound](https://github.com/NLnetLabs/unbound): it can
 iterate from the root, forward through encrypted upstreams, validate DNSSEC,
 serve local zones, and expose operational controls through a local socket.
 
-> **Status: working resolver, version 0.6.3, pre-1.0.** The core resolver,
+> **Status: working resolver, version 0.6.10, pre-1.0.** The core resolver,
 > DNSSEC validation, cache, listeners, configuration front-ends, and container
 > image are implemented. Several features commonly found in production Unbound
 > deployments are not. Read [Limitations](docs/limitations.md) before adopting
@@ -46,7 +57,7 @@ docker run -d --rm --name dns-rs-test \
   --security-opt no-new-privileges=true \
   -p 127.0.0.1:15353:53/udp \
   -p 127.0.0.1:15353:53/tcp \
-  chandanghosh/dns-rs:0.6.3
+  chandanghosh/dns-rs:0.6.10
 
 dig @127.0.0.1 -p 15353 example.com A
 docker logs dns-rs-test

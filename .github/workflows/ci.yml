@@ -82,6 +82,37 @@ jobs:
             - run: cargo nextest run --workspace --all-features
             - run: cargo test --workspace --doc
 
+    coverage:
+        name: Coverage
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        permissions:
+            contents: read
+            pages: write
+            id-token: write
+        environment:
+            name: github-pages
+            url: ${{ steps.deployment.outputs.page_url }}
+        steps:
+            - uses: actions/checkout@v7
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: llvm-tools-preview
+            - uses: Swatinem/rust-cache@v2
+            - uses: taiki-e/install-action@v2
+              with:
+                  tool: cargo-llvm-cov
+            - name: Generate coverage report and badge
+              run: scripts/coverage-report.sh
+            - uses: actions/configure-pages@v6
+            - uses: actions/upload-pages-artifact@v5
+              with:
+                  path: coverage-html/html
+            - name: Deploy coverage report
+              id: deployment
+              uses: actions/deploy-pages@v5
+
     container:
         name: Container
         runs-on: ubuntu-latest
