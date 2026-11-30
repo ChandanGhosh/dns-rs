@@ -20,32 +20,27 @@ if [[ -z "$coverage" ]]; then
 fi
 
 color="$(awk -v value="$coverage" 'BEGIN {
-    if (value >= 90) print "4c1"
-    else if (value >= 80) print "97ca00"
-    else if (value >= 70) print "dfb317"
-    else if (value >= 60) print "fe7d37"
-    else print "e05d44"
+    if (value >= 90) print "1a7f37"
+    else if (value >= 80) print "238636"
+    else if (value >= 70) print "9a6700"
+    else if (value >= 60) print "bc4c00"
+    else print "cf222e"
 }')"
 
 mkdir -p "$html_dir"
 cat > "${html_dir}/coverage-badge.svg" <<EOF
-<svg xmlns="http://www.w3.org/2000/svg" width="116" height="20"
+<svg xmlns="http://www.w3.org/2000/svg" width="132" height="20"
      role="img" aria-label="coverage: ${coverage}%">
   <title>coverage: ${coverage}%</title>
-  <linearGradient id="s" x2="0" y2="100%">
-    <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
-    <stop offset="1" stop-opacity=".1"/>
-  </linearGradient>
-  <clipPath id="r"><rect width="116" height="20" rx="3" fill="#fff"/></clipPath>
+  <clipPath id="r"><rect width="132" height="20" rx="3" fill="#fff"/></clipPath>
   <g clip-path="url(#r)">
-    <rect width="69" height="20" fill="#555"/>
-    <rect x="69" width="47" fill="#${color}"/>
-    <rect width="116" height="20" fill="url(#s)"/>
+    <rect width="72" height="20" fill="#555"/>
+    <rect x="72" width="60" height="20" fill="#${color}"/>
   </g>
-  <g fill="#fff" text-anchor="middle"
-     font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">
-    <text x="34.5" y="14">coverage</text>
-    <text x="92" y="14">${coverage}%</text>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,DejaVu Sans,sans-serif"
+     font-size="12" font-weight="600">
+    <text x="36" y="15">coverage</text>
+    <text x="102" y="15">${coverage}%</text>
   </g>
 </svg>
 EOF
