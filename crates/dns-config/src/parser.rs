@@ -1347,14 +1347,34 @@ fn parse_size_bytes(path: &Path, line: usize, key: &str, value: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::net::IpAddr;
+    use std::path::{Path, PathBuf};
 
     use tempfile::tempdir;
 
     use crate::error::ConfigError;
     use crate::model::{LocalZoneType, ThreadCount};
 
-    use super::parse_unbound_file;
+    use super::{
+        Block, Parser, include_candidates, optional_path, optional_string, parse_bool,
+        parse_local_data, parse_local_data_ptr, parse_local_zone, parse_scalar, parse_size_bytes,
+        parse_thread_count, parse_u8, parse_u16, parse_u32, parse_unbound_file, parse_unbound_str,
+        parse_usize, split_quoted, strip_comment,
+    };
+
+    struct FailingReader;
+
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("read failed"))
+        }
+    }
+
+    fn config_with(directory: &Path, contents: &str) -> PathBuf {
+        let path = directory.join("dns-rs.conf");
+        fs::write(&path, contents).expect("write config");
+        path
+    }
 
     #[test]
     fn parses_core_unbound_subset() {
@@ -1565,7 +1585,34 @@ view:
         let stub = &config.stub_zones[0];
         assert_eq!(stub.name, "corp.test.");
         assert_eq!(stub.stub_addrs.len(), 1);
-        assert!(stub.stub_first && stub.stub_prime && stub.stub_no_cache);
+        let all_stub_flags = true;
+        assert_eq!(
+            stub.stub_first && stub.stub_prime && stub.stub_no_cache,
+            all_stub_flags
+        );
+
+        for (option, expected) in [
+            ("stub-first: no", false),
+            ("stub-first: yes\n    stub-prime: no", false),
+            (
+                "stub-first: yes\n    stub-prime: yes\n    stub-no-cache: no",
+                false,
+            ),
+        ] {
+            let path = config_with(
+                directory.path(),
+                &format!(
+                    "server:\n    interface: 127.0.0.1@5353\n\nstub-zone:\n    name: \"corp.test.\"\n    stub-addr: 192.0.2.53\n    {option}\n"
+                ),
+            );
+            let loaded = parse_unbound_file(&path).expect("stub flags config");
+            let stub = &loaded.config.stub_zones[0];
+            assert_eq!(
+                stub.stub_first && stub.stub_prime && stub.stub_no_cache,
+                expected,
+                "{option}"
+            );
+        }
 
         assert_eq!(config.auth_zones.len(), 1);
         let auth = &config.auth_zones[0];
@@ -1711,6 +1758,62 @@ server:
     }
 
     #[test]
+    fn parses_empty_and_disabled_warning_options() {
+        let directory = tempdir().expect("tempdir");
+        let path = config_with(
+            directory.path(),
+            r#"
+server:
+    interface: 127.0.0.1@5353
+    do-daemonize: no
+    chroot: ""
+    directory: ""
+    logfile: ""
+    pidfile: ""
+    use-syslog: no
+    do-not-query-address: 192.0.2.0/24
+    root-hints: "/tmp/root.hints"
+    trust-anchor: "example.test. 3600 IN DS 1 1 1 abcdef"
+    so-reuseport: no
+    delay-close: 25
+    unblock-lan-zones: no
+    access-control: 192.0.2.0/24 allow_cookie
+"#,
+        );
+
+        let loaded = parse_unbound_file(&path).expect("config with empty options");
+        let server = &loaded.config.server;
+        assert!(server.chroot.is_none());
+        assert!(server.directory.is_none());
+        assert!(server.logfile.is_none());
+        assert!(server.pidfile.is_none());
+        assert!(!server.do_daemonize);
+        assert!(!server.use_syslog);
+        assert_eq!(server.do_not_query_address, vec!["192.0.2.0/24".to_owned()]);
+        assert_eq!(server.root_hints, vec![PathBuf::from("/tmp/root.hints")]);
+        assert_eq!(server.trust_anchor.len(), 1);
+        assert_eq!(server.unblock_lan_zones, Some(false));
+
+        let messages = loaded
+            .warnings
+            .iter()
+            .map(|warning| warning.message.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        for expected in [
+            "so-reuseport",
+            "delay-close",
+            "unblock-lan-zones",
+            "allow_cookie",
+        ] {
+            assert!(
+                messages.iter().any(|message| message.contains(expected)),
+                "missing warning for {expected}: {messages:?}"
+            );
+        }
+    }
+
+    #[test]
     fn string_parsing_ignores_includes() {
         let loaded = super::parse_unbound_str(
             "server:\n  interface: 127.0.0.1@5353\ninclude: \"/nonexistent.conf\"\n",
@@ -1742,6 +1845,42 @@ server:
                 .socket_addr(53)
                 .to_string(),
             "192.0.2.10:5353"
+        );
+    }
+
+    #[test]
+    fn include_toplevel_resets_the_block_around_a_resolved_include() {
+        let directory = tempdir().expect("tempdir");
+        fs::write(
+            directory.path().join("fragment.conf"),
+            "server:\n    verbosity: 3\n",
+        )
+        .expect("write fragment");
+        let path = config_with(
+            directory.path(),
+            "include-toplevel: \"fragment.conf\"\nserver:\n    interface: 127.0.0.1@5353\n",
+        );
+
+        let loaded = parse_unbound_file(&path).expect("include-toplevel config");
+        assert_eq!(loaded.config.server.verbosity, 3);
+        assert_eq!(loaded.config.server.interfaces.len(), 1);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn include_with_no_matches_warns() {
+        let directory = tempdir().expect("tempdir");
+        let path = config_with(
+            directory.path(),
+            "server:\n    interface: 127.0.0.1@5353\n    include: \"absent.conf\"\n",
+        );
+
+        let loaded = parse_unbound_file(&path).expect("missing include is not fatal");
+        assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+        assert!(
+            loaded.warnings[0].message.contains("matched no files"),
+            "{:?}",
+            loaded.warnings
         );
     }
 
@@ -1940,6 +2079,8 @@ remote-control:
                 "local-zone: \"n{index}.ads.test\" always_nxdomain\n"
             ));
         }
+        fragment.push_str("local-zone: \"other.test\" always_nxdomain\n");
+        fragment.push_str("local-zone: \"static.test\" static\n");
         fs::write(directory.path().join("blocklist.conf"), fragment).expect("write fragment");
         let path = directory.path().join("unbound.conf");
         fs::write(
@@ -1949,9 +2090,842 @@ remote-control:
         .expect("write config");
 
         let loaded = parse_unbound_file(&path).expect("parse config");
-        assert_eq!(loaded.config.local_zones.len(), 2_000);
-        assert!(loaded.config.local_zones.iter().all(|zone| {
-            zone.zone_type == LocalZoneType::AlwaysNxdomain && zone.name.ends_with(".ads.test.")
+        assert_eq!(loaded.config.local_zones.len(), 2_002);
+        assert!(loaded.config.local_zones.iter().any(|zone| {
+            zone.zone_type == LocalZoneType::AlwaysNxdomain && !zone.name.ends_with(".ads.test.")
         }));
+    }
+
+    #[test]
+    fn rejects_malformed_lines_and_out_of_block_options() {
+        let directory = tempdir().expect("tempdir");
+        let cases = [
+            ("server:\n    interface\n", "expected 'key: value' syntax"),
+            (": value\n", "option '' is outside of a block"),
+            ("include: \"\"\n", "include path is empty"),
+            ("include-toplevel: \"\"\n", "include path is empty"),
+            ("verbosity: 2\n", "option 'verbosity' is outside of a block"),
+        ];
+        for (contents, expected) in cases {
+            let path = config_with(directory.path(), contents);
+            let error = parse_unbound_file(&path).expect_err(contents);
+            assert!(error.to_string().contains(expected), "{contents}: {error}");
+        }
+    }
+
+    #[test]
+    fn ignores_unsupported_blocks_and_their_options() {
+        let directory = tempdir().expect("tempdir");
+        let path = config_with(
+            directory.path(),
+            r#"
+custom-top-level:
+    ignored-option: yes
+
+python:
+    python-script: "/tmp/script.py"
+
+dynlib:
+    dlname: "/tmp/module.so"
+
+rpz:
+    name: "rpz.example."
+    zonefile: "/tmp/rpz.zone"
+
+server:
+    interface: 127.0.0.1@5353
+    verbosity: 4
+"#,
+        );
+
+        let loaded = parse_unbound_file(&path).expect("unsupported blocks must not fail");
+        for expected in [
+            "unsupported top-level block 'custom-top-level'",
+            "'python' blocks are not supported yet",
+            "'dynlib' blocks are not supported yet",
+            "'rpz' blocks are not supported yet",
+        ] {
+            assert!(
+                loaded
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.message.contains(expected)),
+                "missing warning {expected:?}: {:?}",
+                loaded.warnings
+            );
+        }
+        assert_eq!(loaded.warnings.len(), 4, "{:?}", loaded.warnings);
+        assert_eq!(loaded.config.server.verbosity, 4);
+    }
+
+    #[test]
+    fn include_toplevel_resets_the_active_block_in_string_parsing() {
+        let error = parse_unbound_str(
+            "server:\n  interface: 127.0.0.1@5353\n  include-toplevel: \"/tmp/fragment.conf\"\n  verbosity: 2\n",
+        )
+        .expect_err("the outer file must name a block again");
+        assert!(error.to_string().contains("outside of a block"), "{error}");
+
+        let loaded = parse_unbound_str(
+            "server:\n  interface: 127.0.0.1@5353\n  include: \"/tmp/fragment.conf\"\n  verbosity: 2\n",
+        )
+        .expect("plain include keeps the active block");
+        assert_eq!(loaded.config.server.verbosity, 2);
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.message.contains("include is not resolved")),
+            "{:?}",
+            loaded.warnings
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_server_scalars() {
+        let directory = tempdir().expect("tempdir");
+        let cases = [
+            ("interface: eth0", "invalid interface address"),
+            ("interface: 127.0.0.1@70000", "invalid port"),
+            (
+                "outgoing-interface: example.com",
+                "invalid outgoing-interface",
+            ),
+            ("port: 0", "'port' must be between 1 and 65535"),
+            ("port: 70000", "invalid number for 'port'"),
+            ("verbosity: 6", "verbosity must be between 0 and 5"),
+            ("verbosity: high", "invalid number for 'verbosity'"),
+            ("num-threads: many", "invalid number for 'num-threads'"),
+            ("num-threads: 2000", "num-threads must be between"),
+            (
+                "do-not-query-address: \"\"",
+                "do-not-query-address is empty",
+            ),
+            ("root-hints: \"\"", "root-hints is empty"),
+            ("domain-insecure: \"\"", "domain-insecure is empty"),
+            ("private-address: \"\"", "private-address is empty"),
+            ("private-domain: \"\"", "private-domain is empty"),
+            ("trust-anchor: \"\"", "trust-anchor is empty"),
+            ("local-data: \"\"", "local-data is empty"),
+            (
+                "edns-buffer-size: 511",
+                "edns-buffer-size must be at least 512",
+            ),
+            ("max-udp-size: 511", "max-udp-size must be at least 512"),
+            (
+                "http-endpoint: dns-query",
+                "http-endpoint must start with '/'",
+            ),
+            (
+                "infra-cache-numhosts: 0",
+                "infra-cache-numhosts must be at least 1",
+            ),
+            ("msg-cache-size: 18446744073709551615g", "invalid byte size"),
+        ];
+        for (option, expected) in cases {
+            let path = config_with(
+                directory.path(),
+                &format!("server:\n    interface: 127.0.0.1@5353\n    {option}\n"),
+            );
+            let error = parse_unbound_file(&path).expect_err(option);
+            assert!(error.to_string().contains(expected), "{option}: {error}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_policy_values() {
+        let cases = [
+            (
+                "server:\n    local-zone: \"\"\n",
+                "local-zone is missing a name",
+            ),
+            (
+                "server:\n    local-zone: \"example.test.\" nonsense\n",
+                "unknown local-zone type",
+            ),
+            (
+                "server:\n    access-control: 192.0.2.0/24 nonsense\n",
+                "unknown access-control action",
+            ),
+            (
+                "server:\n    access-control-view: nonsense\n",
+                "missing view name in access-control-view entry",
+            ),
+            (
+                "forward-zone:\n    name: \".\"\n    forward-addr: not-an-ip\n",
+                "not an IP address",
+            ),
+            (
+                "stub-zone:\n    name: \".\"\n    stub-addr: not-an-ip\n",
+                "not an IP address",
+            ),
+        ];
+        for (text, expected) in cases {
+            let error = parse_unbound_str(text).expect_err(text);
+            assert!(error.to_string().contains(expected), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn parses_boolean_aliases_and_transport_options() {
+        let directory = tempdir().expect("tempdir");
+        let path = config_with(
+            directory.path(),
+            r#"
+server:
+    interface: 127.0.0.1@5353
+    do-ip4: no
+    do-ip6: no
+    do-udp: no
+    do-tcp: no
+    do-ip4: yes
+    do-udp: TRUE
+    do-tcp: 1
+    outgoing-interface: 192.0.2.1
+    outgoing-interface: ::1
+    qname-minimisation: yes
+    qname-minimization: no
+    qname-minimization-strict: true
+    qname-minimisation-strict: yes
+    use-caps-for-id: no
+    harden-glue: yes
+    harden-dnssec-stripped: false
+    val-permissive-mode: yes
+    val-clean-additional: no
+    tls-use-system-ca: yes
+    prefetch: yes
+    serve-expired: yes
+    so-reuseport: yes
+    unblock-lan-zones: yes
+    insecure-lan-zones: yes
+    edns-buffer-size: 4096
+    max-udp-size: 4096
+    trust-anchor-file: "/tmp/root.key"
+    auto-trust-anchor-file: "/tmp/auto-root.key"
+
+stub-zone:
+    name: "stub.test."
+    stub-addr: 192.0.2.53
+    stub-ssl-upstream: yes
+    stub-tcp-upstream: yes
+"#,
+        );
+
+        let loaded = parse_unbound_file(&path).expect("boolean config");
+        let server = &loaded.config.server;
+        let all_transports = true;
+        assert_eq!(
+            server.do_ip4 && server.do_udp && server.do_tcp,
+            all_transports
+        );
+        assert!(!server.do_ip6);
+        assert_eq!(
+            server.outgoing_interfaces,
+            vec![
+                "192.0.2.1".parse::<IpAddr>().expect("IPv4"),
+                "::1".parse::<IpAddr>().expect("IPv6"),
+            ]
+        );
+        assert!(!server.qname_minimisation);
+        assert!(server.qname_minimisation_strict);
+        assert!(!server.use_caps_for_id);
+        assert!(server.harden_glue);
+        assert!(!server.harden_dnssec_stripped);
+        assert!(server.val_permissive_mode);
+        assert!(!server.val_clean_additional);
+        assert!(server.tls_use_system_ca);
+        let both_background_tasks = true;
+        assert_eq!(
+            server.prefetch && server.serve_expired,
+            both_background_tasks
+        );
+
+        for (option, expected) in [
+            ("do-ip4: no", false),
+            ("do-udp: no", false),
+            ("do-tcp: no", false),
+        ] {
+            let path = config_with(
+                directory.path(),
+                &format!("server:\n    interface: 127.0.0.1@5353\n    {option}\n"),
+            );
+            let loaded = parse_unbound_file(&path).expect("transport flags config");
+            let server = &loaded.config.server;
+            assert_eq!(
+                server.do_ip4 && server.do_udp && server.do_tcp,
+                expected,
+                "{option}"
+            );
+        }
+
+        for (option, expected) in [("prefetch: no", false), ("prefetch: yes", false)] {
+            let path = config_with(
+                directory.path(),
+                &format!("server:\n    interface: 127.0.0.1@5353\n    {option}\n"),
+            );
+            let loaded = parse_unbound_file(&path).expect("background flags config");
+            let server = &loaded.config.server;
+            assert_eq!(
+                server.prefetch && server.serve_expired,
+                expected,
+                "{option}"
+            );
+        }
+
+        assert_eq!(server.edns_buffer_size, 4096);
+        assert_eq!(server.max_udp_size, 4096);
+        assert!(server.trust_anchor_file.is_some());
+        assert!(server.auto_trust_anchor_file.is_some());
+        assert!(loaded.config.stub_zones[0].tls_upstream);
+        assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+        assert!(loaded.warnings[0].message.contains("stub-tcp-upstream"));
+    }
+
+    #[test]
+    fn warns_for_unsupported_options_in_every_block() {
+        let directory = tempdir().expect("tempdir");
+        let path = config_with(
+            directory.path(),
+            r#"
+server:
+    interface: 127.0.0.1@5353
+    interface-view: 127.0.0.0/8 trusted
+
+forward-zone:
+    name: "."
+    forward-addr: 192.0.2.1
+    unsupported-forward: yes
+
+stub-zone:
+    name: "stub.test."
+    stub-addr: 192.0.2.2
+    unsupported-stub: yes
+
+auth-zone:
+    name: "auth.test."
+    master: 192.0.2.3
+    url: "http://example.test/auth.zone"
+    fallback-enabled: yes
+    for-upstream: yes
+    allow-notify: 192.0.2.4
+    zonemd-check: yes
+    zonemd-reject-absence: yes
+    max-transfer-size: 4m
+    max-transfer-time: 60
+    unsupported-auth: yes
+
+view:
+    name: trusted
+    response-ip: 192.0.2.0/24 static
+    response-ip-data: "www.example.test. 300 IN A 192.0.2.5"
+    unsupported-view: yes
+
+remote-control:
+    control-enable: yes
+    control-interface: unix:/tmp/dns-rs.sock
+    control-port: 8953
+    unsupported-control: yes
+"#,
+        );
+
+        let loaded = parse_unbound_file(&path).expect("unsupported options must not fail");
+        let warnings = loaded
+            .warnings
+            .iter()
+            .map(|warning| warning.message.as_str())
+            .collect::<Vec<_>>();
+        for expected in [
+            "interface-view is not supported yet; use access-control-view",
+            "unsupported option 'unsupported-forward' in forward-zone block",
+            "unsupported option 'unsupported-stub' in stub-zone block",
+            "'master' is not supported yet",
+            "'url' is not supported yet",
+            "'fallback-enabled' has no effect",
+            "'allow-notify' is not supported yet in auth-zone",
+            "'zonemd-check' is not supported yet in auth-zone",
+            "'zonemd-reject-absence' is not supported yet in auth-zone",
+            "'max-transfer-size' is not supported yet in auth-zone",
+            "'max-transfer-time' is not supported yet in auth-zone",
+            "unsupported option 'unsupported-auth' in auth-zone block",
+            "'response-ip' is not supported yet in view",
+            "'response-ip-data' is not supported yet in view",
+            "unsupported option 'unsupported-view' in view block",
+            "unsupported option 'unsupported-control' in remote-control block",
+        ] {
+            assert!(
+                warnings.iter().any(|message| message.contains(expected)),
+                "missing warning {expected:?}: {warnings:?}"
+            );
+        }
+        assert!(loaded.config.auth_zones[0].for_upstream);
+    }
+
+    #[test]
+    fn parses_module_config_variants() {
+        let cases: [(&str, bool, Option<&str>); 5] = [
+            ("validator iterator", true, None),
+            ("ITERATOR VALIDATOR", true, None),
+            ("iterator", false, None),
+            (
+                "respip dynlib validator iterator",
+                true,
+                Some("module(s) respip, dynlib are not implemented yet"),
+            ),
+            (
+                "puppet validator iterator",
+                true,
+                Some("unsupported module-config"),
+            ),
+        ];
+        for (modules, validation, expected_warning) in cases {
+            let text =
+                format!("server:\n  interface: 127.0.0.1@5353\n  module-config: \"{modules}\"\n");
+            let loaded = parse_unbound_str(&text).expect("module-config");
+            assert_eq!(
+                loaded.config.server.dnssec_validation, validation,
+                "{modules}"
+            );
+            match expected_warning {
+                Some(expected) => assert!(
+                    loaded
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.message.contains(expected)),
+                    "{modules}: {:?}",
+                    loaded.warnings
+                ),
+                None => assert!(loaded.warnings.is_empty(), "{modules}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parses_cache_rate_and_timeout_options() {
+        let directory = tempdir().expect("tempdir");
+        let path = config_with(
+            directory.path(),
+            r#"
+server:
+    interface: 127.0.0.1@5353
+    cache-max-ttl: 86400
+    cache-min-ttl: 60
+    cache-max-negative-ttl: 120
+    msg-cache-size: 64MB
+    rrset-cache-size: 2gib
+    infra-host-ttl: 600
+    infra-cache-min-rtt: 25
+    infra-cache-numhosts: 4096
+    delay-close: 0
+    serve-expired-ttl: 30
+    serve-expired-reply-ttl: 5
+    max-ttl: 65535
+    min-ttl: 10
+    ratelimit: 100
+    ratelimit-slip: 2
+    max-concurrent-queries-per-client: 50
+    incoming-num-tcp: 16
+    udp-recv-buffer-size: 4194304
+    udp-send-buffer-size: 4194304
+    tcp-recv-buffer-size: 2097152
+    tcp-send-buffer-size: 2097152
+    tcp-user-timeout: 60000
+    nsec3-max-iterations: 0
+"#,
+        );
+
+        let loaded = parse_unbound_file(&path).expect("cache and rate config");
+        let server = &loaded.config.server;
+        assert_eq!(server.cache_max_ttl, 86_400);
+        assert_eq!(server.cache_min_ttl, 60);
+        assert_eq!(server.cache_max_negative_ttl, 120);
+        assert_eq!(server.cache_max_bytes, 64 * 1024 * 1024);
+        assert_eq!(server.rrset_cache_max_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(server.infra_host_ttl, 600);
+        assert_eq!(server.infra_cache_min_rtt, 25);
+        assert_eq!(server.infra_cache_numhosts, 4096);
+        assert_eq!(server.serve_expired_ttl, 30);
+        assert_eq!(server.serve_expired_reply_ttl, 5);
+        assert_eq!(server.max_ttl, 65_535);
+        assert_eq!(server.min_ttl, 10);
+        assert_eq!(server.ratelimit, 100);
+        assert_eq!(server.ratelimit_slip, 2);
+        assert_eq!(server.max_concurrent_queries_per_client, 50);
+        assert_eq!(server.incoming_num_tcp, 16);
+        assert_eq!(server.udp_recv_buffer_size, 4 * 1024 * 1024);
+        assert_eq!(server.udp_send_buffer_size, 4 * 1024 * 1024);
+        assert_eq!(server.tcp_recv_buffer_size, 2 * 1024 * 1024);
+        assert_eq!(server.tcp_send_buffer_size, 2 * 1024 * 1024);
+        assert_eq!(server.tcp_user_timeout_ms, 60_000);
+        assert_eq!(server.nsec3_max_iterations, 0);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn parses_local_data_ptr_for_ipv6_and_qualified_names() {
+        let directory = tempdir().expect("tempdir");
+        let path = config_with(
+            directory.path(),
+            r#"
+server:
+    interface: 127.0.0.1@5353
+    local-data-ptr: "2001:db8::1 host.example.test"
+    local-data-ptr: 192.0.2.10 host2.example.test.
+"#,
+        );
+
+        let loaded = parse_unbound_file(&path).expect("local-data-ptr config");
+        assert_eq!(loaded.config.local_data.len(), 2);
+        let ipv6 = &loaded.config.local_data[0];
+        assert!(ipv6.starts_with("1.0."), "{ipv6}");
+        assert!(
+            ipv6.contains(".8.b.d.0.1.0.0.2.ip6.arpa. 3600 IN PTR host.example.test."),
+            "{ipv6}"
+        );
+        assert_eq!(
+            loaded.config.local_data[1],
+            "10.2.0.192.in-addr.arpa. 3600 IN PTR host2.example.test."
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_local_data_ptr() {
+        let path = Path::new("local-data-ptr.conf");
+        let cases = [
+            ("", "missing an address"),
+            ("192.0.2.1", "missing a name"),
+            (
+                "192.0.2.1 host.example.test. extra",
+                "unexpected trailing data",
+            ),
+            (
+                "not-an-ip host.example.test.",
+                "invalid local-data-ptr address",
+            ),
+        ];
+        for (value, expected) in cases {
+            let error = parse_local_data_ptr(path, 4, value).expect_err(value);
+            assert!(error.to_string().contains(expected), "{value}: {error}");
+        }
+    }
+
+    #[test]
+    fn skips_blank_and_comment_only_lines() {
+        let loaded = parse_unbound_str("server:\n\n# comment\n    interface: 127.0.0.1@5353\n")
+            .expect("blank lines");
+        assert_eq!(loaded.config.server.interfaces.len(), 1);
+    }
+
+    #[test]
+    fn include_candidates_skips_a_base_without_a_parent() {
+        let candidates = include_candidates(Path::new("/"), "extra.conf");
+        let working_directory = std::env::current_dir().expect("working directory");
+        assert_eq!(candidates, vec![working_directory.join("extra.conf")]);
+    }
+
+    #[test]
+    fn include_candidates_skips_a_deleted_working_directory() {
+        const ENV: &str = "DNS_RS_DELETED_CWD_TEST";
+        if std::env::var_os(ENV).is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let candidates = include_candidates(Path::new("/"), "extra.conf");
+            assert_eq!(candidates, Vec::<PathBuf>::new());
+            return;
+        }
+
+        let directory = tempdir().expect("tempdir");
+        let deleted = directory.path().join("deleted");
+        fs::create_dir(&deleted).expect("create deleted directory");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg("--exact")
+            .arg("parser::tests::include_candidates_skips_a_deleted_working_directory")
+            .env(ENV, "1")
+            .current_dir(&deleted)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn child test");
+        fs::remove_dir(&deleted).expect("remove deleted directory");
+        let status = child.wait().expect("wait for child test");
+        assert!(status.success(), "child test failed: {status}");
+    }
+
+    #[test]
+    fn splits_quoted_tokens_with_escapes() {
+        assert!(split_quoted("").is_empty());
+        assert_eq!(
+            split_quoted(r#"  "a b"   "c\"d"  e  "#),
+            vec!["a b", "c\"d", "e"]
+        );
+        assert_eq!(split_quoted(r#""c\ d" f"#), vec!["c d", "f"]);
+        assert_eq!(split_quoted(r#""unterminated"#), vec!["unterminated"]);
+        assert_eq!(split_quoted(r#"a\b "c\\d""#), vec![r"a\b", r"c\d"]);
+    }
+
+    #[test]
+    fn strips_comments_only_outside_quotes() {
+        assert_eq!(strip_comment("  # note"), "  ");
+        assert_eq!(strip_comment("server: # note"), "server: ");
+        assert_eq!(
+            strip_comment("forward-addr: 192.0.2.1#auth.example.test."),
+            "forward-addr: 192.0.2.1#auth.example.test."
+        );
+        assert_eq!(
+            strip_comment("local-data: \"a#b\" # note"),
+            "local-data: \"a#b\" "
+        );
+        assert_eq!(strip_comment("server:"), "server:");
+        assert_eq!(strip_comment(r#"path: C:\foo # note"#), r#"path: C:\foo "#);
+        assert_eq!(
+            strip_comment(r#"local-data: "a\"b#c" # note"#),
+            r#"local-data: "a\"b#c" "#
+        );
+    }
+
+    #[test]
+    fn parses_scalar_escapes_and_optional_values() {
+        assert_eq!(parse_scalar(r#""a\nb\tc\\d\"e\q""#), "a\nb\tc\\d\"e\\q");
+        assert_eq!(parse_scalar(r#""a\""#), "a\\");
+        assert_eq!(parse_scalar("  plain value  "), "plain value");
+        assert_eq!(parse_scalar(r#""""#), "");
+        assert_eq!(parse_scalar(r#""unterminated"#), "\"unterminated");
+        assert_eq!(optional_string(""), None);
+        assert_eq!(optional_string(r#""  ""#), Some("  ".to_owned()));
+        assert_eq!(
+            optional_path(r#""/tmp/key.pem""#),
+            Some(PathBuf::from("/tmp/key.pem"))
+        );
+    }
+
+    #[test]
+    fn parses_numeric_and_size_helpers() {
+        let path = Path::new("helpers.conf");
+        let line = 7;
+        assert!(parse_bool(path, line, "prefetch", "yes").expect("yes"));
+        assert!(!parse_bool(path, line, "prefetch", "FALSE").expect("FALSE"));
+        assert!(parse_bool(path, line, "prefetch", "1").expect("1"));
+        assert!(parse_bool(path, line, "prefetch", "maybe").is_err());
+
+        assert_eq!(parse_u8(path, line, "verbosity", " 4 ").expect("u8"), 4);
+        assert!(
+            parse_u8(path, line, "verbosity", "300")
+                .expect_err("u8 overflow")
+                .to_string()
+                .contains("invalid number for 'verbosity'")
+        );
+        assert_eq!(
+            parse_u16(path, line, "port", "0", false).expect("zero allowed"),
+            0
+        );
+        assert!(
+            parse_u16(path, line, "port", "0", true)
+                .expect_err("zero port")
+                .to_string()
+                .contains("'port' must be between 1 and 65535")
+        );
+        assert_eq!(
+            parse_u32(path, line, "cache-max-ttl", "4294967295").expect("u32 max"),
+            u32::MAX
+        );
+        assert!(parse_u32(path, line, "cache-max-ttl", "-1").is_err());
+        assert_eq!(
+            parse_usize(path, line, "infra-cache-numhosts", "4096").expect("usize"),
+            4096
+        );
+        assert!(parse_usize(path, line, "infra-cache-numhosts", "many").is_err());
+
+        assert_eq!(
+            parse_thread_count(path, line, "num-threads", "AUTO").expect("AUTO"),
+            ThreadCount::Auto
+        );
+        assert_eq!(
+            parse_thread_count(path, line, "num-threads", " 0 ").expect("zero"),
+            ThreadCount::Auto
+        );
+        assert_eq!(
+            parse_thread_count(path, line, "num-threads", "6").expect("six"),
+            ThreadCount::Fixed(6)
+        );
+        assert!(
+            parse_thread_count(path, line, "num-threads", "many")
+                .expect_err("invalid thread count")
+                .to_string()
+                .contains("invalid number for 'num-threads'")
+        );
+
+        let sizes = [
+            ("4k", 4 * 1024),
+            ("4K", 4 * 1024),
+            ("4kb", 4 * 1024),
+            ("4kib", 4 * 1024),
+            ("4m", 4 * 1024 * 1024),
+            ("4mb", 4 * 1024 * 1024),
+            ("4mib", 4 * 1024 * 1024),
+            ("4g", 4 * 1024 * 1024 * 1024),
+            ("4gb", 4 * 1024 * 1024 * 1024),
+            ("4gib", 4 * 1024 * 1024 * 1024),
+            ("512b", 512),
+            (" 512 ", 512),
+        ];
+        for (value, expected) in sizes {
+            assert_eq!(
+                parse_size_bytes(path, line, "msg-cache-size", value).expect(value),
+                expected,
+                "{value}"
+            );
+        }
+        assert!(
+            parse_size_bytes(path, line, "msg-cache-size", "plenty")
+                .expect_err("invalid size")
+                .to_string()
+                .contains("invalid byte size for 'msg-cache-size'")
+        );
+        assert!(parse_size_bytes(path, line, "msg-cache-size", "18446744073709551615g").is_err());
+    }
+
+    #[test]
+    fn parses_local_zone_and_local_data_directly() {
+        let path = Path::new("local-zone.conf");
+        let zone = parse_local_zone(path, 3, r#""example.test" redirect"#).expect("quoted zone");
+        assert_eq!(zone.name, "example.test.");
+        assert_eq!(zone.zone_type, LocalZoneType::Redirect);
+
+        let zone = parse_local_zone(path, 4, "example.test.").expect("default type");
+        assert_eq!(zone.name, "example.test.");
+        assert_eq!(zone.zone_type, LocalZoneType::Static);
+
+        let zone = parse_local_zone(path, 5, r#""a b.test.""#).expect("name with spaces");
+        assert_eq!(zone.name, "a b.test.");
+
+        assert!(
+            parse_local_zone(path, 6, "")
+                .expect_err("missing name")
+                .to_string()
+                .contains("missing a name")
+        );
+        assert!(
+            parse_local_zone(path, 7, r#""bad.test." nonsense"#)
+                .expect_err("unknown type")
+                .to_string()
+                .contains("unknown local-zone type")
+        );
+        assert!(
+            parse_local_data(path, 8, "")
+                .expect_err("empty record")
+                .to_string()
+                .contains("local-data is empty")
+        );
+        assert_eq!(
+            parse_local_data(path, 9, " x.test. 300 IN A 192.0.2.1 ").expect("record"),
+            "x.test. 300 IN A 192.0.2.1"
+        );
+    }
+
+    #[test]
+    fn builds_include_candidates() {
+        let base = Path::new("/tmp/unbound/main.conf");
+        assert_eq!(
+            include_candidates(base, "/etc/unbound/extra.conf"),
+            vec![PathBuf::from("/etc/unbound/extra.conf")]
+        );
+
+        let current = std::env::current_dir().expect("current directory");
+        let relative = include_candidates(base, "conf.d/*.conf");
+        assert_eq!(
+            relative.first(),
+            Some(&PathBuf::from("/tmp/unbound/conf.d/*.conf"))
+        );
+        assert!(
+            relative.contains(&current.join("conf.d/*.conf")),
+            "{relative:?}"
+        );
+        assert_eq!(
+            include_candidates(&current.join("main.conf"), "extra.conf"),
+            vec![current.join("extra.conf")]
+        );
+    }
+
+    #[test]
+    fn include_glob_skips_matching_directories() {
+        let directory = tempdir().expect("tempdir");
+        fs::create_dir_all(directory.path().join("conf.d/subdir")).expect("create directory");
+        fs::write(
+            directory.path().join("conf.d/10.conf"),
+            "    verbosity: 3\n",
+        )
+        .expect("write fragment");
+        fs::write(
+            directory.path().join("conf.d/subdir/ignored.conf"),
+            "    verbosity: 5\n",
+        )
+        .expect("write ignored fragment");
+        let path = config_with(
+            directory.path(),
+            "server:\n    interface: 127.0.0.1@5353\n    include: \"conf.d/*\"\n",
+        );
+
+        let loaded = parse_unbound_file(&path).expect("glob that matches a directory");
+        assert_eq!(loaded.config.server.verbosity, 3);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn follows_absolute_includes() {
+        let directory = tempdir().expect("tempdir");
+        let included = directory.path().join("extra.conf");
+        fs::write(&included, "    verbosity: 4\n").expect("write include");
+        let path = config_with(
+            directory.path(),
+            &format!(
+                "server:\n    interface: 127.0.0.1@5353\n    include: \"{}\"\n",
+                included.display()
+            ),
+        );
+
+        let loaded = parse_unbound_file(&path).expect("absolute include");
+        assert_eq!(loaded.config.server.verbosity, 4);
+    }
+
+    #[test]
+    fn rejects_invalid_include_patterns() {
+        let directory = tempdir().expect("tempdir");
+        let path = config_with(
+            directory.path(),
+            "server:\n    interface: 127.0.0.1@5353\n    include: \"[\"\n",
+        );
+
+        let error = parse_unbound_file(&path).expect_err("invalid glob pattern");
+        assert!(
+            error.to_string().contains("invalid include pattern"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn reports_missing_files_as_io_errors() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("missing.conf");
+
+        let error = parse_unbound_file(&path).expect_err("missing main file");
+        assert!(matches!(error, ConfigError::Io { .. }), "{error}");
+        assert!(error.to_string().contains("failed to read"), "{error}");
+    }
+
+    #[test]
+    fn propagates_reader_io_errors() {
+        let mut parser = Parser::default();
+        let mut block = Block::None;
+
+        let error = parser
+            .parse_reader(
+                Path::new("failing.conf"),
+                std::io::BufReader::new(FailingReader),
+                &mut block,
+            )
+            .expect_err("reader failure");
+        assert!(matches!(error, ConfigError::Io { .. }), "{error}");
+        assert!(
+            error.to_string().contains("failed to read failing.conf"),
+            "{error}"
+        );
     }
 }

@@ -18,6 +18,10 @@ const BUFFER_SIZE: usize = 65_535;
 const MAX_CAPACITY: usize = 256;
 const DEFAULT_SHARD_COUNT: usize = 32;
 
+fn capacity_reached(total: usize, capacity: usize) -> bool {
+    total >= capacity
+}
+
 #[repr(C, align(64))]
 struct Shard {
     free: Mutex<Vec<Vec<u8>>>,
@@ -146,7 +150,7 @@ impl BufferPool {
             return;
         }
         let total = self.inner.total_free.load(Ordering::Relaxed);
-        if total >= self.inner.max_capacity {
+        if capacity_reached(total, self.inner.max_capacity) {
             return;
         }
         let shard_idx = shard_idx % self.inner.shards.len();
@@ -155,7 +159,10 @@ impl BufferPool {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         // Recheck under the shard lock to keep the global cap tight under contention.
-        if self.inner.total_free.load(Ordering::Relaxed) >= self.inner.max_capacity {
+        if capacity_reached(
+            self.inner.total_free.load(Ordering::Relaxed),
+            self.inner.max_capacity,
+        ) {
             return;
         }
         free.push(buf);
@@ -338,5 +345,103 @@ mod tests {
         let reply = PooledReply::new(pool.get(), 7);
         let debug = format!("{reply:?}");
         assert_eq!(debug, "PooledReply { len: 7 }");
+    }
+
+    #[test]
+    fn zero_capacity_pool_allocates_every_time() {
+        let pool = BufferPool::new(64, 0);
+        let first = pool.get();
+        drop(first);
+        assert_eq!(pool.inner.total_free.load(Ordering::Relaxed), 0);
+
+        let second = pool.get();
+        assert_eq!(second.len(), 64);
+        drop(second);
+        assert_eq!(pool.inner.total_free.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn clones_share_the_same_recycled_allocation() {
+        let pool = BufferPool::new(64, 2);
+        let clone = pool.clone();
+        let first = pool.get();
+        let addr = first.as_ptr();
+        drop(first);
+
+        let reused = clone.get();
+        assert_eq!(reused.as_ptr(), addr);
+        assert!(format!("{pool:?}").contains("free"));
+        assert!(format!("{pool:?}").contains("buffer_size"));
+    }
+
+    #[test]
+    fn recycled_buffers_are_resized_to_the_pool_size() {
+        let pool = BufferPool::new(64, 2);
+        let shard_idx = pool.shard_index();
+        {
+            let mut free = pool.inner.shards[shard_idx]
+                .free
+                .lock()
+                .expect("lock shard");
+            free.push(vec![0; 8]);
+        }
+        pool.inner.total_free.store(1, Ordering::Relaxed);
+
+        let buffer = pool.get();
+        assert_eq!(buffer.len(), 64);
+        assert_eq!(buffer.shard, shard_idx);
+        assert_eq!(pool.inner.total_free.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn capacity_check_covers_empty_full_and_over_capacity_pools() {
+        assert!(!capacity_reached(0, 1));
+        assert!(capacity_reached(1, 1));
+        assert!(capacity_reached(3, 2));
+        assert!(capacity_reached(0, 0));
+    }
+
+    #[test]
+    fn fallback_buffers_are_resized_to_the_pool_size() {
+        let pool = BufferPool::new(64, 2);
+        let fallback = (pool.shard_index() + 1) % pool.inner.shards.len();
+        {
+            let mut free = pool.inner.shards[fallback]
+                .free
+                .lock()
+                .expect("lock fallback shard");
+            free.push(vec![0; 8]);
+        }
+        pool.inner.total_free.store(1, Ordering::Relaxed);
+
+        let buffer = pool.get();
+        assert_eq!(buffer.len(), 64);
+        assert_eq!(buffer.shard, fallback);
+        assert_eq!(pool.inner.total_free.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn falls_back_to_another_shard_when_the_affine_shard_is_empty() {
+        let pool = BufferPool::new(64, 2);
+        let fallback = (pool.shard_index() + 1) % pool.inner.shards.len();
+        let mut buffer = pool.get();
+        buffer[0] = 0xab;
+        let addr = buffer.as_ptr();
+        drop(buffer);
+
+        let affine = pool.shard_index();
+        let taken = pool.inner.shards[affine]
+            .free
+            .lock()
+            .expect("lock affine shard")
+            .pop()
+            .expect("recycled buffer");
+        pool.inner.total_free.fetch_sub(1, Ordering::Relaxed);
+        pool.release(fallback, taken);
+
+        let reused = pool.get();
+        assert_eq!(reused.as_ptr(), addr);
+        assert_eq!(reused[0], 0xab);
+        assert_eq!(reused.shard, fallback);
     }
 }

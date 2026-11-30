@@ -28,7 +28,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use crate::limits::{SHARD_COUNT, idle_pool_capacity, pool_parameters};
+use crate::limits::{SHARD_COUNT, evict_server, idle_pool_capacity, pool_parameters, push_idle};
 use crate::{ClientError, exchange};
 
 /// Ideal number of idle connections per upstream server before the descriptor
@@ -201,18 +201,10 @@ impl TlsClient {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(idle) = pool.get_mut(&key) {
-            if idle.len() < self.pool.idle_per_server {
-                idle.push(stream);
-            }
+            push_idle(idle, stream, self.pool.idle_per_server);
             return;
         }
-        if pool.len() >= self.pool.servers_per_shard
-            && let Some(evicted) = pool.keys().next().cloned()
-        {
-            // Drop one server's idle connections so a zone that keeps rotating
-            // nameserver addresses cannot grow the map without bound.
-            pool.remove(&evicted);
-        }
+        evict_server(&mut pool, &key, self.pool.servers_per_shard);
         pool.insert(key, vec![stream]);
     }
 
@@ -358,5 +350,109 @@ impl ServerCertVerifier for ChainOnlyVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.supported.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+    use std::path::Path;
+    use std::time::Duration;
+
+    use tokio::net::TcpListener;
+
+    use super::{ConnectionPool, TlsClient, client_config, load_roots};
+    use crate::ClientError;
+
+    #[test]
+    fn loads_system_roots_and_rejects_empty_trust_stores() {
+        assert!(!load_roots(None, true).expect("system roots").is_empty());
+        let error = load_roots(None, false).expect_err("no trust anchors");
+        assert!(error.to_string().contains("no upstream CA certificates"));
+        assert!(TlsClient::new(None, true).is_ok());
+        assert!(TlsClient::new(None, false).is_err());
+    }
+
+    #[test]
+    fn reports_missing_and_invalid_ca_bundles() {
+        let missing = Path::new("/nonexistent/dns-rs-ca-bundle.pem");
+        let error = load_roots(Some(missing), true).expect_err("missing bundle");
+        assert!(error.to_string().contains("invalid CA bundle"));
+
+        let path =
+            std::env::temp_dir().join(format!("dns-rs-invalid-ca-{}.pem", std::process::id()));
+        std::fs::write(
+            &path,
+            b"-----BEGIN CERTIFICATE-----\nnot base64!\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write bundle");
+        let result = load_roots(Some(&path), true);
+        std::fs::remove_file(&path).expect("remove bundle");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn client_config_carries_alpn_protocols() {
+        let config = client_config(None, true, &[b"h2", b"dns-tls"]).expect("config");
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"dns-tls".to_vec()]
+        );
+        assert!(client_config(Some(Path::new("/nonexistent/ca.pem")), false, &[]).is_err());
+    }
+
+    #[test]
+    fn pool_shard_index_covers_ipv4_ipv6_and_names() {
+        let pool = ConnectionPool::new();
+        let ipv4: SocketAddr = ([127, 0, 0, 1], 853).into();
+        let ipv6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 853);
+        let named = (ipv4, Some("dns.example.".to_owned()));
+        let key4 = (ipv4, None);
+        let key6 = (ipv6, None);
+
+        for index in [
+            pool.shard_idx(&key4),
+            pool.shard_idx(&key6),
+            pool.shard_idx(&named),
+        ] {
+            assert!(index < pool.shards.len());
+        }
+        assert_eq!(pool.shard_idx(&key4), pool.shard_idx(&key4));
+    }
+
+    #[tokio::test]
+    async fn retries_a_failed_connection_then_reports_the_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let server = listener.local_addr().expect("address");
+        drop(listener);
+
+        let client = TlsClient::new(None, true).expect("client");
+        for name in [Some("localhost"), None] {
+            let error = client
+                .send_recv(server, name, &[0u8; 12], Duration::from_millis(200))
+                .await
+                .expect_err("connection refused");
+            assert!(matches!(error, ClientError::Io(_)), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_an_invalid_tls_server_name() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let server = listener.local_addr().expect("address");
+        let handler = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let client = TlsClient::new(None, true).expect("client");
+        let error = client
+            .connect(server, Some("bad\0name"), Duration::from_secs(1))
+            .await
+            .expect_err("invalid server name");
+        assert!(
+            error.to_string().contains("invalid TLS server name"),
+            "{error}"
+        );
+        handler.await.expect("handler");
     }
 }

@@ -1031,4 +1031,428 @@ mod tests {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_dir(directory);
     }
+
+    #[test]
+    fn invalid_zone_names_and_nodefault_policies_fall_through() {
+        let invalid = LocalZones::from_config(
+            &[zone_config(
+                "bad..example.test.",
+                LocalZoneType::AlwaysNxdomain,
+            )],
+            &[],
+        );
+        assert!(invalid.zones.is_empty());
+        assert!(matches!(
+            invalid.answer(&query("x.example.test.", RecordType::A)),
+            LocalAction::NotHandled
+        ));
+
+        let nodefault = zones(
+            LocalZoneType::Nodefault,
+            &["example.test. 60 IN A 192.0.2.1"],
+        );
+        assert!(matches!(
+            nodefault.answer(&query("example.test.", RecordType::A)),
+            LocalAction::NotHandled
+        ));
+    }
+
+    #[test]
+    fn inform_policies_follow_their_fallback_rules() {
+        let inform = zones(LocalZoneType::Inform, &["example.test. 60 IN A 192.0.2.1"]);
+        assert_eq!(
+            answer(&inform, "example.test.", RecordType::A)
+                .answers
+                .len(),
+            1
+        );
+        assert!(matches!(
+            inform.answer(&query("unknown.example.test.", RecordType::A)),
+            LocalAction::NotHandled
+        ));
+
+        let inform_deny = zones(LocalZoneType::InformDeny, &[]);
+        assert!(matches!(
+            inform_deny.answer(&query("example.test.", RecordType::A)),
+            LocalAction::Drop
+        ));
+        let inform_deny_with_data = zones(
+            LocalZoneType::InformDeny,
+            &["example.test. 60 IN A 192.0.2.1"],
+        );
+        assert_eq!(
+            answer(&inform_deny_with_data, "example.test.", RecordType::A)
+                .answers
+                .len(),
+            1
+        );
+
+        let inform_redirect = zones(
+            LocalZoneType::InformRedirect,
+            &["example.test. 60 IN A 192.0.2.1"],
+        );
+        let message = answer(&inform_redirect, "www.example.test.", RecordType::A);
+        assert_eq!(message.answers[0].name.to_ascii(), "www.example.test.");
+    }
+
+    #[test]
+    fn always_policies_ignore_local_data() {
+        let data = ["example.test. 60 IN A 192.0.2.1"];
+
+        let transparent = zones(LocalZoneType::AlwaysTransparent, &data);
+        assert!(matches!(
+            transparent.answer(&query("example.test.", RecordType::A)),
+            LocalAction::NotHandled
+        ));
+
+        let refuse = zones(LocalZoneType::AlwaysRefuse, &data);
+        assert_eq!(
+            answer(&refuse, "example.test.", RecordType::A)
+                .metadata
+                .response_code,
+            ResponseCode::Refused
+        );
+
+        let deny = zones(LocalZoneType::AlwaysDeny, &data);
+        assert!(matches!(
+            deny.answer(&query("example.test.", RecordType::A)),
+            LocalAction::Drop
+        ));
+
+        let null = zones(LocalZoneType::AlwaysNull, &data);
+        let ipv4 = answer(&null, "example.test.", RecordType::A);
+        assert_eq!(ipv4.answers[0].data.to_string(), "0.0.0.0");
+        let ipv6 = answer(&null, "example.test.", RecordType::AAAA);
+        assert_eq!(ipv6.answers[0].data.to_string(), "::");
+        let any = answer(&null, "example.test.", RecordType::ANY);
+        assert_eq!(any.answers.len(), 2);
+        let txt = answer(&null, "example.test.", RecordType::TXT);
+        assert!(txt.answers.is_empty());
+    }
+
+    #[test]
+    fn block_policies_are_type_specific_and_use_wdata_when_present() {
+        let block_a = zones(LocalZoneType::BlockA, &[]);
+        let nodata = answer(&block_a, "example.test.", RecordType::A);
+        assert_eq!(nodata.metadata.response_code, ResponseCode::NoError);
+        assert!(nodata.answers.is_empty());
+        assert_eq!(nodata.authorities.len(), 1);
+        assert!(matches!(
+            block_a.answer(&query("example.test.", RecordType::AAAA)),
+            LocalAction::NotHandled
+        ));
+
+        let block_aaaa = zones(LocalZoneType::BlockAaaa, &[]);
+        let nodata = answer(&block_aaaa, "example.test.", RecordType::AAAA);
+        assert_eq!(nodata.metadata.response_code, ResponseCode::NoError);
+        assert!(nodata.answers.is_empty());
+        assert!(matches!(
+            block_aaaa.answer(&query("example.test.", RecordType::A)),
+            LocalAction::NotHandled
+        ));
+
+        let data = [
+            "example.test. 60 IN A 192.0.2.1",
+            "example.test. 60 IN AAAA 2001:db8::1",
+        ];
+        let block_a_wdata = zones(LocalZoneType::BlockAWdata, &data);
+        assert!(
+            answer(&block_a_wdata, "example.test.", RecordType::A)
+                .answers
+                .is_empty()
+        );
+        assert_eq!(
+            answer(&block_a_wdata, "example.test.", RecordType::AAAA)
+                .answers
+                .len(),
+            1
+        );
+        assert!(matches!(
+            block_a_wdata.answer(&query("example.test.", RecordType::TXT)),
+            LocalAction::NotHandled
+        ));
+
+        let block_aaaa_wdata = zones(LocalZoneType::BlockAaaaWdata, &data);
+        assert!(
+            answer(&block_aaaa_wdata, "example.test.", RecordType::AAAA)
+                .answers
+                .is_empty()
+        );
+        assert_eq!(
+            answer(&block_aaaa_wdata, "example.test.", RecordType::A)
+                .answers
+                .len(),
+            1
+        );
+        assert!(matches!(
+            block_aaaa_wdata.answer(&query("example.test.", RecordType::TXT)),
+            LocalAction::NotHandled
+        ));
+    }
+
+    #[test]
+    fn typetransparent_and_any_queries_match_cname_data() {
+        let zones = zones(
+            LocalZoneType::Typetransparent,
+            &[
+                "alias.example.test. 60 IN CNAME target.example.test.",
+                "host.example.test. 60 IN A 192.0.2.1",
+            ],
+        );
+        let cname = answer(&zones, "alias.example.test.", RecordType::A);
+        assert_eq!(cname.answers[0].data.to_string(), "target.example.test.");
+        assert!(matches!(
+            zones.answer(&query("host.example.test.", RecordType::AAAA)),
+            LocalAction::NotHandled
+        ));
+        let any = answer(&zones, "alias.example.test.", RecordType::ANY);
+        assert_eq!(any.answers.len(), 1);
+    }
+
+    #[test]
+    fn answer_from_without_records_returns_nodata_with_a_synthetic_soa() {
+        let zone = Zone::new(
+            Name::from_ascii("example.test.").expect("name"),
+            LocalZoneType::Static,
+        );
+        let query = query("example.test.", RecordType::A);
+        let message = match answer_from(&zone, None, &query) {
+            LocalAction::Answer(message) => *message,
+            _ => panic!("a zone without records must still answer NODATA"),
+        };
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        assert!(message.answers.is_empty());
+        assert_eq!(message.authorities.len(), 1);
+        assert_eq!(message.authorities[0].name.to_ascii(), "example.test.");
+    }
+
+    #[test]
+    fn invalid_local_data_is_ignored() {
+        let zones = LocalZones::from_config(&[], &["this is not a record".to_owned()]);
+        assert!(zones.zones.is_empty());
+    }
+
+    #[test]
+    fn view_policies_fall_back_and_cover_names() {
+        let mut config = Config::default();
+        config.server.access_control_view = vec![dns_config::AccessControlView {
+            network: "127.0.0.0/8".parse().expect("network"),
+            view: "trusted".to_owned(),
+        }];
+        config.local_zones = vec![LocalZoneConfig {
+            name: "global.test.".to_owned(),
+            zone_type: LocalZoneType::Static,
+            data: Vec::new(),
+        }];
+        config.views = vec![dns_config::ViewConfig {
+            name: "trusted".to_owned(),
+            view_first: false,
+            local_zones: vec![zone_config("view.test.", LocalZoneType::Static)],
+            local_data: Vec::new(),
+        }];
+        let policy = LocalPolicy::from_config(&config);
+
+        let view_client = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let global_client = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        assert!(matches!(
+            policy.answer(view_client, &query("view.test.", RecordType::A)),
+            LocalAction::Answer(_)
+        ));
+        assert!(matches!(
+            policy.answer(view_client, &query("global.test.", RecordType::A)),
+            LocalAction::NotHandled
+        ));
+        let view_name = Name::from_ascii("view.test.").expect("name");
+        let global_name = Name::from_ascii("global.test.").expect("name");
+        assert!(policy.covers(view_client, &view_name));
+        assert!(policy.covers(view_client, &global_name));
+        assert!(policy.covers(global_client, &global_name));
+        assert!(!policy.covers(global_client, &view_name));
+    }
+
+    #[test]
+    fn auth_zones_filter_directions_and_bad_configurations() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let valid = directory.path().join("valid.zone");
+        std::fs::write(&valid, "www 60 IN A 192.0.2.42\n").expect("zonefile");
+        let invalid = directory.path().join("invalid.zone");
+        std::fs::write(&invalid, "this is not zone syntax\n").expect("invalid zonefile");
+
+        let downstream = auth_zones(
+            &[
+                AuthZoneConfig {
+                    name: "down.test.".to_owned(),
+                    zonefile: Some(valid.clone()),
+                    for_downstream: true,
+                    for_upstream: false,
+                    ..AuthZoneConfig::default()
+                },
+                AuthZoneConfig {
+                    name: "up.test.".to_owned(),
+                    zonefile: Some(valid.clone()),
+                    for_downstream: false,
+                    for_upstream: true,
+                    ..AuthZoneConfig::default()
+                },
+            ],
+            true,
+        );
+        assert_eq!(downstream.zones.len(), 1);
+        let message = answer(&downstream, "www.down.test.", RecordType::A);
+        assert_eq!(message.answers.len(), 1);
+        assert!(message.metadata.authoritative);
+        assert!(matches!(
+            downstream.answer(&query("www.up.test.", RecordType::A)),
+            LocalAction::NotHandled
+        ));
+
+        let upstream = auth_zones(
+            &[AuthZoneConfig {
+                name: "up.test.".to_owned(),
+                zonefile: Some(valid.clone()),
+                for_downstream: false,
+                for_upstream: true,
+                ..AuthZoneConfig::default()
+            }],
+            false,
+        );
+        let message = answer(&upstream, "www.up.test.", RecordType::A);
+        assert_eq!(message.answers.len(), 1);
+        assert!(!message.metadata.authoritative);
+
+        let missing = auth_zones(
+            &[AuthZoneConfig {
+                name: "missing.test.".to_owned(),
+                zonefile: Some(directory.path().join("missing.zone")),
+                ..AuthZoneConfig::default()
+            }],
+            true,
+        );
+        assert!(missing.zones.is_empty());
+
+        let no_file = auth_zones(
+            &[AuthZoneConfig {
+                name: "nofile.test.".to_owned(),
+                ..AuthZoneConfig::default()
+            }],
+            true,
+        );
+        assert!(no_file.zones.is_empty());
+
+        let bad_name = auth_zones(
+            &[AuthZoneConfig {
+                name: "bad..test.".to_owned(),
+                zonefile: Some(valid),
+                ..AuthZoneConfig::default()
+            }],
+            true,
+        );
+        assert!(bad_name.zones.is_empty());
+
+        let bad_file = auth_zones(
+            &[AuthZoneConfig {
+                name: "bad.test.".to_owned(),
+                zonefile: Some(invalid),
+                ..AuthZoneConfig::default()
+            }],
+            true,
+        );
+        assert!(bad_file.zones.is_empty());
+    }
+
+    #[test]
+    fn builtin_id_server_answers_without_records() {
+        let message =
+            maybe_respond(&query("ID.server.", RecordType::TXT)).expect("id.server answer");
+        assert!(message.answers.is_empty());
+    }
+
+    #[test]
+    fn duplicate_zones_are_deduplicated_and_compact_the_list() {
+        let zones = LocalZones::from_config(
+            &[
+                zone_config("ads.test.", LocalZoneType::AlwaysNxdomain),
+                zone_config("ADS.TEST.", LocalZoneType::AlwaysNxdomain),
+                zone_config("sub.ads.test.", LocalZoneType::AlwaysNxdomain),
+            ],
+            &[],
+        );
+
+        assert_eq!(zones.zones.len(), 1);
+        let message = answer(&zones, "x.sub.ads.test.", RecordType::A);
+        assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+    }
+
+    #[test]
+    fn always_refuse_answers_when_exact_data_is_present() {
+        let name = Name::from_ascii("example.test.").expect("name");
+        let mut zone = Zone::new(name.clone(), LocalZoneType::AlwaysRefuse);
+        zone.insert(Record::from_rdata(
+            name,
+            60,
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        ));
+        let zones = LocalZones {
+            zones: vec![zone],
+            authoritative: true,
+        };
+
+        let message = answer(&zones, "example.test.", RecordType::A);
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(message.answers.len(), 1);
+    }
+
+    #[test]
+    fn redirect_without_apex_data_answers_nodata() {
+        let zones = zones(LocalZoneType::Redirect, &[]);
+        let message = answer(&zones, "www.example.test.", RecordType::A);
+
+        assert!(message.answers.is_empty());
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+    }
+
+    #[test]
+    fn view_without_a_match_does_not_fall_back_when_view_first_is_off() {
+        let mut config = Config::default();
+        config.server.access_control_view = vec![dns_config::AccessControlView {
+            network: "127.0.0.0/8".parse().expect("network"),
+            view: "trusted".to_owned(),
+        }];
+        config.views = vec![dns_config::ViewConfig {
+            name: "trusted".to_owned(),
+            view_first: false,
+            local_zones: vec![zone_config("view.test.", LocalZoneType::Static)],
+            local_data: Vec::new(),
+        }];
+        config.local_zones = vec![zone_config("global.test.", LocalZoneType::Static)];
+        let policy = LocalPolicy::from_config(&config);
+
+        assert!(matches!(
+            policy.answer(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                &query("global.test.", RecordType::A)
+            ),
+            LocalAction::NotHandled
+        ));
+    }
+
+    #[test]
+    fn answer_from_without_matching_records_adds_a_negative_answer() {
+        let zone = Zone::new(
+            Name::from_ascii("example.test.").expect("name"),
+            LocalZoneType::Static,
+        );
+        let records = vec![Record::from_rdata(
+            Name::from_ascii("example.test.").expect("name"),
+            60,
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        )];
+
+        let action = answer_from(
+            &zone,
+            Some(&records),
+            &query("example.test.", RecordType::TXT),
+        );
+        assert!(matches!(action, LocalAction::Answer(_)));
+    }
 }

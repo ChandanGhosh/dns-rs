@@ -606,9 +606,11 @@ mod tests {
 
     use dns_proto::{Message, MessageType, Name, OpCode, RData, Record, RecordType, SOA, encode};
 
+    use crate::CacheHitMeta;
+
     use super::{
-        CachedWire, MessageCache, WireRequest, entry_weight, patch_question, response_ttl,
-        wire_has_opt,
+        CachedWire, MessageCache, WireRequest, age_wire, entry_weight, patch_question, patch_wire,
+        response_ttl, wire_has_opt,
     };
 
     fn answer(ttl: u32) -> Message {
@@ -752,6 +754,23 @@ mod tests {
         assert_eq!(
             response_ttl(&message, 300, 86_400, 60),
             Duration::from_secs(300)
+        );
+    }
+
+    #[test]
+    fn negative_response_without_soa_uses_authority_ttl() {
+        let name = Name::from_ascii("example.com.").expect("name");
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.add_query(dns_proto::Query::query(name.clone(), RecordType::A));
+        message.add_authority(Record::from_rdata(
+            name,
+            42,
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        ));
+
+        assert_eq!(
+            response_ttl(&message, 0, 86_400, 3_600),
+            Duration::from_secs(42)
         );
     }
 
@@ -913,5 +932,390 @@ mod tests {
         assert!(wire_has_opt(&encode(&with_opt).expect("encode")));
 
         assert!(!wire_has_opt(&[0u8; 11]));
+    }
+
+    fn cached_wire(wire: Vec<u8>, stale_until: Instant) -> CachedWire {
+        let now = Instant::now();
+        let has_edns = wire_has_opt(&wire);
+        CachedWire {
+            wire: Arc::new(wire),
+            inserted_at: now,
+            expires_at: now + Duration::from_secs(60),
+            stale_until,
+            original_ttl: Duration::from_secs(60),
+            has_edns,
+        }
+    }
+
+    #[test]
+    fn get_into_reuses_the_caller_buffer_and_counts_misses() {
+        let cache = MessageCache::new(64 * 1024);
+        let name = Name::from_ascii("example.com.").expect("name");
+        cache.insert(
+            &name,
+            RecordType::A,
+            false,
+            &answer(60),
+            Duration::from_secs(60),
+        );
+
+        let mut out = Vec::with_capacity(512);
+        let meta = cache
+            .get_into(&name, RecordType::A, false, request(), &mut out)
+            .expect("hit");
+        assert_eq!(
+            Message::from_vec(&out).expect("decode").metadata.id,
+            request().id
+        );
+        assert!(!meta.stale);
+        assert!(!meta.has_edns);
+        assert_eq!(meta.original_ttl, Duration::from_secs(60));
+        assert!(meta.remaining <= Duration::from_secs(60));
+        assert_eq!(cache.stats().hits, 1);
+
+        let mut out = Vec::new();
+        assert!(
+            cache
+                .get_into(&name, RecordType::AAAA, false, request(), &mut out)
+                .is_none()
+        );
+        assert_eq!(cache.stats().misses, 1);
+        assert!(
+            cache
+                .cache
+                .get(&MessageCache::key(&name, RecordType::A, false))
+                .is_some()
+        );
+        let _ = cache.entry_count();
+    }
+
+    #[test]
+    fn stale_entries_are_bounded_by_the_stale_window() {
+        let name = Name::from_ascii("example.com.").expect("name");
+        let cache = MessageCache::with_stale_window(64 * 1024, Duration::from_secs(30));
+        let wire = encode(&answer(60)).expect("encode");
+        cache.cache.insert(
+            MessageCache::key(&name, RecordType::A, false),
+            cached_wire(wire.clone(), Instant::now() - Duration::from_secs(1)),
+        );
+        let mut out = Vec::new();
+        assert!(
+            cache
+                .get_stale_into(&name, RecordType::A, false, request(), 5, &mut out)
+                .is_none()
+        );
+        assert!(
+            cache
+                .cache
+                .get(&MessageCache::key(&name, RecordType::A, false))
+                .is_none()
+        );
+
+        cache.cache.insert(
+            MessageCache::key(&name, RecordType::A, false),
+            cached_wire(wire, Instant::now() + Duration::from_secs(30)),
+        );
+        let meta = cache
+            .get_stale_into(&name, RecordType::A, false, request(), 5, &mut out)
+            .expect("stale hit");
+        assert!(meta.stale);
+        assert_eq!(meta.remaining, Duration::ZERO);
+        assert_eq!(Message::from_vec(&out).expect("decode").answers[0].ttl, 5);
+    }
+
+    #[test]
+    fn insert_ignores_messages_that_cannot_be_encoded() {
+        let cache = MessageCache::new(64 * 1024);
+        let name = Name::from_ascii("example.com.").expect("name");
+        let query = dns_proto::Query::query(name.clone(), RecordType::A);
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.add_queries(std::iter::repeat_n(query, u16::MAX as usize + 1));
+        assert!(
+            encode(&message).is_err(),
+            "too many queries to fit in the header"
+        );
+
+        cache.insert(
+            &name,
+            RecordType::A,
+            false,
+            &message,
+            Duration::from_secs(60),
+        );
+        assert_eq!(cache.entry_count(), 0);
+        assert!(cache.get(&name, RecordType::A, false, request()).is_none());
+    }
+
+    #[test]
+    fn malformed_cached_wires_are_dropped() {
+        let name = Name::from_ascii("example.com.").expect("name");
+        let cache = MessageCache::new(64 * 1024);
+        cache.cache.insert(
+            MessageCache::key(&name, RecordType::A, false),
+            cached_wire(vec![0; 8], Instant::now()),
+        );
+        assert!(cache.get(&name, RecordType::A, false, request()).is_none());
+        assert!(
+            cache
+                .cache
+                .get(&MessageCache::key(&name, RecordType::A, false))
+                .is_none()
+        );
+        assert_eq!(cache.stats().misses, 1);
+    }
+
+    #[test]
+    fn ages_records_but_not_opt_pseudorecords() {
+        let mut message = answer(60);
+        message.edns = Some(dns_proto::Edns::new());
+        let mut wire = encode(&message).expect("encode");
+        assert!(age_wire(&mut wire, 10, None));
+        let decoded = Message::from_vec(&wire).expect("decode");
+        assert!(decoded.answers[0].ttl <= 50);
+
+        let mut wire = encode(&message).expect("encode");
+        assert!(age_wire(&mut wire, 0, Some(7)));
+        assert_eq!(Message::from_vec(&wire).expect("decode").answers[0].ttl, 7);
+
+        let mut short = vec![0; 11];
+        assert!(!age_wire(&mut short, 1, None));
+        let mut missing_question_name = vec![0; 12];
+        missing_question_name[4] = 1;
+        assert!(!age_wire(&mut missing_question_name, 1, None));
+        let mut truncated_question = vec![0; 13];
+        truncated_question[4] = 1;
+        assert!(!age_wire(&mut truncated_question, 1, None));
+        let mut bad_name = vec![0; 13];
+        bad_name[6] = 0;
+        bad_name[7] = 1;
+        bad_name[12] = 10;
+        assert!(!age_wire(&mut bad_name, 1, None));
+        let mut truncated = vec![0; 13];
+        truncated[6] = 0;
+        truncated[7] = 1;
+        assert!(!age_wire(&mut truncated, 1, None));
+        let mut bad_rdlength = vec![0; 23];
+        bad_rdlength[6] = 0;
+        bad_rdlength[7] = 1;
+        bad_rdlength[21] = 0;
+        bad_rdlength[22] = 5;
+        assert!(!age_wire(&mut bad_rdlength, 1, None));
+    }
+
+    #[test]
+    fn wire_scanners_reject_truncated_sections_and_accept_pointers() {
+        let mut too_many_questions = vec![0; 12];
+        too_many_questions[4] = 0;
+        too_many_questions[5] = 1;
+        assert!(!wire_has_opt(&too_many_questions));
+
+        let mut missing_additional_name = vec![0; 12];
+        missing_additional_name[10] = 0;
+        missing_additional_name[11] = 1;
+        assert!(!wire_has_opt(&missing_additional_name));
+
+        let mut missing_rdlength = vec![0; 13];
+        missing_rdlength[10] = 0;
+        missing_rdlength[11] = 1;
+        assert!(!wire_has_opt(&missing_rdlength));
+
+        let mut truncated_rdata = vec![0; 23];
+        truncated_rdata[10] = 0;
+        truncated_rdata[11] = 1;
+        truncated_rdata[21] = 0;
+        truncated_rdata[22] = 5;
+        assert!(!wire_has_opt(&truncated_rdata));
+
+        let mut pointer = vec![0; 12];
+        pointer[10] = 0;
+        pointer[11] = 1;
+        pointer.extend_from_slice(&[0xc0, 0x0c, 0, 41, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert!(wire_has_opt(&pointer));
+    }
+
+    #[test]
+    fn patch_helpers_handle_short_and_mismatched_wires() {
+        let mut short = [0u8; 11];
+        patch_wire(&mut short, request());
+        assert_eq!(short, [0u8; 11]);
+
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.add_query(dns_proto::Query::query(
+            Name::from_ascii("example.com.").expect("name"),
+            RecordType::A,
+        ));
+        message.add_query(dns_proto::Query::query(
+            Name::from_ascii("example.org.").expect("name"),
+            RecordType::A,
+        ));
+        let mut wire = encode(&message).expect("encode");
+        let question = dns_proto::Query::query(
+            Name::from_ascii("example.com.").expect("name"),
+            RecordType::A,
+        );
+        assert!(
+            !patch_question(&mut wire, &question),
+            "only one question is patchable"
+        );
+
+        let mut single = encode(&answer(60)).expect("encode");
+        let mut wrong_class = dns_proto::Query::query(
+            Name::from_ascii("example.com.").expect("name"),
+            RecordType::A,
+        );
+        wrong_class.set_query_class(dns_proto::DNSClass::CH);
+        assert!(!patch_question(&mut single, &wrong_class));
+        single[12] = 0xc0;
+        assert!(!patch_question(&mut single, &question));
+    }
+
+    #[test]
+    fn prefetch_threshold_includes_stale_entries() {
+        let stale = CacheHitMeta {
+            remaining: Duration::from_secs(60),
+            original_ttl: Duration::from_secs(60),
+            stale: true,
+            has_edns: false,
+        };
+        assert!(MessageCache::should_prefetch_meta(&stale));
+        let fresh = CacheHitMeta {
+            remaining: Duration::from_secs(59),
+            stale: false,
+            ..stale
+        };
+        assert!(!MessageCache::should_prefetch_meta(&fresh));
+        let near_expiry = CacheHitMeta {
+            remaining: Duration::from_secs(2),
+            stale: false,
+            ..stale
+        };
+        assert!(MessageCache::should_prefetch_meta(&near_expiry));
+    }
+
+    #[test]
+    fn response_ttl_skips_opt_and_handles_empty_answers() {
+        let mut message = answer(10);
+        message.edns = Some(dns_proto::Edns::new());
+        assert_eq!(response_ttl(&message, 5, 60, 60), Duration::from_secs(10));
+
+        let empty = Message::new(1, MessageType::Response, OpCode::Query);
+        assert_eq!(response_ttl(&empty, 5, 60, 60), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn malformed_stale_wires_are_dropped() {
+        let name = Name::from_ascii("example.com.").expect("name");
+        let cache = MessageCache::with_stale_window(64 * 1024, Duration::from_secs(30));
+        cache.cache.insert(
+            MessageCache::key(&name, RecordType::A, false),
+            cached_wire(vec![0; 8], Instant::now() + Duration::from_secs(30)),
+        );
+
+        let mut out = Vec::new();
+        assert!(
+            cache
+                .get_stale_into(&name, RecordType::A, false, request(), 5, &mut out)
+                .is_none()
+        );
+        assert!(
+            cache
+                .cache
+                .get(&MessageCache::key(&name, RecordType::A, false))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn patch_question_requires_a_complete_terminated_name() {
+        let mut stored = Message::new(1, MessageType::Response, OpCode::Query);
+        stored.add_query(dns_proto::Query::query(
+            Name::from_ascii("example.com.").expect("name"),
+            RecordType::A,
+        ));
+        let wire = encode(&stored).expect("encode");
+        let question = dns_proto::Query::query(
+            Name::from_ascii("example.com.").expect("name"),
+            RecordType::A,
+        );
+
+        let mut no_label_length = wire[..12].to_vec();
+        assert!(!patch_question(&mut no_label_length, &question));
+
+        let mut partial_label = wire[..15].to_vec();
+        assert!(!patch_question(&mut partial_label, &question));
+
+        let mut missing_terminator = wire.clone();
+        missing_terminator[24] = 3;
+        assert!(!patch_question(&mut missing_terminator, &question));
+    }
+
+    #[test]
+    fn wire_scanners_check_answer_and_additional_sections() {
+        let mut short_question = vec![0; 13];
+        short_question[4] = 1;
+        assert!(!wire_has_opt(&short_question));
+        assert!(!age_wire(&mut short_question, 1, None));
+
+        let mut question_without_type = vec![0; 14];
+        question_without_type[4] = 1;
+        assert!(!age_wire(&mut question_without_type, 1, None));
+
+        let mut answer_without_name = vec![0; 12];
+        answer_without_name[6] = 1;
+        assert!(!wire_has_opt(&answer_without_name));
+
+        let mut answer_without_header = vec![0; 13];
+        answer_without_header[6] = 1;
+        assert!(!wire_has_opt(&answer_without_header));
+
+        let mut answer_without_rdata = vec![0; 23];
+        answer_without_rdata[6] = 1;
+        answer_without_rdata[21] = 0;
+        answer_without_rdata[22] = 5;
+        assert!(!wire_has_opt(&answer_without_rdata));
+
+        let mut additional = vec![0; 12];
+        additional[10] = 0;
+        additional[11] = 1;
+        additional.push(0);
+        additional.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 192, 0, 2, 1]);
+        assert!(!wire_has_opt(&additional));
+    }
+
+    #[test]
+    fn response_ttl_skips_opt_records_in_any_section() {
+        let name = Name::from_ascii("example.com.").expect("name");
+        let mut message = answer(10);
+        message.add_additional(Record::from_rdata(name, 1, RData::Update0(RecordType::OPT)));
+        assert_eq!(response_ttl(&message, 5, 60, 60), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn remove_and_clear_invalidate_entries() {
+        let cache = MessageCache::new(64 * 1024);
+        let name = Name::from_ascii("example.com.").expect("name");
+        cache.insert(
+            &name,
+            RecordType::A,
+            false,
+            &answer(60),
+            Duration::from_secs(60),
+        );
+        cache.insert(
+            &name,
+            RecordType::AAAA,
+            false,
+            &answer(60),
+            Duration::from_secs(60),
+        );
+        let has = |record_type| cache.get(&name, record_type, false, request()).is_some();
+        assert!(has(RecordType::A));
+        assert!(has(RecordType::AAAA));
+
+        cache.remove(&name, RecordType::A, false);
+        assert!(!has(RecordType::A));
+        assert!(has(RecordType::AAAA));
+        cache.clear();
+        assert!(!has(RecordType::AAAA));
     }
 }

@@ -143,11 +143,117 @@ pub(crate) fn start(
 
 #[cfg(test)]
 mod tests {
-    use dns_cache::{CacheStats, CoalesceStats};
-    use dns_control::{TransportCounts, UpstreamStats};
+    use std::fs;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
-    use super::{PipelineStats, snapshot};
-    use crate::pipeline::QueryStats;
+    use dns_cache::{CacheStats, CoalesceStats};
+    use dns_config::{Config, RemoteControlConfig};
+    use dns_control::{ControlError, ControlService, TransportCounts, UpstreamStats};
+    use dns_proto::{Message, RData, RecordType, ResponseCode};
+    use dns_testutil::query_bytes;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{PipelineStats, Service, VERSION, snapshot, start};
+    use crate::pipeline::{PipelineHandle, QueryStats, Transport};
+    use crate::reload::Reloader;
+
+    fn client() -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234)
+    }
+
+    fn pipeline() -> PipelineHandle {
+        let config = Config {
+            local_data: vec!["control.test. 60 IN A 192.0.2.1".to_owned()],
+            ..Config::default()
+        };
+        config.validate().expect("valid config");
+        PipelineHandle::new(Arc::new(config))
+    }
+
+    fn service(
+        pipeline: PipelineHandle,
+        reloader: Option<Reloader>,
+        shutdown: CancellationToken,
+    ) -> Service {
+        Service {
+            pipeline,
+            reloader,
+            shutdown,
+            started: Instant::now() - Duration::from_secs(3),
+        }
+    }
+
+    fn config_text(address: &str) -> String {
+        format!(
+            "local_data = [\"control.test. 60 IN A {address}\"]\n\
+             \n\
+             [server]\n\
+             interfaces = [\"127.0.0.1@5353\"]\n\
+             dnssec_validation = false\n"
+        )
+    }
+
+    async fn answer(pipeline: &PipelineHandle) -> Ipv4Addr {
+        let response = pipeline
+            .handle_with_cancel(
+                &query_bytes("control.test.", RecordType::A),
+                client(),
+                Transport::Udp,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("response");
+        let message = Message::from_vec(&response).expect("decode");
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        match &message.answers.first().expect("answer").data {
+            RData::A(address) => address.0,
+            other => panic!("unexpected record: {other:?}"),
+        }
+    }
+
+    /// Tempdirs inherit the process umask; force owner-only mode so the control
+    /// socket passes the parent-directory ownership checks.
+    fn secure_tempdir() -> TempDir {
+        let directory = tempfile::tempdir().expect("tempdir");
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+            .expect("secure tempdir");
+        directory
+    }
+
+    async fn exchange(path: &Path, request: &str) -> String {
+        tokio::time::timeout(Duration::from_secs(2), exchange_inner(path, request))
+            .await
+            .expect("control exchange timed out")
+    }
+
+    async fn exchange_inner(path: &Path, request: &str) -> String {
+        let mut stream = UnixStream::connect(path).await.expect("connect");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write request");
+        stream.shutdown().await.expect("shutdown write");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.expect("read");
+        response
+    }
+
+    async fn wait_for_removal(paths: &[PathBuf]) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while paths.iter().any(|path| path.exists()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("control sockets removed on shutdown");
+    }
 
     #[test]
     fn maps_pipeline_counters_without_losing_fields() {
@@ -216,5 +322,156 @@ mod tests {
         assert_eq!(mapped.upstreams_omitted, 25);
         assert_eq!(mapped.cache_hits, 1);
         assert_eq!(mapped.coalesce_abandoned, 8);
+    }
+
+    #[test]
+    fn status_reports_process_and_protocol_values() {
+        let service = service(pipeline(), None, CancellationToken::new());
+        let status = service.status();
+        assert_eq!(status.version, VERSION);
+        assert_eq!(status.pid, std::process::id());
+        assert_eq!(status.protocol, dns_control::PROTOCOL_VERSION);
+        assert!(status.uptime_secs >= 3);
+    }
+
+    #[tokio::test]
+    async fn stats_and_prometheus_reflect_a_query() {
+        let pipeline = pipeline();
+        let service = service(pipeline.clone(), None, CancellationToken::new());
+        pipeline
+            .handle_with_cancel(
+                &query_bytes("control.test.", RecordType::A),
+                client(),
+                Transport::Https,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("response");
+
+        let stats = service.stats();
+        assert_eq!(stats.queries_total, 1);
+        assert_eq!(stats.queries_by_transport.https, 1);
+        assert_eq!(stats.responses_total, 1);
+        assert_eq!(
+            stats.responses_by_rcode[usize::from(ResponseCode::NoError.low())],
+            1
+        );
+        let text = service.prometheus();
+        assert!(text.contains("dns_rs_queries_total 1"), "{text}");
+        assert!(
+            text.contains("dns_rs_queries_by_transport_total{transport=\"https\"} 1"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_without_a_reloader_is_disabled() {
+        let service = service(pipeline(), None, CancellationToken::new());
+        let error = service.reload().await.expect_err("reload disabled");
+        assert!(error.contains("reload is disabled"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn reload_with_a_reloader_installs_the_new_configuration() {
+        let directory = secure_tempdir();
+        let path = directory.path().join("dns-rs.toml");
+        fs::write(&path, config_text("192.0.2.1")).expect("write config");
+        let loaded = dns_config::load(&path).expect("load config");
+        let pipeline = PipelineHandle::new(Arc::new(loaded.config));
+        let reloader = Reloader::new(path.clone(), pipeline.clone(), None);
+        let service = service(pipeline.clone(), Some(reloader), CancellationToken::new());
+
+        fs::write(&path, config_text("192.0.2.2")).expect("rewrite config");
+        service.reload().await.expect("reload");
+
+        assert_eq!(answer(&pipeline).await, Ipv4Addr::new(192, 0, 2, 2));
+    }
+
+    #[tokio::test]
+    async fn reload_reports_a_config_error_and_keeps_the_pipeline() {
+        let directory = secure_tempdir();
+        let path = directory.path().join("dns-rs.toml");
+        fs::write(&path, config_text("192.0.2.1")).expect("write config");
+        let loaded = dns_config::load(&path).expect("load config");
+        let pipeline = PipelineHandle::new(Arc::new(loaded.config));
+        let reloader = Reloader::new(path.clone(), pipeline.clone(), None);
+        let service = service(pipeline.clone(), Some(reloader), CancellationToken::new());
+
+        fs::write(&path, "[server\n").expect("write broken config");
+        let error = service.reload().await.expect_err("invalid config");
+        assert!(error.contains("failed to parse"), "{error}");
+        assert_eq!(answer(&pipeline).await, Ipv4Addr::new(192, 0, 2, 1));
+    }
+
+    #[test]
+    fn stop_cancels_the_shutdown_token() {
+        let shutdown = CancellationToken::new();
+        let service = service(pipeline(), None, shutdown.clone());
+        service.stop();
+        assert!(shutdown.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn start_binds_configured_paths_and_removes_them_on_shutdown() {
+        let directory = secure_tempdir();
+        let first = directory.path().join("first.sock");
+        let second = directory.path().join("second.sock");
+        let config = RemoteControlConfig {
+            enabled: true,
+            interfaces: vec![first.clone(), second.clone()],
+            ..RemoteControlConfig::default()
+        };
+        let shutdown = CancellationToken::new();
+
+        let paths = start(&config, pipeline(), None, shutdown.clone()).expect("start");
+
+        assert_eq!(paths, config.interfaces);
+        assert!(first.exists() && second.exists());
+        let status = exchange(&first, "{\"command\":\"status\"}\n").await;
+        assert!(status.contains("\"result\":\"status\""), "{status}");
+        assert!(
+            status.contains(&format!("\"version\":\"{VERSION}\"")),
+            "{status}"
+        );
+        assert!(
+            status.contains(&format!("\"pid\":{}", std::process::id())),
+            "{status}"
+        );
+        let stats = exchange(&second, "{\"command\":\"stats\"}\n").await;
+        assert!(stats.contains("\"queries_total\":0"), "{stats}");
+
+        shutdown.cancel();
+        wait_for_removal(&[first, second]).await;
+    }
+
+    #[tokio::test]
+    async fn start_rejects_a_bad_path_without_binding_earlier_paths() {
+        let directory = secure_tempdir();
+        let good = directory.path().join("good.sock");
+        let config = RemoteControlConfig {
+            enabled: true,
+            interfaces: vec![good.clone(), PathBuf::from("relative.sock")],
+            ..RemoteControlConfig::default()
+        };
+
+        let error =
+            start(&config, pipeline(), None, CancellationToken::new()).expect_err("relative path");
+
+        assert!(matches!(error, ControlError::RelativePath(_)), "{error:?}");
+        assert!(
+            !good.exists(),
+            "a failed start must not leave a socket behind"
+        );
+
+        let parent_file = directory.path().join("not-a-directory");
+        fs::write(&parent_file, b"file").expect("write file");
+        let config = RemoteControlConfig {
+            enabled: true,
+            interfaces: vec![parent_file.join("dns-rs.sock")],
+            ..RemoteControlConfig::default()
+        };
+        let error =
+            start(&config, pipeline(), None, CancellationToken::new()).expect_err("bad parent");
+        assert!(matches!(error, ControlError::NotDirectory(_)), "{error:?}");
     }
 }

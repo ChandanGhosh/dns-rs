@@ -160,9 +160,10 @@ fn restart_required(previous: &Config, next: &Config) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::path::PathBuf;
     use std::sync::Arc;
 
-    use dns_config::{Config, ServerConfig};
+    use dns_config::Config;
     use dns_proto::{Message, RData, RecordType, ResponseCode};
     use dns_testutil::query_bytes;
     use tempfile::tempdir;
@@ -170,6 +171,8 @@ mod tests {
 
     use super::{Reloader, restart_required};
     use crate::pipeline::{PipelineHandle, Transport};
+
+    type RestartOnlyChange = fn(&mut Config);
 
     fn client() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234)
@@ -263,8 +266,61 @@ mod tests {
         assert_eq!(answer(&pipeline).await, Ipv4Addr::new(192, 0, 2, 2));
     }
 
+    #[tokio::test]
+    async fn reload_with_warnings_succeeds() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("dns-rs.toml");
+        std::fs::write(&path, config_text("192.0.2.1")).expect("write config");
+
+        let loaded = dns_config::load(&path).expect("load config");
+        let pipeline = PipelineHandle::new(Arc::new(loaded.config));
+        let reloader = Reloader::new(path.clone(), pipeline.clone(), None);
+
+        let warned = format!("{}use_syslog = true\n", config_text("192.0.2.2"));
+        std::fs::write(&path, &warned).expect("rewrite config");
+        let loaded = dns_config::load(&path).expect("load warned config");
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.message.contains("use-syslog")),
+            "expected a warning: {:?}",
+            loaded.warnings
+        );
+
+        reloader.reload().await.expect("reload with warnings");
+        assert_eq!(answer(&pipeline).await, Ipv4Addr::new(192, 0, 2, 2));
+    }
+
+    #[tokio::test]
+    async fn restart_only_changes_still_reload() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("dns-rs.toml");
+        std::fs::write(&path, config_text("192.0.2.1")).expect("write config");
+
+        let loaded = dns_config::load(&path).expect("load config");
+        let pipeline = PipelineHandle::new(Arc::new(loaded.config));
+        let reloader = Reloader::new(path.clone(), pipeline.clone(), None);
+
+        let updated = config_text("192.0.2.2").replace("127.0.0.1@5353", "127.0.0.1@5354");
+        std::fs::write(&path, updated).expect("rewrite config");
+        reloader
+            .reload()
+            .await
+            .expect("reload with restart-only change");
+
+        assert_eq!(answer(&pipeline).await, Ipv4Addr::new(192, 0, 2, 2));
+        assert_eq!(
+            pipeline.config().server.interfaces,
+            vec![dns_config::ListenAddress::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                Some(5354)
+            )]
+        );
+    }
+
     #[test]
-    fn restart_only_settings_are_reported() {
+    fn restart_only_settings_are_all_reported() {
         let base = Config::default();
 
         let mut reloadable = base.clone();
@@ -275,30 +331,59 @@ mod tests {
         verbosity.server.verbosity = 4;
         assert!(restart_required(&base, &verbosity).is_empty());
 
-        let mut listener = base.clone();
-        listener.server.interfaces = vec![dns_config::ListenAddress::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            Some(5353),
-        )];
-        assert_eq!(
-            restart_required(&base, &listener),
-            vec!["server.interfaces"]
-        );
+        let changes: &[(&str, RestartOnlyChange)] = &[
+            ("server.interfaces", |config| {
+                config.server.interfaces = vec![dns_config::ListenAddress::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    Some(5353),
+                )];
+            }),
+            ("server.port", |config| config.server.port = 5354),
+            ("server.do-ip4", |config| config.server.do_ip4 = false),
+            ("server.do-ip6", |config| config.server.do_ip6 = false),
+            ("server.do-udp", |config| config.server.do_udp = false),
+            ("server.do-tcp", |config| config.server.do_tcp = false),
+            ("server.num-threads", |config| {
+                config.server.num_threads = dns_config::ThreadCount::Fixed(4);
+            }),
+            ("server.incoming-num-tcp", |config| {
+                config.server.incoming_num_tcp = 11;
+            }),
+            ("server.tls-service-key", |config| {
+                config.server.tls_service_key = Some(PathBuf::from("key.pem"));
+            }),
+            ("server.tls-service-pem", |config| {
+                config.server.tls_service_pem = Some(PathBuf::from("cert.pem"));
+            }),
+            ("server.tls-port", |config| config.server.tls_port = 854),
+            ("server.https-port", |config| config.server.https_port = 444),
+            ("server.http-endpoint", |config| {
+                config.server.http_endpoint = "/dns".to_owned();
+            }),
+            ("server.udp-recv-buffer-size", |config| {
+                config.server.udp_recv_buffer_size += 1;
+            }),
+            ("server.udp-send-buffer-size", |config| {
+                config.server.udp_send_buffer_size = 1;
+            }),
+            ("server.tcp-recv-buffer-size", |config| {
+                config.server.tcp_recv_buffer_size = 1;
+            }),
+            ("server.tcp-send-buffer-size", |config| {
+                config.server.tcp_send_buffer_size = 1;
+            }),
+            ("server.tcp-user-timeout", |config| {
+                config.server.tcp_user_timeout_ms = 1;
+            }),
+            ("remote-control", |config| {
+                config.remote_control.enabled = true
+            }),
+        ];
 
-        let mut control = base.clone();
-        control.remote_control.enabled = true;
-        assert_eq!(restart_required(&base, &control), vec!["remote-control"]);
-
-        let threads = Config {
-            server: ServerConfig {
-                num_threads: dns_config::ThreadCount::Fixed(4),
-                ..ServerConfig::default()
-            },
-            ..Config::default()
-        };
-        assert_eq!(
-            restart_required(&base, &threads),
-            vec!["server.num-threads"]
-        );
+        for (expected, change) in changes {
+            let mut candidate = base.clone();
+            change(&mut candidate);
+            assert_eq!(restart_required(&base, &candidate), vec![*expected]);
+        }
     }
 }

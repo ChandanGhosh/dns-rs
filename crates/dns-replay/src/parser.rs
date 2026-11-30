@@ -719,8 +719,10 @@ impl ExprParser<'_> {
 mod tests {
     use dns_proto::ResponseCode;
 
-    use super::{evaluate, parse, parse_rcode};
-    use crate::model::{Step, StepKind};
+    use super::{
+        Flag, Parser, evaluate, parse, parse_flag, parse_rcode, preprocess, set_flag, tokenize,
+    };
+    use crate::model::{EntryFlags, Step, StepKind};
 
     const SAMPLE: &str = r#"
         ; config options
@@ -813,5 +815,348 @@ mod tests {
         assert_eq!(evaluate("(time + 3) * 2", &variables), Some(20));
         assert_eq!(evaluate("${range 1 2 3}", &variables), None);
         assert_eq!(parse_rcode("NOTIMPL"), Some(ResponseCode::NotImp));
+    }
+
+    #[test]
+    fn parses_configuration_directives() {
+        let text = r#"
+            server:
+                interface: 0.0.0.0@${timeout}
+            COMMANDLINE -v 5
+            AUTOTRUST_FILE /tmp/auto
+            trust-anchor
+            AUTOTRUST_END
+            TEMPFILE_CONTENTS /tmp/one
+            first line
+            second line
+            TEMPFILE_END
+            CONFIG_END
+            SCENARIO_BEGIN config
+            SCENARIO_END
+        "#;
+        let file = parse("config.rpl", text).expect("parse");
+        assert_eq!(file.config.commandline, vec!["-v", "5"]);
+        assert_eq!(
+            file.config.lines,
+            vec![
+                "server:",
+                "interface: 0.0.0.0@10",
+                "COMMANDLINE -v 5",
+                "AUTOTRUST_FILE /tmp/auto",
+                "TEMPFILE_CONTENTS /tmp/one",
+            ]
+        );
+        assert_eq!(file.config.autotrust, vec!["trust-anchor"]);
+        assert_eq!(
+            file.config.tempfiles.get("/tmp/one").map(String::as_str),
+            Some("first line\nsecond line")
+        );
+    }
+
+    #[test]
+    fn parses_every_step_kind() {
+        let text = r#"
+            SCENARIO_BEGIN kinds
+            STEP 1 REPLY ADDRESS 192.0.2.1
+            ENTRY_BEGIN
+            SECTION QUESTION
+            example. IN A
+            ENTRY_END
+            STEP 2 TIMEOUT
+            STEP 3 TRAFFIC
+            STEP 4 INFRA_RTT
+            STEP 5 FLUSH_MESSAGE
+            STEP 6 EXPIRE_MESSAGE
+            STEP 7 ERROR
+            STEP 8 TIME_PASSES ELAPSE ${time * 2}
+            STEP 9 CHECK_AUTOTRUST /tmp/auto
+            STEP 10 CHECK_TEMPFILE /tmp/one
+            STEP 11 CHECK_OTHER
+            STEP 12 QUERY
+            FILE_BEGIN
+            ignored
+            FILE_END
+            SCENARIO_END
+        "#;
+        let file = parse("kinds.rpl", text).expect("parse");
+        let steps = &file.scenarios[0].steps;
+        assert_eq!(steps.len(), 12);
+        assert_eq!(steps[0].kind, StepKind::Reply);
+        assert_eq!(
+            steps[0].address,
+            Some("192.0.2.1".parse().expect("address"))
+        );
+        assert!(steps[0].entry.is_some());
+        assert_eq!(steps[1].kind, StepKind::Timeout);
+        assert_eq!(steps[2].kind, StepKind::Traffic);
+        assert_eq!(steps[3].kind, StepKind::InfraRtt);
+        assert_eq!(steps[4].kind, StepKind::FlushMessage);
+        assert_eq!(steps[5].kind, StepKind::ExpireMessage);
+        assert_eq!(steps[6].kind, StepKind::Error);
+        assert_eq!(steps[7].kind, StepKind::TimePasses(16));
+        assert_eq!(steps[8].file.as_deref(), Some("/tmp/auto"));
+        assert_eq!(steps[9].file.as_deref(), Some("/tmp/one"));
+        assert_eq!(
+            steps[10].kind,
+            StepKind::Unsupported("CHECK_OTHER".to_owned())
+        );
+        assert_eq!(steps[10].kind.name(), "CHECK_OTHER");
+        assert!(!steps[10].kind.is_supported());
+        assert_eq!(steps[11].kind, StepKind::Query);
+    }
+
+    #[test]
+    fn parses_multiple_replies_and_sections() {
+        let text = r#"
+            SCENARIO_BEGIN extra packets
+            RANGE_BEGIN 0 10
+            ADDRESS 192.0.2.53
+            ENTRY_BEGIN
+            MATCH all
+            ADJUST copy_id
+            REPLY QR NOERROR
+            SECTION QUESTION
+            example. IN A
+            SECTION ANSWER
+            example. IN A 192.0.2.1
+            EXTRA_PACKET
+            REPLY TC SERVFAIL
+            SECTION ANSWER
+            example. IN AAAA 2001:db8::1
+            ENTRY_END
+            RANGE_END
+            SCENARIO_END
+        "#;
+        let file = parse("extra.rpl", text).expect("parse");
+        let entry = &file.scenarios[0].ranges[0].entries[0];
+        assert_eq!(entry.replies.len(), 2);
+        assert_eq!(entry.matches, vec!["all"]);
+        assert_eq!(entry.adjusts, vec!["copy_id"]);
+        assert_eq!(entry.replies[0].answer[0].ttl, Some(3600));
+        assert_eq!(entry.replies[1].answer[0].owner, "example.");
+        assert_eq!(entry.replies[1].rcode, ResponseCode::ServFail);
+        assert!(entry.replies[1].flags.tc);
+    }
+
+    #[test]
+    fn maps_all_reply_tokens() {
+        let parser = super::Parser {
+            source: "reply.rpl",
+            lines: Vec::new(),
+            index: 0,
+            variables: std::collections::HashMap::new(),
+        };
+        let tokens = [
+            "NOERROR",
+            "FORMERR",
+            "SERVFAIL",
+            "NXDOMAIN",
+            "NOTIMPL",
+            "REFUSED",
+            "YXDOMAIN",
+            "YXRRSET",
+            "NXRRSET",
+            "NOTAUTH",
+            "NOTZONE",
+            "BADVERSION",
+            "STATUS",
+            "QR",
+            "AA",
+            "TC",
+            "RD",
+            "RA",
+            "AD",
+            "CD",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let reply = parser.parse_reply(&tokens, 1).expect("reply");
+        assert_eq!(reply.rcode, ResponseCode::from_low(11));
+        assert_eq!(reply.op_code, "STATUS");
+        assert_eq!(
+            reply.flags,
+            EntryFlags {
+                qr: true,
+                aa: true,
+                tc: true,
+                rd: true,
+                ra: true,
+                ad: true,
+                cd: true,
+            }
+        );
+        let error = parser
+            .parse_reply(&["BOGUS".to_owned()], 2)
+            .expect_err("unknown token");
+        assert!(error.message.contains("unknown REPLY token"));
+    }
+
+    #[test]
+    fn maps_every_response_code() {
+        for (token, code) in [
+            ("NOERROR", 0),
+            ("FORMERR", 1),
+            ("SERVFAIL", 2),
+            ("NXDOMAIN", 3),
+            ("NOTIMP", 4),
+            ("NOTIMPL", 4),
+            ("REFUSED", 5),
+            ("YXDOMAIN", 6),
+            ("YXRRSET", 7),
+            ("NXRRSET", 8),
+            ("NOTAUTH", 9),
+            ("NOTZONE", 10),
+            ("BADVERS", 11),
+            ("BADVERSION", 11),
+        ] {
+            assert_eq!(
+                parse_rcode(token),
+                Some(ResponseCode::from_low(code)),
+                "{token}"
+            );
+        }
+        assert_eq!(parse_rcode("UNKNOWN"), None);
+    }
+
+    #[test]
+    fn maps_every_header_flag() {
+        let mut flags = EntryFlags::default();
+        for token in ["QR", "AA", "TC", "RD", "RA", "AD", "CD"] {
+            let flag = parse_flag(token).expect("flag");
+            set_flag(&mut flags, flag);
+        }
+        assert_eq!(
+            flags,
+            EntryFlags {
+                qr: true,
+                aa: true,
+                tc: true,
+                rd: true,
+                ra: true,
+                ad: true,
+                cd: true,
+            }
+        );
+        assert!(parse_flag("UNKNOWN").is_none());
+        let _ = Flag::Qr;
+    }
+
+    #[test]
+    fn entries_without_replies_get_a_default_reply() {
+        let text = "SCENARIO_BEGIN defaults\nRANGE_BEGIN 0 10\nADDRESS 192.0.2.53\n\
+                    ENTRY_BEGIN\nMATCH all\nENTRY_END\nRANGE_END\nSCENARIO_END\n";
+        let file = parse("defaults.rpl", text).expect("parse");
+        let entry = &file.scenarios[0].ranges[0].entries[0];
+
+        assert_eq!(entry.replies.len(), 1);
+        assert_eq!(entry.matches, vec!["all"]);
+    }
+
+    #[test]
+    fn rejects_malformed_replay_blocks() {
+        let scenario =
+            |body: &str| format!("SCENARIO_BEGIN error\nSTEP 1 QUERY\n{body}\nSCENARIO_END\n");
+        let mut cases: Vec<(String, &str)> = [
+            ("", "empty replay file"),
+            ("CONFIG_END\n", "no scenarios"),
+            ("SCENARIO_BEGIN broken\n", "SCENARIO_END"),
+            ("SCENARIO_BEGIN error\nRANGE_BEGIN 0 1\n", "RANGE_END"),
+            (
+                "SCENARIO_BEGIN error\nSTEP 1 QUERY\nENTRY_BEGIN\nMATCH all\n",
+                "ENTRY_END",
+            ),
+            ("AUTOTRUST_FILE /tmp/a\n", "AUTOTRUST_END"),
+            ("TEMPFILE_CONTENTS /tmp/a\n", "TEMPFILE_END"),
+        ]
+        .into_iter()
+        .map(|(text, message)| (text.to_owned(), message))
+        .collect();
+        for (body, message) in [
+            ("BOGUS\n", "unexpected scenario directive"),
+            ("RANGE_BEGIN 0 1\n", "unexpected range directive"),
+            ("RANGE_BEGIN 0\n", "missing argument 1"),
+            ("RANGE_BEGIN zero 1\n", "invalid number"),
+            ("RANGE_BEGIN 0 1\nADDRESS nope\n", "invalid IP address"),
+            ("RANGE_BEGIN 0 1\nBOGUS\n", "unexpected range directive"),
+            ("ENTRY_BEGIN\nMATCH all\n", "record outside a section"),
+            ("ENTRY_BEGIN\nSECTION\n", "SECTION has no name"),
+            ("ENTRY_BEGIN\nSECTION BOGUS\n", "unknown section"),
+            (
+                "ENTRY_BEGIN\nexample. IN A\nENTRY_END\n",
+                "record outside a section",
+            ),
+            (
+                "ENTRY_BEGIN\nSECTION ANSWER\nexample. IN\n",
+                "short record line",
+            ),
+            (
+                "ENTRY_BEGIN\nSECTION ANSWER\nexample. 60 IN\n",
+                "short record line",
+            ),
+            ("ENTRY_BEGIN\nREPLY BOGUS\n", "unknown REPLY token"),
+            (
+                "STEP 1 TIME_PASSES ELAPSE ${bogus}\n",
+                "invalid TIME_PASSES value",
+            ),
+            ("FILE_BEGIN\n", "FILE_END"),
+        ] {
+            cases.push((scenario(body), message));
+        }
+        for (text, message) in cases {
+            let error = parse("broken.rpl", &text).expect_err(message);
+            assert!(
+                error.message.contains(message),
+                "{message}: got {:?}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn evaluates_integer_expressions() {
+        let variables = [("time".to_owned(), 7)].into_iter().collect();
+        assert_eq!(evaluate("1 + 2 * 3", &variables), Some(7));
+        assert_eq!(evaluate("10 / 3", &variables), Some(3));
+        assert_eq!(evaluate("time - 2", &variables), Some(5));
+        assert_eq!(evaluate("10 / 0", &variables), None);
+        assert_eq!(evaluate("1 - 2", &variables), None);
+        assert_eq!(evaluate("(1 + 2", &variables), None);
+        assert_eq!(evaluate("1 +", &variables), None);
+        assert_eq!(evaluate("1 @ 2", &variables), None);
+        assert_eq!(evaluate("1 2", &variables), None);
+        assert_eq!(evaluate("missing", &variables), None);
+        assert_eq!(evaluate("18446744073709551615 + 1", &variables), None);
+
+        let underscore_variables = [("_local".to_owned(), 6), ("my_time".to_owned(), 4)]
+            .into_iter()
+            .collect();
+        assert_eq!(evaluate("_local", &underscore_variables), Some(6));
+        assert_eq!(evaluate("my_time + 1", &underscore_variables), Some(5));
+    }
+
+    #[test]
+    fn expands_defined_and_undefined_variables() {
+        let parser = Parser {
+            source: "expand.rpl",
+            lines: Vec::new(),
+            index: 0,
+            variables: [("timeout".to_owned(), 10_u64)].into_iter().collect(),
+        };
+        assert_eq!(parser.expand("${timeout}"), "10");
+        assert_eq!(parser.expand("$timeout"), "10");
+        assert_eq!(parser.expand("$timeout:x"), "10:x");
+        assert_eq!(parser.expand("$missing"), "$missing");
+        assert_eq!(parser.expand("a${missing}b"), "a${missing}b");
+    }
+
+    #[test]
+    fn tokenizes_quotes_comments_and_line_numbers() {
+        assert_eq!(tokenize("  \"a b\"  c ; ignored d"), vec!["\"a b\"", "c"]);
+        assert_eq!(tokenize("\"a;b\" c"), vec!["\"a;b\"", "c"]);
+        let lines = preprocess("src", "\n; comment\nSTEP 1 QUERY\n").expect("lines");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].number, 3);
+        assert_eq!(lines[0].tokens, vec!["STEP", "1", "QUERY"]);
+        assert!(preprocess("src", "\n\n").is_err());
     }
 }

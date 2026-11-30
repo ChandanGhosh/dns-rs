@@ -71,3 +71,145 @@ pub fn load(server: &ServerConfig) -> Result<Option<TlsMaterial>, ServerError> {
         doh: TlsAcceptor::from(Arc::new(doh)),
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use dns_config::ServerConfig;
+    use rcgen::generate_simple_self_signed;
+    use tempfile::{TempDir, tempdir};
+
+    use super::load;
+    use crate::ServerError;
+
+    fn config(cert: Option<&Path>, key: Option<&Path>) -> ServerConfig {
+        ServerConfig {
+            tls_service_pem: cert.map(Path::to_path_buf),
+            tls_service_key: key.map(Path::to_path_buf),
+            ..ServerConfig::default()
+        }
+    }
+
+    fn write_material(directory: &TempDir, stem: &str) -> (PathBuf, PathBuf) {
+        let certified =
+            generate_simple_self_signed(vec!["localhost".to_owned()]).expect("self-signed cert");
+        let cert_path = directory.path().join(format!("{stem}.pem"));
+        let key_path = directory.path().join(format!("{stem}.key"));
+        fs::write(&cert_path, certified.cert.pem()).expect("write certificate");
+        fs::write(&key_path, certified.key_pair.serialize_pem()).expect("write key");
+        (cert_path, key_path)
+    }
+
+    fn tls_error(config: &ServerConfig) -> String {
+        match load(config) {
+            Err(ServerError::Tls(message)) => message,
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(_) => panic!("expected a TLS error"),
+        }
+    }
+
+    #[test]
+    fn no_tls_paths_disables_tls() {
+        assert!(load(&ServerConfig::default()).expect("load").is_none());
+        assert!(
+            load(&config(Some(Path::new("cert.pem")), None))
+                .expect("load")
+                .is_none()
+        );
+        assert!(
+            load(&config(None, Some(Path::new("key.pem"))))
+                .expect("load")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn valid_material_builds_both_acceptors() {
+        let directory = tempdir().expect("tempdir");
+        let (cert, key) = write_material(&directory, "valid");
+        assert!(
+            load(&config(Some(&cert), Some(&key)))
+                .expect("load")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_missing_certificate_is_reported() {
+        let directory = tempdir().expect("tempdir");
+        let (_, key) = write_material(&directory, "valid");
+        let missing = directory.path().join("absent.pem");
+        let error = tls_error(&config(Some(&missing), Some(&key)));
+        assert!(error.contains("absent.pem"), "{error}");
+    }
+
+    #[test]
+    fn an_empty_certificate_is_rejected() {
+        let directory = tempdir().expect("tempdir");
+        let (_, key) = write_material(&directory, "valid");
+        let empty = directory.path().join("empty.pem");
+        fs::write(&empty, b"").expect("write empty certificate");
+        let error = tls_error(&config(Some(&empty), Some(&key)));
+        assert!(error.contains("contains no certificates"), "{error}");
+    }
+
+    #[test]
+    fn a_malformed_certificate_is_rejected() {
+        let directory = tempdir().expect("tempdir");
+        let (_, key) = write_material(&directory, "valid");
+        let broken = directory.path().join("broken.pem");
+        fs::write(
+            &broken,
+            b"-----BEGIN CERTIFICATE-----\nnot-base64!\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write malformed certificate");
+        let error = tls_error(&config(Some(&broken), Some(&key)));
+        assert!(error.contains("broken.pem"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_key_is_reported() {
+        let directory = tempdir().expect("tempdir");
+        let (cert, _) = write_material(&directory, "valid");
+        let missing = directory.path().join("absent.key");
+        let error = tls_error(&config(Some(&cert), Some(&missing)));
+        assert!(error.contains("absent.key"), "{error}");
+    }
+
+    #[test]
+    fn an_empty_key_is_rejected() {
+        let directory = tempdir().expect("tempdir");
+        let (cert, _) = write_material(&directory, "valid");
+        let empty = directory.path().join("empty.key");
+        fs::write(&empty, b"").expect("write empty key");
+        let error = tls_error(&config(Some(&cert), Some(&empty)));
+        assert!(error.contains("contains no private key"), "{error}");
+    }
+
+    #[test]
+    fn a_malformed_key_is_rejected() {
+        let directory = tempdir().expect("tempdir");
+        let (cert, _) = write_material(&directory, "valid");
+        let broken = directory.path().join("broken.key");
+        fs::write(
+            &broken,
+            b"-----BEGIN PRIVATE KEY-----\nnot-base64!\n-----END PRIVATE KEY-----\n",
+        )
+        .expect("write malformed key");
+        let error = tls_error(&config(Some(&cert), Some(&broken)));
+        assert!(error.contains("broken.key"), "{error}");
+    }
+
+    #[test]
+    fn a_mismatched_certificate_and_key_are_rejected() {
+        let directory = tempdir().expect("tempdir");
+        let (cert, _) = write_material(&directory, "first");
+        let (_, other_key) = write_material(&directory, "second");
+        let error = tls_error(&config(Some(&cert), Some(&other_key)));
+        assert!(!error.is_empty());
+        assert!(!error.contains("first.pem"), "{error}");
+        assert!(!error.contains("second.key"), "{error}");
+    }
+}

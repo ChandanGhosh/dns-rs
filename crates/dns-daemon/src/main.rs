@@ -147,16 +147,26 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    let result = match cli.command {
+    match dispatch(&cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn dispatch(cli: &Cli) -> Result<()> {
+    match &cli.command {
         Command::Checkconf => checkconf(&cli.config),
         Command::Control { command, socket } => control::run(
             &cli.config,
             &control::Options {
                 socket: socket.as_deref(),
-                command: command.into(),
+                command: (*command).into(),
             },
         ),
-        Command::Run => run(&cli),
+        Command::Run => run(cli),
         Command::Healthcheck {
             address,
             port,
@@ -166,21 +176,13 @@ fn main() -> ExitCode {
         } => healthcheck::run(
             &cli.config,
             &healthcheck::Options {
-                address,
-                port,
-                name: &name,
-                timeout: Duration::from_millis(timeout),
-                tcp,
+                address: *address,
+                port: *port,
+                name,
+                timeout: Duration::from_millis(*timeout),
+                tcp: *tcp,
             },
         ),
-    };
-
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("error: {error:#}");
-            ExitCode::FAILURE
-        }
     }
 }
 
@@ -386,7 +388,219 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::default_filter;
+    use std::fs;
+    use std::net::UdpSocket;
+    use std::path::PathBuf;
+
+    use clap::Parser;
+    use dns_control::ControlCommand;
+    use tempfile::tempdir;
+    use tracing_subscriber::{EnvFilter, reload};
+
+    use super::{
+        Cli, Command, ControlCommandArg, LogController, checkconf, default_filter, dispatch,
+        init_tracing, load,
+    };
+
+    fn write_config(directory: &std::path::Path) -> PathBuf {
+        let path = directory.join("dns-rs.conf");
+        fs::write(
+            &path,
+            "server:\n    interface: 127.0.0.1@5353\n    do-daemonize: yes\n\
+             remote-control:\n    control-enable: yes\n    control-interface: /tmp/dns-rs.sock\n",
+        )
+        .expect("write config");
+        path
+    }
+
+    #[test]
+    fn cli_parses_defaults_and_every_subcommand() {
+        let cli = Cli::try_parse_from(["dns-rs", "checkconf"]).expect("parse checkconf");
+        assert_eq!(cli.config, PathBuf::from("dns-rs.conf"));
+        assert_eq!(cli.verbose, 0);
+        assert!(matches!(cli.command, Command::Checkconf));
+
+        let cli = Cli::try_parse_from([
+            "dns-rs",
+            "-c",
+            "/tmp/dns-rs.toml",
+            "-vv",
+            "control",
+            "stats-prometheus",
+            "--socket",
+            "/tmp/control.sock",
+        ])
+        .expect("parse control");
+        assert_eq!(cli.config, PathBuf::from("/tmp/dns-rs.toml"));
+        assert_eq!(cli.verbose, 2);
+        match cli.command {
+            Command::Control { command, socket } => {
+                assert_eq!(
+                    ControlCommand::from(command),
+                    ControlCommand::StatsPrometheus
+                );
+                assert_eq!(socket, Some(PathBuf::from("/tmp/control.sock")));
+            }
+            _ => panic!("expected the control subcommand"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "dns-rs",
+            "healthcheck",
+            "--address",
+            "127.0.0.1",
+            "--port",
+            "5353",
+            "--name",
+            "example.com",
+            "--timeout",
+            "250",
+            "--tcp",
+        ])
+        .expect("parse healthcheck");
+        match cli.command {
+            Command::Healthcheck {
+                address,
+                port,
+                name,
+                timeout,
+                tcp,
+            } => {
+                assert_eq!(address, Some("127.0.0.1".parse().expect("address")));
+                assert_eq!(port, Some(5353));
+                assert_eq!(name, "example.com");
+                assert_eq!(timeout, 250);
+                assert!(tcp);
+            }
+            _ => panic!("expected the healthcheck subcommand"),
+        }
+
+        let cli = Cli::try_parse_from(["dns-rs", "run"]).expect("parse run");
+        assert!(matches!(cli.command, Command::Run));
+        assert!(Cli::try_parse_from(["dns-rs"]).is_err());
+        assert!(Cli::try_parse_from(["dns-rs", "control", "no-such-command"]).is_err());
+    }
+
+    #[test]
+    fn control_arguments_map_to_protocol_commands() {
+        let cases = [
+            (ControlCommandArg::Status, ControlCommand::Status),
+            (ControlCommandArg::Stats, ControlCommand::Stats),
+            (
+                ControlCommandArg::StatsPrometheus,
+                ControlCommand::StatsPrometheus,
+            ),
+            (ControlCommandArg::Reload, ControlCommand::Reload),
+            (ControlCommandArg::Stop, ControlCommand::Stop),
+        ];
+        for (argument, expected) in cases {
+            assert_eq!(ControlCommand::from(argument), expected);
+        }
+    }
+
+    #[test]
+    fn checkconf_reports_interfaces_control_and_warnings() {
+        let directory = tempdir().expect("tempdir");
+        let path = write_config(directory.path());
+        checkconf(&path).expect("configuration is valid");
+        assert!(
+            load(&path)
+                .expect("loaded config")
+                .warnings
+                .iter()
+                .any(|warning| warning.message.contains("do-daemonize"))
+        );
+
+        let missing = directory.path().join("missing.conf");
+        let error = load(&missing).expect_err("missing configuration");
+        assert!(error.to_string().contains("failed to load configuration"));
+    }
+
+    #[test]
+    fn dispatch_routes_commands_without_starting_the_server() {
+        let directory = tempdir().expect("tempdir");
+        let config = write_config(directory.path()).display().to_string();
+
+        let cli = Cli::try_parse_from(["dns-rs", "-c", config.as_str(), "checkconf"])
+            .expect("parse checkconf");
+        dispatch(&cli).expect("checkconf succeeds");
+
+        let missing_socket = directory.path().join("missing.sock").display().to_string();
+        let cli = Cli::try_parse_from([
+            "dns-rs",
+            "-c",
+            config.as_str(),
+            "control",
+            "status",
+            "--socket",
+            missing_socket.as_str(),
+        ])
+        .expect("parse control");
+        assert!(dispatch(&cli).is_err(), "missing control socket must fail");
+
+        let closed = UdpSocket::bind("127.0.0.1:0").expect("reserve a port");
+        let port = closed
+            .local_addr()
+            .expect("local address")
+            .port()
+            .to_string();
+        drop(closed);
+        let cli = Cli::try_parse_from([
+            "dns-rs",
+            "-c",
+            config.as_str(),
+            "healthcheck",
+            "--address",
+            "127.0.0.1",
+            "--port",
+            port.as_str(),
+            "--timeout",
+            "50",
+        ])
+        .expect("parse healthcheck");
+        assert!(dispatch(&cli).is_err(), "closed probe port must fail");
+    }
+
+    #[test]
+    fn checkconf_omits_disabled_control_and_absent_warnings() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("dns-rs.toml");
+        fs::write(
+            &path,
+            "[server]\ninterfaces = [\"127.0.0.1\"]\nport = 5353\n",
+        )
+        .expect("write config");
+
+        assert!(load(&path).expect("load").warnings.is_empty());
+        checkconf(&path).expect("configuration is valid");
+    }
+
+    #[test]
+    fn tracing_reload_callback_is_installable() {
+        let callback = init_tracing(1, 0);
+        callback(&dns_config::Config::default());
+    }
+
+    #[test]
+    fn log_controller_skips_environment_filters_and_reports_reload_failures() {
+        let (layer, handle) = reload::Layer::new(EnvFilter::new("info"));
+        let from_environment = LogController {
+            handle,
+            flag_verbose: 3,
+            from_env: true,
+        };
+        from_environment.apply(0);
+        drop(layer);
+
+        let (layer, handle) = reload::Layer::new(EnvFilter::new("info"));
+        drop(layer);
+        let expired = LogController {
+            handle,
+            flag_verbose: 0,
+            from_env: false,
+        };
+        expired.apply(5);
+    }
 
     /// `-v` wins over the config, `RUST_LOG` still overrides everything at
     /// runtime, and the `verbosity` values map onto the tracing levels.

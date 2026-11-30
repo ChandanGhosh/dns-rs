@@ -172,6 +172,7 @@ mod tests {
         // A CNAME owner answers A/AAAA by chasing, so it is not NODATA.
         assert!(!nsec_proves_nodata(&cname, RecordType::AAAA));
         assert!(!nsec_proves_nodata(&cname, RecordType::A));
+        assert!(nsec_proves_nodata(&record, RecordType::CNAME));
     }
 
     #[test]
@@ -222,6 +223,7 @@ mod tests {
     fn nsec3_covering_handles_wraparound() {
         assert!(nsec3_covers(&[0x10], &[0x20], &[0x18]));
         assert!(!nsec3_covers(&[0x10], &[0x20], &[0x30]));
+        assert!(!nsec3_covers(&[0x10], &[0x20], &[0x10]));
         assert!(nsec3_covers(&[0xF0], &[0x10], &[0x05]));
         assert!(nsec3_covers(&[0xF0], &[0x10], &[0xF5]));
     }
@@ -263,6 +265,7 @@ mod tests {
         );
         assert!(nsec3_proves_nodata(&record, RecordType::AAAA));
         assert!(!nsec3_proves_nodata(&record, RecordType::A));
+        assert!(nsec3_proves_nodata(&record, RecordType::CNAME));
     }
 
     #[test]

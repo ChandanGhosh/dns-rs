@@ -179,8 +179,23 @@ mod tests {
     use std::time::Duration;
 
     use dns_proto::Name;
+    use tokio::sync::watch;
 
-    use super::{QueryKey, QueryRegistry, RegistryEntry};
+    use super::{LeaderGuard, QueryKey, QueryRegistry, RegistryEntry};
+
+    fn as_leader(entry: RegistryEntry) -> Option<LeaderGuard> {
+        match entry {
+            RegistryEntry::Leader(guard) => Some(guard),
+            RegistryEntry::Follower { .. } => None,
+        }
+    }
+
+    fn as_follower(entry: RegistryEntry) -> Option<watch::Receiver<Option<Arc<Vec<u8>>>>> {
+        match entry {
+            RegistryEntry::Leader(_) => None,
+            RegistryEntry::Follower { rx } => Some(rx),
+        }
+    }
 
     fn key() -> QueryKey {
         QueryKey {
@@ -197,12 +212,9 @@ mod tests {
         let registry = QueryRegistry::new();
         assert_eq!(registry.stats().leaders, 0);
 
-        let RegistryEntry::Leader(leader) = registry.wait_or_register(key()).await else {
-            panic!("first caller must lead");
-        };
-        let RegistryEntry::Follower { rx: _ } = registry.wait_or_register(key()).await else {
-            panic!("second caller must follow");
-        };
+        let leader =
+            as_leader(registry.wait_or_register(key()).await).expect("first caller must lead");
+        assert!(as_follower(registry.wait_or_register(key()).await).is_some());
         let stats = registry.stats();
         assert_eq!(stats.leaders, 1);
         assert_eq!(stats.followers, 1);
@@ -215,9 +227,8 @@ mod tests {
         assert_eq!(stats.leaders, 1, "counters are cumulative");
 
         // A completed leader is not abandoned.
-        let RegistryEntry::Leader(leader) = registry.wait_or_register(key()).await else {
-            panic!("entry was removed, so the caller leads");
-        };
+        let leader = as_leader(registry.wait_or_register(key()).await)
+            .expect("entry was removed, so the caller leads");
         leader.complete(Arc::new(vec![1]));
         assert_eq!(registry.stats().abandoned, 1);
     }
@@ -225,12 +236,10 @@ mod tests {
     #[tokio::test]
     async fn followers_receive_leader_result() {
         let registry = QueryRegistry::new();
-        let RegistryEntry::Leader(leader) = registry.wait_or_register(key()).await else {
-            panic!("first caller must lead");
-        };
-        let RegistryEntry::Follower { mut rx } = registry.wait_or_register(key()).await else {
-            panic!("second caller must follow");
-        };
+        let leader =
+            as_leader(registry.wait_or_register(key()).await).expect("first caller must lead");
+        let mut rx =
+            as_follower(registry.wait_or_register(key()).await).expect("second caller must follow");
 
         leader.complete(Arc::new(vec![1, 2, 3]));
         let value = rx
@@ -243,15 +252,13 @@ mod tests {
     #[tokio::test]
     async fn follower_arriving_after_completion_sees_result() {
         let registry = QueryRegistry::new();
-        let RegistryEntry::Leader(leader) = registry.wait_or_register(key()).await else {
-            panic!("first caller must lead");
-        };
+        let leader =
+            as_leader(registry.wait_or_register(key()).await).expect("first caller must lead");
         // Follower registers while the leader is still in flight, which is the
         // only observable state; check the value is delivered even if it is
         // published before the follower starts waiting.
-        let RegistryEntry::Follower { mut rx } = registry.wait_or_register(key()).await else {
-            panic!("second caller must follow");
-        };
+        let mut rx =
+            as_follower(registry.wait_or_register(key()).await).expect("second caller must follow");
         leader.complete(Arc::new(vec![9]));
         let value = tokio::time::timeout(Duration::from_secs(1), rx.wait_for(|v| v.is_some()))
             .await
@@ -263,12 +270,10 @@ mod tests {
     #[tokio::test]
     async fn leader_drop_releases_followers() {
         let registry = QueryRegistry::new();
-        let RegistryEntry::Leader(leader) = registry.wait_or_register(key()).await else {
-            panic!("first caller must lead");
-        };
-        let RegistryEntry::Follower { mut rx } = registry.wait_or_register(key()).await else {
-            panic!("second caller must follow");
-        };
+        let leader =
+            as_leader(registry.wait_or_register(key()).await).expect("first caller must lead");
+        let mut rx =
+            as_follower(registry.wait_or_register(key()).await).expect("second caller must follow");
         drop(leader);
         let result = tokio::time::timeout(Duration::from_secs(1), rx.wait_for(|v| v.is_some()))
             .await
@@ -279,20 +284,64 @@ mod tests {
     #[tokio::test]
     async fn new_leader_can_register_after_completion() {
         let registry = QueryRegistry::new();
-        let RegistryEntry::Leader(leader) = registry.wait_or_register(key()).await else {
-            panic!("first caller must lead");
-        };
+        let leader =
+            as_leader(registry.wait_or_register(key()).await).expect("first caller must lead");
         leader.complete(Arc::new(vec![1]));
         let entry = registry.wait_or_register(key()).await;
         assert!(matches!(entry, RegistryEntry::Leader(_)));
     }
 
     #[tokio::test]
+    async fn distinct_edns_and_cd_bits_do_not_coalesce() {
+        let registry = QueryRegistry::new();
+        let mut other = key();
+        other.do_bit = true;
+        let mut cd = key();
+        cd.checking_disabled = true;
+
+        let first = as_leader(registry.wait_or_register(key()).await).expect("first caller leads");
+        let second =
+            as_leader(registry.wait_or_register(other).await).expect("a different DO bit leads");
+        let third =
+            as_leader(registry.wait_or_register(cd).await).expect("a different CD bit leads");
+        assert_eq!(registry.stats().leaders, 3);
+        assert_eq!(registry.stats().followers, 0);
+        assert!(
+            format!("{registry:?}").contains("inflight"),
+            "debug output reports the in-flight count"
+        );
+
+        first.complete(Arc::new(vec![1]));
+        second.complete(Arc::new(vec![2]));
+        drop(third);
+        assert_eq!(registry.stats().abandoned, 1);
+        assert_eq!(registry.inflight.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn entry_helpers_distinguish_leader_and_follower() {
+        let registry = QueryRegistry::new();
+        let leader = as_leader(registry.wait_or_register(key()).await).expect("leader");
+        assert!(as_leader(registry.wait_or_register(key()).await).is_none());
+        assert!(as_follower(registry.wait_or_register(key()).await).is_some());
+
+        drop(leader);
+        assert!(as_follower(registry.wait_or_register(key()).await).is_none());
+        assert_eq!(registry.stats().abandoned, 2);
+    }
+
+    #[tokio::test]
+    async fn default_registry_has_empty_stats() {
+        let registry = QueryRegistry::default();
+        assert_eq!(registry.stats(), super::CoalesceStats::default());
+        assert!(format!("{registry:?}").contains("0"));
+    }
+
+    #[tokio::test]
     async fn subscription_after_publish_still_sees_the_result() {
         let registry = QueryRegistry::new();
-        let RegistryEntry::Leader(leader) = registry.wait_or_register(key()).await else {
-            panic!("first caller must lead");
-        };
+        let leader =
+            as_leader(registry.wait_or_register(key()).await).expect("first caller must lead");
 
         // Clone the sender before completion, mirroring a follower that looked
         // up the entry just before the leader removed it.

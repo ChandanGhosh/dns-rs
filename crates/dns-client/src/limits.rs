@@ -7,6 +7,8 @@
 //! actual soft limit so the pools fit with room left for listeners, control
 //! sockets, and exchanges that are still in flight.
 
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::OnceLock;
 
 use tracing::warn;
@@ -38,7 +40,7 @@ pub(crate) fn idle_pool_capacity() -> usize {
         let queried = soft_no_file_limit();
         let limit = queried.unwrap_or(FALLBACK_LIMIT);
         let capacity = capacity_from_limit(limit);
-        if capacity < MAX_CAPACITY {
+        if low_pool_capacity(capacity) {
             warn!(
                 soft_limit = limit,
                 pool_capacity = capacity,
@@ -50,6 +52,11 @@ pub(crate) fn idle_pool_capacity() -> usize {
         }
         capacity
     })
+}
+
+/// Whether a reduced pool capacity warrants a warning.
+fn low_pool_capacity(capacity: usize) -> bool {
+    capacity < MAX_CAPACITY
 }
 
 /// Pure form of the capacity calculation, kept separate for testing.
@@ -96,6 +103,27 @@ pub(crate) fn pool_parameters(capacity: usize, max_idle_per_server: usize) -> (u
     (idle, servers)
 }
 
+/// Keep `value` in `idle` only while the per-server limit allows it.
+pub(crate) fn push_idle<T>(idle: &mut Vec<T>, value: T, limit: usize) {
+    if idle.len() < limit {
+        idle.push(value);
+    }
+}
+
+/// Make room for `key` when the shard is full, dropping one other server's
+/// idle connections so rotating upstream addresses cannot grow it without bound.
+pub(crate) fn evict_server<K, V>(servers: &mut HashMap<K, V>, key: &K, limit: usize)
+where
+    K: Clone + Eq + Hash,
+{
+    if servers.len() >= limit
+        && !servers.contains_key(key)
+        && let Some(evicted) = servers.keys().next().cloned()
+    {
+        servers.remove(&evicted);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +162,37 @@ mod tests {
                 "soft={soft} per_transport={per_transport}"
             );
         }
+    }
+
+    #[test]
+    fn reads_the_soft_descriptor_limit() {
+        assert!(soft_no_file_limit().is_some());
+    }
+
+    #[test]
+    fn low_capacity_reporting_covers_both_outcomes() {
+        assert!(low_pool_capacity(capacity_from_limit(1024)));
+        assert!(!low_pool_capacity(MAX_CAPACITY));
+    }
+
+    #[test]
+    fn pool_limit_helpers_cover_all_decisions() {
+        let mut idle = Vec::new();
+        push_idle(&mut idle, 1, 1);
+        assert_eq!(idle, vec![1]);
+        push_idle(&mut idle, 2, 1);
+        assert_eq!(idle, vec![1]);
+
+        let mut servers = HashMap::new();
+        evict_server(&mut servers, &1, 0);
+        assert!(servers.is_empty());
+        servers.insert(1, 4);
+        evict_server(&mut servers, &1, 1);
+        assert_eq!(servers.get(&1), Some(&4));
+        evict_server(&mut servers, &2, 2);
+        assert_eq!(servers.len(), 1);
+        evict_server(&mut servers, &2, 1);
+        assert!(servers.is_empty());
     }
 
     #[test]

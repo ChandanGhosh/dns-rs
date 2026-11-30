@@ -96,7 +96,9 @@ jobs:
             url: ${{ steps.deployment.outputs.page_url }}
         steps:
             - uses: actions/checkout@v7
-            - uses: dtolnay/rust-toolchain@stable
+            # Branch coverage is still unstable in rustc, so this job uses
+            # nightly. Build, test, clippy, MSRV, and release jobs stay on stable.
+            - uses: dtolnay/rust-toolchain@nightly
               with:
                   components: llvm-tools-preview
             - uses: Swatinem/rust-cache@v2

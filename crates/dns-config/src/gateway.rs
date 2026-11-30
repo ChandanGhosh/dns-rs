@@ -9,18 +9,21 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// return no gateways, which makes local namespaces fail closed instead of
 /// leaking a query to a public resolver.
 pub fn default_gateways() -> Vec<IpAddr> {
+    gateways_from_tables(
+        fs::read_to_string("/proc/net/route").ok().as_deref(),
+        fs::read_to_string("/proc/net/ipv6_route").ok().as_deref(),
+    )
+}
+
+fn gateways_from_tables(ipv4_table: Option<&str>, ipv6_table: Option<&str>) -> Vec<IpAddr> {
     let mut gateways = Vec::with_capacity(2);
-    if let Some(gateway) = ipv4_gateway() {
+    if let Some(gateway) = ipv4_table.and_then(parse_ipv4_route_table) {
         gateways.push(gateway);
     }
-    if let Some(gateway) = ipv6_gateway() {
+    if let Some(gateway) = ipv6_table.and_then(parse_ipv6_route_table) {
         gateways.push(gateway);
     }
     gateways
-}
-
-fn ipv4_gateway() -> Option<IpAddr> {
-    parse_ipv4_route_table(&fs::read_to_string("/proc/net/route").ok()?)
 }
 
 fn parse_ipv4_route_table(table: &str) -> Option<IpAddr> {
@@ -43,8 +46,7 @@ fn parse_ipv4_route_table(table: &str) -> Option<IpAddr> {
     })
 }
 
-fn ipv6_gateway() -> Option<IpAddr> {
-    let table = fs::read_to_string("/proc/net/ipv6_route").ok()?;
+fn parse_ipv6_route_table(table: &str) -> Option<IpAddr> {
     table.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
         let destination = fields.next()?;
@@ -80,7 +82,31 @@ fn parse_ipv6_hex(value: &str) -> Option<[u8; 16]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{IpAddr, Ipv4Addr, Ipv6Addr, parse_ipv4_route_table, parse_ipv6_hex};
+    use super::{
+        IpAddr, Ipv4Addr, Ipv6Addr, gateways_from_tables, parse_ipv4_route_table, parse_ipv6_hex,
+        parse_ipv6_route_table,
+    };
+
+    #[test]
+    fn collects_gateways_from_available_route_tables() {
+        let ipv4 = "\
+Iface Destination Gateway Flags RefCnt Use Metric Mask
+eth0 00000000 0101A8C0 0003 0 0 0 00000000
+";
+        let ipv6 = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000000 00000000 00000000 eth0
+";
+        let gateway4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
+        let gateway6 = IpAddr::V6("fe80::1".parse().expect("IPv6 address"));
+
+        assert!(gateways_from_tables(None, None).is_empty());
+        assert_eq!(gateways_from_tables(Some(ipv4), None), vec![gateway4]);
+        assert_eq!(gateways_from_tables(None, Some(ipv6)), vec![gateway6]);
+        assert_eq!(
+            gateways_from_tables(Some(ipv4), Some(ipv6)),
+            vec![gateway4, gateway6]
+        );
+    }
 
     #[test]
     fn parses_ipv4_default_gateway() {
@@ -116,5 +142,65 @@ docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
                 IpAddr::V6(address) => assert_ne!(address, Ipv6Addr::UNSPECIFIED),
             }
         }
+    }
+
+    #[test]
+    fn ipv4_route_table_ignores_non_default_and_malformed_rows() {
+        let table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask
+eth0\t000011AC\t0101A8C0\t0003\t0\t0\t0\t00000000
+eth1\t00000000\t0101A8C0\t0003\t0\t0\t0\t0000FFFF
+eth2\t00000000\tnothex\t0003\t0\t0\t0\t00000000
+eth3
+";
+        assert_eq!(parse_ipv4_route_table(table), None);
+    }
+
+    #[test]
+    fn ipv4_route_table_skips_unspecified_gateway() {
+        let table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask
+eth0\t00000000\t00000000\t0003\t0\t0\t0\t00000000
+eth1\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000
+";
+        assert_eq!(
+            parse_ipv4_route_table(table),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)))
+        );
+    }
+
+    #[test]
+    fn parses_ipv6_default_gateway_table() {
+        let table = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000000 00000000 00000000 eth0
+00000000000000000000000000000000 40 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000000 00000000 00000000 eth0
+";
+        assert_eq!(
+            parse_ipv6_route_table(table),
+            Some(IpAddr::V6("fe80::1".parse().expect("IPv6 address")))
+        );
+    }
+
+    #[test]
+    fn ipv6_route_table_ignores_non_default_and_malformed_rows() {
+        let table = "\
+00000000000000000000000000000001 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000000 00000000 00000000 eth0
+00000000000000000000000000000000 40 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000000 00000000 00000000 eth0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 zz000000000000000000000000000001 00000000 00000000 00000000 eth0
+00000000000000000000000000000000
+";
+        assert_eq!(parse_ipv6_route_table(table), None);
+    }
+
+    #[test]
+    fn ipv6_route_table_skips_unspecified_gateway() {
+        let table = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000000 00000000 eth0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 20010db8000000000000000000000001 00000000 00000000 00000000 eth0
+";
+        assert_eq!(
+            parse_ipv6_route_table(table),
+            Some(IpAddr::V6("2001:db8::1".parse().expect("IPv6 address")))
+        );
     }
 }

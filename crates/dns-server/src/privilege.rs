@@ -209,22 +209,34 @@ impl TargetUser {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CString;
     use std::fs;
     use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
 
+    use nix::errno::Errno;
     use nix::unistd::{Gid, Uid, User};
 
     use super::{PrivilegeError, TargetUser};
 
-    fn current_user() -> Option<User> {
-        User::from_uid(Uid::effective()).expect("lookup current user")
+    fn current_user() -> User {
+        User::from_uid(Uid::effective())
+            .expect("lookup current user")
+            .expect("current user has a passwd entry")
+    }
+
+    fn target_user(name: &str, uid: u32, gid: u32) -> TargetUser {
+        TargetUser {
+            name: CString::new(name).expect("test user name"),
+            display: name.to_owned(),
+            uid: Uid::from_raw(uid),
+            gid: Gid::from_raw(gid),
+        }
     }
 
     #[test]
     fn resolves_the_current_user() {
-        let Some(user) = current_user() else {
-            return;
-        };
+        let user = current_user();
         let target = TargetUser::resolve(&user.name).expect("resolve current user");
         assert_eq!(target.uid, user.uid);
         assert_eq!(target.gid, user.gid);
@@ -234,41 +246,127 @@ mod tests {
     #[test]
     fn unknown_user_is_rejected() {
         let name = format!("dns-rs-no-such-user-{}", std::process::id());
-        assert!(matches!(
-            TargetUser::resolve(&name),
-            Err(PrivilegeError::UnknownUser(missing)) if missing == name
-        ));
+        let error = TargetUser::resolve(&name).expect_err("unknown user");
+        assert!(matches!(&error, PrivilegeError::UnknownUser(_)));
+        assert!(error.to_string().contains(&name));
     }
 
     #[test]
     fn dropping_to_the_current_user_is_a_noop() {
-        let Some(user) = current_user() else {
-            return;
-        };
-        // A process can run with a primary group that differs from its passwd
-        // entry; that case needs root and is covered by the NotRoot path.
-        if Gid::effective() != user.gid {
-            return;
-        }
-        let target = TargetUser::resolve(&user.name).expect("resolve current user");
+        let target = target_user("self", Uid::effective().as_raw(), Gid::effective().as_raw());
         target.drop_privileges().expect("no-op drop");
     }
 
     #[test]
     fn ensure_owner_accepts_an_already_owned_path() {
-        let Some(user) = current_user() else {
-            return;
-        };
-        if Gid::effective() != user.gid {
-            return;
-        }
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("state");
         fs::write(&path, b"state").expect("write state");
-        let target = TargetUser::resolve(&user.name).expect("resolve current user");
-        target.ensure_owner(&path).expect("already owned");
         let metadata = fs::metadata(&path).expect("metadata");
-        assert_eq!(metadata.uid(), user.uid.as_raw());
-        assert_eq!(metadata.gid(), user.gid.as_raw());
+        let target = target_user("self", metadata.uid(), metadata.gid());
+        target.ensure_owner(&path).expect("already owned");
+    }
+
+    #[test]
+    fn root_target_is_detected() {
+        assert!(target_user("root", 0, 0).is_root());
+        assert!(!target_user("nobody", u32::MAX - 1, u32::MAX - 1).is_root());
+    }
+
+    #[test]
+    fn unprivileged_switch_to_another_user_is_rejected() {
+        let target = target_user("dns-rs-other-user", u32::MAX - 1, u32::MAX - 1);
+        let error = target
+            .drop_privileges()
+            .expect_err("switch must be rejected");
+        assert!(matches!(&error, PrivilegeError::NotRoot { .. }));
+        assert!(error.to_string().contains("dns-rs-other-user"));
+        assert!(error.to_string().contains("not root"));
+    }
+
+    #[test]
+    fn ensure_owner_reports_missing_path() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("missing");
+        let target = target_user("dns-rs", u32::MAX - 1, u32::MAX - 1);
+        let error = target.ensure_owner(&path).expect_err("missing path");
+        assert!(matches!(&error, PrivilegeError::Inspect { .. }));
+        assert!(error.to_string().contains("cannot inspect"));
+        assert!(error.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn ensure_owner_reports_chown_failure_without_root() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("state");
+        fs::write(&path, b"state").expect("write state");
+        let target = target_user("dns-rs-other-user", u32::MAX - 1, u32::MAX - 1);
+        let error = target.ensure_owner(&path).expect_err("chown must fail");
+        assert!(matches!(&error, PrivilegeError::Chown { .. }));
+        assert!(error.to_string().contains("cannot change ownership"));
+        assert!(error.to_string().contains("dns-rs-other-user"));
+    }
+
+    #[test]
+    fn privilege_errors_have_actionable_messages() {
+        let source = std::io::Error::other("test failure");
+        let cases = [
+            (
+                PrivilegeError::UnknownUser("missing".to_owned()),
+                "does not exist",
+            ),
+            (
+                PrivilegeError::Lookup {
+                    user: "missing".to_owned(),
+                    source: Errno::EIO,
+                },
+                "cannot resolve user",
+            ),
+            (PrivilegeError::NulName, "NUL byte"),
+            (
+                PrivilegeError::NotRoot {
+                    user: "other".to_owned(),
+                    euid: 1000,
+                },
+                "not root",
+            ),
+            (
+                PrivilegeError::Drop {
+                    user: "other".to_owned(),
+                    source: Errno::EPERM,
+                },
+                "cannot drop privileges",
+            ),
+            (
+                PrivilegeError::NotApplied {
+                    user: "other".to_owned(),
+                    uid: 1000,
+                    gid: 1000,
+                },
+                "did not take effect",
+            ),
+            (
+                PrivilegeError::Inspect {
+                    path: Path::new("/tmp/state").to_path_buf(),
+                    source,
+                },
+                "cannot inspect",
+            ),
+            (
+                PrivilegeError::Chown {
+                    path: Path::new("/tmp/state").to_path_buf(),
+                    user: "other".to_owned(),
+                    source: Errno::EPERM,
+                },
+                "cannot change ownership",
+            ),
+        ];
+
+        for (error, fragment) in cases {
+            assert!(
+                error.to_string().contains(fragment),
+                "expected {fragment:?} in {error}"
+            );
+        }
     }
 }

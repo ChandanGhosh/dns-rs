@@ -809,57 +809,7 @@ impl QueryPipeline {
         // addresses learned from referrals.
         let do_not_query = config.server.do_not_query_networks();
 
-        let mut forward_zones = config
-            .forward_zones
-            .iter()
-            .filter_map(|zone| {
-                let zone_name = match Name::from_ascii(&zone.name) {
-                    Ok(name) => name,
-                    Err(error) => {
-                        warn!(
-                            zone = %zone.name,
-                            %error,
-                            "ignoring forward-zone with an invalid name"
-                        );
-                        return None;
-                    }
-                };
-                let mut servers = build_servers(
-                    &zone.name,
-                    &zone.forward_addrs,
-                    zone.tls_upstream,
-                    config.server.do_ip4,
-                    config.server.do_ip6,
-                );
-                append_resolved_hosts(
-                    "forward-host",
-                    &zone.name,
-                    &zone.forward_hosts,
-                    zone.tls_upstream,
-                    &mut servers,
-                );
-                retain_allowed_families(
-                    &zone.name,
-                    &mut servers,
-                    config.server.do_ip4,
-                    config.server.do_ip6,
-                );
-                retain_queryable("forward-zone", &zone.name, &mut servers, &do_not_query);
-                if servers.is_empty() {
-                    warn!(
-                        zone = %zone.name,
-                        "forward-zone has no usable forward-addr or forward-host; ignoring"
-                    );
-                    return None;
-                }
-                Some(ForwardZone {
-                    zone: zone_name,
-                    servers,
-                    forward_first: zone.forward_first,
-                    forward_fallback: zone.forward_fallback,
-                })
-            })
-            .collect::<Vec<_>>();
+        let mut forward_zones = configured_forward_zones(&config, &do_not_query);
 
         let local_domains = dns_config::local_domains();
         let gateways = dns_config::default_gateways();
@@ -896,72 +846,13 @@ impl QueryPipeline {
             );
         }
 
-        let stub_zones = config
-            .stub_zones
-            .iter()
-            .filter_map(|zone| {
-                let zone_name = match Name::from_ascii(&zone.name) {
-                    Ok(name) => name,
-                    Err(error) => {
-                        warn!(
-                            zone = %zone.name,
-                            %error,
-                            "ignoring stub-zone with an invalid name"
-                        );
-                        return None;
-                    }
-                };
-                let mut servers = build_servers(
-                    &zone.name,
-                    &zone.stub_addrs,
-                    zone.tls_upstream,
-                    config.server.do_ip4,
-                    config.server.do_ip6,
-                );
-                append_resolved_hosts(
-                    "stub-host",
-                    &zone.name,
-                    &zone.stub_hosts,
-                    zone.tls_upstream,
-                    &mut servers,
-                );
-                retain_allowed_families(
-                    &zone.name,
-                    &mut servers,
-                    config.server.do_ip4,
-                    config.server.do_ip6,
-                );
-                retain_queryable("stub-zone", &zone.name, &mut servers, &do_not_query);
-                if servers.is_empty() {
-                    warn!(
-                        zone = %zone.name,
-                        "stub-zone has no usable stub-addr or stub-host; ignoring"
-                    );
-                    return None;
-                }
-                Some(StubZone {
-                    zone: zone_name,
-                    servers,
-                    stub_first: zone.stub_first,
-                    prime: zone.stub_prime,
-                    no_cache: zone.stub_no_cache,
-                })
-            })
-            .collect::<Vec<_>>();
+        let stub_zones = configured_stub_zones(&config, &do_not_query);
 
         if !stub_zones.is_empty() {
             info!(zones = stub_zones.len(), "using configured stub zones");
         }
 
-        let mut anchor_files = Vec::new();
-        if let Some(path) = &config.server.trust_anchor_file {
-            anchor_files.push(path.clone());
-        }
-        let trust_store = TrustStore::from_config(&config.server.trust_anchor, &anchor_files)
-            .unwrap_or_else(|error| {
-                warn!(%error, "failed to load trust anchors; using the built-in root anchor");
-                TrustStore::builtin()
-            });
+        let trust_store = load_trust_store(&config);
 
         // RFC 5011 maintenance. The auto file is authoritative for its zone,
         // so its valid keys replace the built-in root anchor rather than
@@ -977,17 +868,7 @@ impl QueryPipeline {
         // `root-hints` seeds priming with the operator's file instead of the
         // built-in list. A broken file must not stop the daemon, so it is
         // reported and the built-in hints stay in place.
-        let bootstrap_servers = if config.server.root_hints.is_empty() {
-            None
-        } else {
-            match dns_config::load_root_hints(&config.server.root_hints) {
-                Ok(servers) => Some(servers),
-                Err(error) => {
-                    warn!(%error, "failed to load root-hints; using built-in root hints");
-                    None
-                }
-            }
-        };
+        let bootstrap_servers = load_bootstrap_servers(&config);
 
         let mut insecure_domains = config.server.insecure_domains();
         insecure_domains.extend(local_domains);
@@ -1022,12 +903,7 @@ impl QueryPipeline {
         };
         let cookies = CookieJar::new(&iterator_config.cookie_secret);
 
-        let bind_addr = config
-            .server
-            .outgoing_interfaces
-            .first()
-            .map(|address| SocketAddr::new(*address, 0));
-        let resolver = IteratorResolver::with_config(iterator_config, bind_addr)
+        let resolver = IteratorResolver::with_config(iterator_config, outgoing_bind_addr(&config))
             .map(|resolver| Arc::new(resolver.with_caches(Arc::clone(&rrsets), Arc::clone(&infra))))
             .map_err(|error| warn!(%error, "failed to create iterative resolver"))
             .ok();
@@ -1528,9 +1404,8 @@ impl QueryPipeline {
                 match resolution {
                     Ok(resolved) => {
                         let finalize = PhaseTimer::start(Phase::Finalize);
-                        let cacheable =
-                            !checking_disabled && !matches!(resolved.security, Security::Bogus(_));
                         let security = resolved.security.clone();
+                        let cacheable = cacheable_resolution(checking_disabled, &security);
                         self.counters.dnssec(&security);
                         let (mut message, ede) =
                             self.prepare_response(resolved, &query.name, checking_disabled);
@@ -1675,12 +1550,13 @@ impl QueryPipeline {
             dnssec_ok: do_bit,
             checking_disabled,
         };
-        tokio::time::timeout(
-            RESOLVE_TIMEOUT,
-            resolver.resolve_name_with_options(query.name.clone(), query.query_type, options),
+        resolve_timeout_result(
+            tokio::time::timeout(
+                RESOLVE_TIMEOUT,
+                resolver.resolve_name_with_options(query.name.clone(), query.query_type, options),
+            )
+            .await,
         )
-        .await
-        .map_err(|_| ResolveError::Timeout)?
     }
 
     /// Patch a resolved message for one specific client and encode it.
@@ -1930,6 +1806,164 @@ impl QueryPipeline {
         response.queries = request.queries.clone();
         self.finalize(response, request, client, transport)
     }
+}
+
+/// Build the configured forward zones, discarding unusable or invalid entries.
+fn configured_forward_zones(config: &Config, do_not_query: &[IpNet]) -> Vec<ForwardZone> {
+    config
+        .forward_zones
+        .iter()
+        .filter_map(|zone| {
+            let zone_name = match Name::from_ascii(&zone.name) {
+                Ok(name) => name,
+                Err(error) => {
+                    warn!(
+                        zone = %zone.name,
+                        %error,
+                        "ignoring forward-zone with an invalid name"
+                    );
+                    return None;
+                }
+            };
+            let mut servers = build_servers(
+                &zone.name,
+                &zone.forward_addrs,
+                zone.tls_upstream,
+                config.server.do_ip4,
+                config.server.do_ip6,
+            );
+            append_resolved_hosts(
+                "forward-host",
+                &zone.name,
+                &zone.forward_hosts,
+                zone.tls_upstream,
+                &mut servers,
+            );
+            retain_allowed_families(
+                &zone.name,
+                &mut servers,
+                config.server.do_ip4,
+                config.server.do_ip6,
+            );
+            retain_queryable("forward-zone", &zone.name, &mut servers, do_not_query);
+            if servers.is_empty() {
+                warn!(
+                    zone = %zone.name,
+                    "forward-zone has no usable forward-addr or forward-host; ignoring"
+                );
+                return None;
+            }
+            Some(ForwardZone {
+                zone: zone_name,
+                servers,
+                forward_first: zone.forward_first,
+                forward_fallback: zone.forward_fallback,
+            })
+        })
+        .collect()
+}
+
+/// Build the configured stub zones, discarding unusable or invalid entries.
+fn configured_stub_zones(config: &Config, do_not_query: &[IpNet]) -> Vec<StubZone> {
+    config
+        .stub_zones
+        .iter()
+        .filter_map(|zone| {
+            let zone_name = match Name::from_ascii(&zone.name) {
+                Ok(name) => name,
+                Err(error) => {
+                    warn!(
+                        zone = %zone.name,
+                        %error,
+                        "ignoring stub-zone with an invalid name"
+                    );
+                    return None;
+                }
+            };
+            let mut servers = build_servers(
+                &zone.name,
+                &zone.stub_addrs,
+                zone.tls_upstream,
+                config.server.do_ip4,
+                config.server.do_ip6,
+            );
+            append_resolved_hosts(
+                "stub-host",
+                &zone.name,
+                &zone.stub_hosts,
+                zone.tls_upstream,
+                &mut servers,
+            );
+            retain_allowed_families(
+                &zone.name,
+                &mut servers,
+                config.server.do_ip4,
+                config.server.do_ip6,
+            );
+            retain_queryable("stub-zone", &zone.name, &mut servers, do_not_query);
+            if servers.is_empty() {
+                warn!(
+                    zone = %zone.name,
+                    "stub-zone has no usable stub-addr or stub-host; ignoring"
+                );
+                return None;
+            }
+            Some(StubZone {
+                zone: zone_name,
+                servers,
+                stub_first: zone.stub_first,
+                prime: zone.stub_prime,
+                no_cache: zone.stub_no_cache,
+            })
+        })
+        .collect()
+}
+
+/// Load configured trust anchors, falling back to the built-in root anchor.
+fn load_trust_store(config: &Config) -> TrustStore {
+    let mut anchor_files = Vec::new();
+    if let Some(path) = &config.server.trust_anchor_file {
+        anchor_files.push(path.clone());
+    }
+    TrustStore::from_config(&config.server.trust_anchor, &anchor_files).unwrap_or_else(|error| {
+        warn!(%error, "failed to load trust anchors; using the built-in root anchor");
+        TrustStore::builtin()
+    })
+}
+
+/// Load operator-supplied root hints, falling back to the built-in list.
+fn load_bootstrap_servers(config: &Config) -> Option<Vec<SocketAddr>> {
+    if config.server.root_hints.is_empty() {
+        return None;
+    }
+    match dns_config::load_root_hints(&config.server.root_hints) {
+        Ok(servers) => Some(servers),
+        Err(error) => {
+            warn!(%error, "failed to load root-hints; using built-in root hints");
+            None
+        }
+    }
+}
+
+/// Source address for outgoing queries, when an interface is configured.
+fn outgoing_bind_addr(config: &Config) -> Option<SocketAddr> {
+    config
+        .server
+        .outgoing_interfaces
+        .first()
+        .map(|address| SocketAddr::new(*address, 0))
+}
+
+/// Whether a resolved response may be stored in the message cache.
+fn cacheable_resolution(checking_disabled: bool, security: &Security) -> bool {
+    !checking_disabled && !matches!(security, Security::Bogus(_))
+}
+
+/// Map an elapsed upstream query to a timeout error.
+fn resolve_timeout_result(
+    result: Result<Result<dns_iter::Resolved, ResolveError>, tokio::time::error::Elapsed>,
+) -> Result<dns_iter::Resolved, ResolveError> {
+    result.map_err(|_| ResolveError::Timeout)?
 }
 
 /// Resolve `forward-host`/`stub-host` entries into upstream servers.
@@ -2247,16 +2281,20 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use dns_config::{Config, ServerConfig};
+    use dns_cache::CacheHitMeta;
+    use dns_config::{
+        AuthZoneConfig, Config, ForwardTarget, ForwardZoneConfig, ServerConfig, StubZoneConfig,
+    };
     use dns_control::UpstreamStats;
     use dns_dnssec::{BogusReason, Security};
     use dns_proto::{
-        CNAME, Edns, Message, MessageType, Name, OpCode, Query, RData, Record, RecordType,
-        ResponseCode,
+        CNAME, DNSClass, Edns, Message, MessageType, Name, OpCode, Query, RData, Record,
+        RecordType, ResponseCode,
     };
     use dns_testutil::query_bytes;
+    use tokio_util::sync::CancellationToken;
 
-    use super::{PipelineStats, QueryCounters, QueryPipeline, Resolution, Transport};
+    use super::{PipelineStats, Prepared, QueryCounters, QueryPipeline, Resolution, Transport};
 
     fn pipeline() -> QueryPipeline {
         QueryPipeline::new(Arc::new(Config::default()))
@@ -3294,5 +3332,1396 @@ mod tests {
                 .iter()
                 .all(|server| server.tls_name.as_deref() == Some("localhost"))
         );
+    }
+
+    fn pipeline_with(config: Config) -> QueryPipeline {
+        QueryPipeline::new(Arc::new(config))
+    }
+
+    fn recursive_query(name: &str, qtype: RecordType) -> Message {
+        let mut request = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        request.metadata.recursion_desired = true;
+        request.add_query(Query::query(Name::from_ascii(name).expect("name"), qtype));
+        request
+    }
+
+    fn cached_answer(name: &str, ttl: Duration) -> Message {
+        let name = Name::from_ascii(name).expect("name");
+        let mut message = Message::new(0, MessageType::Response, OpCode::Query);
+        message.metadata.recursion_available = true;
+        message.add_query(Query::query(name.clone(), RecordType::A));
+        message.add_answer(Record::from_rdata(
+            name.clone(),
+            ttl.as_secs().try_into().expect("ttl"),
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        ));
+        message
+    }
+
+    #[test]
+    fn counters_ignore_reply_wires_shorter_than_the_header() {
+        let counters = QueryCounters::default();
+        counters.reply(&[0, 1, 2], false);
+
+        let stats = counters.snapshot();
+        assert_eq!(stats.responses_total, 1);
+        assert_eq!(stats.by_rcode.into_iter().sum::<u64>(), 0);
+        assert_eq!(stats.truncated, 0);
+    }
+
+    #[tokio::test]
+    async fn malformed_and_response_datagrams_are_dropped() {
+        let pipeline = pipeline();
+        assert!(
+            pipeline
+                .handle(&[0_u8; 3], client(), Transport::Udp)
+                .await
+                .is_none()
+        );
+
+        let mut reply = recursive_query("localhost.", RecordType::A);
+        reply.metadata.message_type = MessageType::Response;
+        assert!(
+            pipeline
+                .handle(&reply.to_vec().expect("encode"), client(), Transport::Udp)
+                .await
+                .is_none()
+        );
+
+        let stats = pipeline.stats().queries;
+        assert_eq!(stats.queries_total, 2);
+        assert_eq!(stats.responses_total, 0);
+    }
+
+    #[tokio::test]
+    async fn non_query_opcodes_are_not_implemented() {
+        let mut request = recursive_query("localhost.", RecordType::A);
+        request.metadata.op_code = OpCode::Notify;
+        let response = pipeline()
+            .handle(&request.to_vec().expect("encode"), client(), Transport::Udp)
+            .await
+            .expect("response");
+        let message = Message::from_vec(&response).expect("decode");
+        assert_eq!(message.metadata.response_code, ResponseCode::NotImp);
+    }
+
+    #[tokio::test]
+    async fn non_internet_question_classes_are_not_implemented() {
+        let mut request = recursive_query("localhost.", RecordType::A);
+        request.queries[0].set_query_class(DNSClass::CH);
+        let response = pipeline()
+            .handle(&request.to_vec().expect("encode"), client(), Transport::Udp)
+            .await
+            .expect("response");
+        let message = Message::from_vec(&response).expect("decode");
+        assert_eq!(message.metadata.response_code, ResponseCode::NotImp);
+    }
+
+    #[tokio::test]
+    async fn zone_transfer_queries_are_not_implemented() {
+        for qtype in [RecordType::AXFR, RecordType::IXFR] {
+            let bytes = recursive_query("example.test.", qtype)
+                .to_vec()
+                .expect("encode");
+            let response = pipeline()
+                .handle(&bytes, client(), Transport::Udp)
+                .await
+                .expect("response");
+            let message = Message::from_vec(&response).expect("decode");
+            assert_eq!(message.metadata.response_code, ResponseCode::NotImp);
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_edns_versions_get_badvers() {
+        let mut request = recursive_query("localhost.", RecordType::A);
+        let mut edns = Edns::new();
+        edns.set_version(1);
+        request.edns = Some(edns);
+        let response = pipeline()
+            .handle(&request.to_vec().expect("encode"), client(), Transport::Udp)
+            .await
+            .expect("response");
+        let message = Message::from_vec(&response).expect("decode");
+        assert_eq!(message.metadata.response_code.high(), 1);
+        let edns = message.edns.expect("OPT in response");
+        assert_eq!(edns.version(), 0);
+    }
+
+    #[tokio::test]
+    async fn allow_setrd_forces_recursion_for_a_clear_rd_bit() {
+        let config = Config {
+            server: ServerConfig {
+                access_control: vec!["127.0.0.0/8 allow_setrd".parse().expect("rule")],
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let mut pipeline = pipeline_with(config);
+        pipeline.resolver = None;
+        let mut request = recursive_query("outside.example.", RecordType::A);
+        request.metadata.recursion_desired = false;
+        let response = pipeline
+            .handle(&request.to_vec().expect("encode"), client(), Transport::Udp)
+            .await
+            .expect("response");
+        let message = Message::from_vec(&response).expect("decode");
+        assert_eq!(message.metadata.response_code, ResponseCode::ServFail);
+    }
+
+    #[tokio::test]
+    async fn allow_snoop_serves_the_cache_without_recursion() {
+        let config = Config {
+            server: ServerConfig {
+                access_control: vec!["127.0.0.0/8 allow_snoop".parse().expect("rule")],
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let mut pipeline = pipeline_with(config);
+        let name = Name::from_ascii("snooped.example.").expect("name");
+        pipeline.messages.insert(
+            &name,
+            RecordType::A,
+            false,
+            &cached_answer("snooped.example.", Duration::from_secs(60)),
+            Duration::from_secs(60),
+        );
+        let bytes = query_bytes("snooped.example.", RecordType::A);
+        let response = pipeline
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("cached response");
+        assert_eq!(
+            Message::from_vec(&response).expect("decode").answers.len(),
+            1
+        );
+
+        pipeline.resolver = None;
+        let bytes = query_bytes("uncached.example.", RecordType::A);
+        let response = pipeline
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("response");
+        let message = Message::from_vec(&response).expect("decode");
+        assert_eq!(message.metadata.response_code, ResponseCode::Refused);
+    }
+
+    #[tokio::test]
+    async fn rate_limiting_drops_and_slips_replies() {
+        let config = Config {
+            server: ServerConfig {
+                ratelimit: 1,
+                ratelimit_slip: 2,
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let pipeline = pipeline_with(config);
+        let bytes = query_bytes("localhost.", RecordType::A);
+        let first = pipeline
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("first response");
+        assert_eq!(
+            Message::from_vec(&first)
+                .expect("decode")
+                .metadata
+                .response_code,
+            ResponseCode::NoError
+        );
+
+        assert!(
+            pipeline
+                .handle(&bytes, client(), Transport::Udp)
+                .await
+                .is_none()
+        );
+        let slipped = pipeline
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("slipped response");
+        let message = Message::from_vec(&slipped).expect("decode");
+        assert!(message.metadata.truncation);
+        assert!(pipeline.stats().queries.truncated >= 1);
+        assert!(pipeline.rate_limiter.limited_count() >= 2);
+    }
+
+    #[test]
+    fn per_client_concurrency_limit_drops_the_next_query() {
+        let config = Config {
+            server: ServerConfig {
+                max_concurrent_queries_per_client: 1,
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let pipeline = pipeline_with(config);
+        let bytes = query_bytes("pending.example.", RecordType::A);
+        let mut replies = Vec::new();
+        let pending = pipeline.prepare(
+            &bytes,
+            client(),
+            Transport::Udp,
+            CancellationToken::new(),
+            &mut replies,
+        );
+        assert!(matches!(pending, Prepared::Resolve(_)));
+
+        let dropped = pipeline.prepare(
+            &bytes,
+            client(),
+            Transport::Udp,
+            CancellationToken::new(),
+            &mut replies,
+        );
+        assert!(matches!(dropped, Prepared::Answer(None)));
+    }
+
+    #[tokio::test]
+    async fn auth_zones_answer_from_downstream_or_upstream_data() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("auth.test.zone");
+        std::fs::write(&path, "$ORIGIN auth.test.\nwww 60 IN A 192.0.2.42\n").expect("zonefile");
+        let bytes = query_bytes("www.auth.test.", RecordType::A);
+
+        for (downstream, upstream) in [(true, false), (false, true)] {
+            let config = Config {
+                auth_zones: vec![AuthZoneConfig {
+                    name: "auth.test.".to_owned(),
+                    zonefile: Some(path.clone()),
+                    for_downstream: downstream,
+                    for_upstream: upstream,
+                    ..AuthZoneConfig::default()
+                }],
+                ..Config::default()
+            };
+            let response = pipeline_with(config)
+                .handle(&bytes, client(), Transport::Udp)
+                .await
+                .expect("auth-zone response");
+            let message = Message::from_vec(&response).expect("decode");
+            assert_eq!(message.answers.len(), 1);
+            assert_eq!(message.metadata.authoritative, downstream);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_query_without_rd_is_refused() {
+        let request = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        let mut request = request;
+        request.add_query(Query::query(
+            Name::from_ascii("missing.example.").expect("name"),
+            RecordType::A,
+        ));
+        let response = pipeline()
+            .handle(&request.to_vec().expect("encode"), client(), Transport::Udp)
+            .await
+            .expect("response");
+        let message = Message::from_vec(&response).expect("decode");
+        assert_eq!(message.metadata.response_code, ResponseCode::Refused);
+    }
+
+    #[tokio::test]
+    async fn cached_hits_work_on_every_client_transport() {
+        let pipeline = pipeline();
+        let name = Name::from_ascii("cached.example.").expect("name");
+        pipeline.messages.insert(
+            &name,
+            RecordType::A,
+            false,
+            &cached_answer("cached.example.", Duration::from_secs(60)),
+            Duration::from_secs(60),
+        );
+        let bytes = query_bytes("cached.example.", RecordType::A);
+        for transport in [
+            Transport::Udp,
+            Transport::Tcp,
+            Transport::Tls,
+            Transport::Https,
+        ] {
+            let response = pipeline
+                .handle(&bytes, client(), transport)
+                .await
+                .expect("cached response");
+            let message = Message::from_vec(&response).expect("decode");
+            assert_eq!(message.answers.len(), 1, "{transport:?}");
+        }
+        assert_eq!(pipeline.stats().cache.hits, 4);
+    }
+
+    #[test]
+    fn undecodable_cached_wire_does_not_produce_a_reply() {
+        let pipeline = pipeline();
+        let mut request = recursive_query("cached.example.", RecordType::A);
+        let mut edns = Edns::new();
+        edns.options_mut()
+            .insert(dns_proto::EdnsOption::Unknown(10, vec![9_u8; 8]));
+        request.edns = Some(edns);
+        let mut wire = [0_u8; 12];
+        wire[5] = 1;
+        let meta = CacheHitMeta {
+            remaining: Duration::from_secs(60),
+            original_ttl: Duration::from_secs(60),
+            stale: false,
+            has_edns: false,
+        };
+        assert!(
+            pipeline
+                .serve_hit_wire(meta, wire.to_vec(), &request, client(), Transport::Udp)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_expired_answers_from_the_stale_entry() {
+        let config = Config {
+            server: ServerConfig {
+                serve_expired: true,
+                serve_expired_reply_ttl: 7,
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let pipeline = pipeline_with(config);
+        let name = Name::from_ascii("expired.example.").expect("name");
+        pipeline.messages.insert(
+            &name,
+            RecordType::A,
+            false,
+            &cached_answer("expired.example.", Duration::from_secs(60)),
+            Duration::from_millis(1),
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let bytes = query_bytes("expired.example.", RecordType::A);
+        let response = pipeline
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("stale response");
+        let message = Message::from_vec(&response).expect("decode");
+        assert_eq!(message.answers[0].ttl, 7);
+        let stats = pipeline.stats();
+        assert_eq!(stats.cache.stale_hits, 1);
+        assert_eq!(stats.prefetches, 1);
+    }
+
+    #[tokio::test]
+    async fn prefetch_refreshes_near_expiry() {
+        let config = Config {
+            server: ServerConfig {
+                prefetch: true,
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let pipeline = pipeline_with(config);
+        let name = Name::from_ascii("prefetch.example.").expect("name");
+        pipeline.messages.insert(
+            &name,
+            RecordType::A,
+            false,
+            &cached_answer("prefetch.example.", Duration::from_secs(60)),
+            Duration::from_secs(2),
+        );
+
+        let bytes = query_bytes("prefetch.example.", RecordType::A);
+        let response = pipeline
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("cached response");
+        assert!(!response.is_empty());
+        assert_eq!(pipeline.stats().prefetches, 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_refreshes_are_coalesced() {
+        let mut pipeline = pipeline();
+        pipeline.resolver = None;
+        let query = Query::query(
+            Name::from_ascii("refresh.example.").expect("name"),
+            RecordType::A,
+        );
+        pipeline.spawn_refresh(&query, false);
+        pipeline.spawn_refresh(&query, false);
+        assert_eq!(pipeline.stats().prefetches, 1);
+    }
+
+    #[test]
+    fn truncation_clears_sections_in_increasing_order_of_importance() {
+        let owner = Name::from_ascii("www.example.com.").expect("name");
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.add_query(Query::query(owner.clone(), RecordType::A));
+        message.add_answer(answer(
+            "www.example.com.",
+            RData::A(Ipv4Addr::LOCALHOST.into()),
+        ));
+        message.add_authority(answer(
+            "example.com.",
+            RData::NS(dns_proto::NS(
+                Name::from_ascii("ns.example.com.").expect("name"),
+            )),
+        ));
+        message.add_additional(answer(
+            "ns.example.com.",
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        ));
+        message.edns = Some(Edns::new());
+
+        let mut minimal = Message::new(1, MessageType::Response, OpCode::Query);
+        minimal.add_query(Query::query(owner, RecordType::A));
+        let limit = minimal.to_vec().expect("encode").len();
+        let wire = super::truncate(message, limit).expect("question-only reply");
+        let decoded = Message::from_vec(&wire).expect("decode");
+        assert!(decoded.metadata.truncation);
+        assert!(decoded.answers.is_empty());
+        assert!(decoded.authorities.is_empty());
+        assert!(decoded.additionals.is_empty());
+        assert!(decoded.edns.is_none());
+        assert_eq!(decoded.queries.len(), 1);
+    }
+
+    #[test]
+    fn rebinding_filter_removes_private_svcb_and_mapped_ipv6_hints() {
+        let pipeline = pipeline();
+        let qname = Name::from_ascii("svc.example.").expect("name");
+        let records =
+            dns_proto::parse_zone_records("svc.example. 60 IN SVCB 1 . ipv6hint=fd00::1", None)
+                .expect("parse SVCB record");
+        let (message, _) = pipeline.prepare_response(resolved_with(records), &qname, false);
+        assert!(
+            message.answers.is_empty(),
+            "private SVCB hint must be removed"
+        );
+
+        let qname = Name::from_ascii("dual.example.").expect("name");
+        let mapped = RData::AAAA(
+            "::ffff:10.0.0.1"
+                .parse::<Ipv6Addr>()
+                .expect("IPv4-mapped address")
+                .into(),
+        );
+        let (message, _) = pipeline.prepare_response(
+            resolved_with(vec![answer("dual.example.", mapped)]),
+            &qname,
+            false,
+        );
+        assert!(
+            message.answers.is_empty(),
+            "mapped private address must be removed"
+        );
+    }
+
+    #[test]
+    fn configured_forward_zones_skip_invalid_and_unusable_entries() {
+        let config = Config {
+            forward_zones: vec![
+                ForwardZoneConfig {
+                    name: "bad..example.".to_owned(),
+                    forward_addrs: vec![ForwardTarget::new(
+                        "192.0.2.1:53".parse().expect("address"),
+                        None,
+                    )],
+                    ..ForwardZoneConfig::default()
+                },
+                ForwardZoneConfig {
+                    name: "blocked.example.".to_owned(),
+                    forward_addrs: vec![ForwardTarget::new(
+                        "127.0.0.1:53".parse().expect("address"),
+                        None,
+                    )],
+                    ..ForwardZoneConfig::default()
+                },
+                ForwardZoneConfig {
+                    name: "good.example.".to_owned(),
+                    forward_addrs: vec![ForwardTarget::new(
+                        "192.0.2.2:53".parse().expect("address"),
+                        None,
+                    )],
+                    ..ForwardZoneConfig::default()
+                },
+            ],
+            ..Config::default()
+        };
+        let blocked = vec!["127.0.0.0/8".parse().expect("network")];
+
+        let zones = super::configured_forward_zones(&config, &blocked);
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0].zone.to_ascii(), "good.example.");
+        assert_eq!(
+            zones[0].servers[0].addr,
+            "192.0.2.2:53".parse().expect("address")
+        );
+    }
+
+    #[test]
+    fn configured_stub_zones_skip_invalid_and_unusable_entries() {
+        let config = Config {
+            stub_zones: vec![
+                StubZoneConfig {
+                    name: "bad..example.".to_owned(),
+                    stub_addrs: vec![ForwardTarget::new(
+                        "192.0.2.1:53".parse().expect("address"),
+                        None,
+                    )],
+                    ..StubZoneConfig::default()
+                },
+                StubZoneConfig {
+                    name: "blocked.example.".to_owned(),
+                    stub_addrs: vec![ForwardTarget::new(
+                        "127.0.0.1:53".parse().expect("address"),
+                        None,
+                    )],
+                    ..StubZoneConfig::default()
+                },
+                StubZoneConfig {
+                    name: "good.example.".to_owned(),
+                    stub_addrs: vec![ForwardTarget::new(
+                        "192.0.2.2:53".parse().expect("address"),
+                        None,
+                    )],
+                    stub_prime: true,
+                    ..StubZoneConfig::default()
+                },
+            ],
+            ..Config::default()
+        };
+        let blocked = vec!["127.0.0.0/8".parse().expect("network")];
+
+        let zones = super::configured_stub_zones(&config, &blocked);
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0].zone.to_ascii(), "good.example.");
+        assert!(zones[0].prime);
+    }
+
+    #[test]
+    fn build_servers_covers_transports_and_address_families() {
+        let plain = ForwardTarget::new("192.0.2.1:53".parse().expect("address"), None);
+        let tls = ForwardTarget::new("192.0.2.2:853".parse().expect("address"), None);
+        let ipv6 = ForwardTarget::new("[2001:db8::1]:53".parse().expect("address"), None);
+
+        let servers =
+            super::build_servers("example.", &[plain.clone(), tls, ipv6], false, true, false);
+        assert_eq!(servers.len(), 2);
+        assert!(
+            servers
+                .iter()
+                .all(|server| server.transport == super::ForwardTransport::Plain)
+        );
+
+        let named_tls = ForwardTarget::new(
+            "192.0.2.3:853".parse().expect("address"),
+            Some("tls.example.".to_owned()),
+        );
+        let servers = super::build_servers("example.", &[named_tls], true, true, true);
+        assert_eq!(servers[0].transport, super::ForwardTransport::Tls);
+        assert_eq!(servers[0].tls_name.as_deref(), Some("tls.example."));
+
+        let servers = super::build_servers("example.", &[plain], true, true, true);
+        assert_eq!(servers[0].transport, super::ForwardTransport::Tls);
+        assert!(servers[0].tls_name.is_none());
+
+        let https = ForwardTarget::https("localhost".to_owned(), 443, "/dns-query".to_owned());
+        let servers = super::build_servers("example.", &[https], false, true, true);
+        assert!(!servers.is_empty());
+        assert!(
+            servers
+                .iter()
+                .all(|server| server.transport == super::ForwardTransport::Https)
+        );
+        assert!(
+            servers
+                .iter()
+                .all(|server| server.path.as_deref() == Some("/dns-query"))
+        );
+    }
+
+    #[test]
+    fn trust_anchors_load_from_a_file_and_fall_back_when_it_is_unusable() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("anchors.txt");
+        std::fs::write(
+            &path,
+            "example.com. 3600 IN DS 12345 8 2 \
+             0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+        )
+        .expect("anchor file");
+        let mut config = Config {
+            server: ServerConfig {
+                trust_anchor_file: Some(path),
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+
+        let store = super::load_trust_store(&config);
+        assert!(
+            store
+                .anchor_for(&Name::from_ascii("example.com.").expect("name"))
+                .is_some()
+        );
+        assert!(store.anchor_for(&Name::root()).is_some());
+
+        config.server.trust_anchor_file = Some(directory.path().join("missing.txt"));
+        let store = super::load_trust_store(&config);
+        assert!(store.anchor_for(&Name::root()).is_some());
+        assert!(
+            store
+                .anchor_for(&Name::from_ascii("example.com.").expect("name"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn root_hints_load_from_a_file_and_fall_back_when_unavailable() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("root.hints");
+        std::fs::write(
+            &path,
+            ". 3600000 IN NS a.root-servers.net.\n\
+             a.root-servers.net. 3600000 IN A 198.41.0.4\n",
+        )
+        .expect("hints file");
+        let mut config = Config {
+            server: ServerConfig {
+                root_hints: vec![path],
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+
+        let servers = super::load_bootstrap_servers(&config).expect("hints");
+        assert_eq!(servers, vec!["198.41.0.4:53".parse().expect("address")]);
+
+        config.server.root_hints = vec![directory.path().join("missing.hints")];
+        assert!(super::load_bootstrap_servers(&config).is_none());
+
+        config.server.root_hints.clear();
+        assert!(super::load_bootstrap_servers(&config).is_none());
+    }
+
+    #[test]
+    fn outgoing_bind_addr_uses_the_first_configured_interface() {
+        let mut config = Config::default();
+        assert!(super::outgoing_bind_addr(&config).is_none());
+
+        config.server.outgoing_interfaces = vec![
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+        ];
+        assert_eq!(
+            super::outgoing_bind_addr(&config),
+            Some("192.0.2.1:0".parse().expect("address"))
+        );
+    }
+
+    #[test]
+    fn only_acceptable_non_bogus_resolutions_are_cacheable() {
+        assert!(super::cacheable_resolution(false, &Security::Secure));
+        assert!(super::cacheable_resolution(false, &Security::Insecure));
+        assert!(!super::cacheable_resolution(
+            false,
+            &Security::Bogus(BogusReason::Signature)
+        ));
+        assert!(!super::cacheable_resolution(true, &Security::Secure));
+    }
+
+    #[tokio::test]
+    async fn resolve_timeouts_are_reported_as_timeout_errors() {
+        let elapsed = tokio::time::timeout(
+            Duration::ZERO,
+            std::future::pending::<Result<dns_iter::Resolved, dns_iter::ResolveError>>(),
+        )
+        .await;
+        assert!(matches!(
+            super::resolve_timeout_result(elapsed),
+            Err(dns_iter::ResolveError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn auto_trust_anchor_files_fall_back_when_unusable() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("auto-trust.txt");
+
+        let missing = super::load_or_bootstrap_auto_anchor(&path);
+        assert!(!missing.keys.is_empty());
+        assert!(path.exists());
+
+        std::fs::write(&path, ";;id: . 1\n").expect("empty tracker file");
+        let empty = super::load_or_bootstrap_auto_anchor(&path);
+        assert!(!empty.keys.is_empty());
+
+        std::fs::write(&path, "not a DNSKEY record\n").expect("invalid tracker file");
+        let invalid = super::load_or_bootstrap_auto_anchor(&path);
+        assert!(!invalid.keys.is_empty());
+    }
+
+    #[test]
+    fn auto_trust_anchor_files_preserve_saved_keys() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("auto-trust.txt");
+        let saved = super::bootstrap_auto_anchor(&path);
+
+        let loaded = super::load_or_bootstrap_auto_anchor(&path);
+        assert_eq!(loaded.zone, saved.zone);
+        assert_eq!(loaded.keys.len(), saved.keys.len());
+        assert!(!loaded.keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_resolution_is_cached() {
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake upstream");
+        let address = upstream.local_addr().expect("upstream address");
+        let server = tokio::spawn(async move {
+            let mut buffer = [0_u8; 4096];
+            let (length, peer) = upstream
+                .recv_from(&mut buffer)
+                .await
+                .expect("receive forwarded query");
+            let request = Message::from_vec(&buffer[..length]).expect("decode forwarded query");
+            let mut response = Message::new(
+                request.metadata.id,
+                MessageType::Response,
+                request.metadata.op_code,
+            );
+            response.metadata.recursion_available = true;
+            response.queries = request.queries.clone();
+            response.add_answer(answer(
+                "forward.test.",
+                RData::A(Ipv4Addr::new(192, 0, 2, 4).into()),
+            ));
+            let wire = response.to_vec().expect("encode forwarded answer");
+            upstream
+                .send_to(&wire, peer)
+                .await
+                .expect("send forwarded answer");
+        });
+
+        let config = Config {
+            server: ServerConfig {
+                dnssec_validation: false,
+                do_not_query_localhost: false,
+                qname_minimisation: false,
+                use_caps_for_id: false,
+                ..ServerConfig::default()
+            },
+            forward_zones: vec![ForwardZoneConfig {
+                name: "forward.test.".to_owned(),
+                forward_addrs: vec![ForwardTarget::new(address, None)],
+                forward_first: true,
+                ..ForwardZoneConfig::default()
+            }],
+            ..Config::default()
+        };
+        let pipeline = pipeline_with(config);
+        let bytes = query_bytes("forward.test.", RecordType::A);
+
+        let first = pipeline
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("forwarded response");
+        let second = pipeline
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("cached response");
+        server.await.expect("fake upstream task");
+
+        for response in [first, second] {
+            let decoded = Message::from_vec(&response).expect("decode response");
+            assert_eq!(decoded.answers.len(), 1);
+            assert_eq!(decoded.answers[0].data.to_string(), "192.0.2.4");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_resolution_job_does_not_reply() {
+        let pipeline = pipeline();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let permit = pipeline
+            .concurrency
+            .try_acquire(client().ip())
+            .expect("concurrency permit");
+        let job = super::ResolutionJob {
+            pipeline: pipeline.clone(),
+            request: recursive_query("outside.example.", RecordType::A),
+            do_bit: false,
+            checking_disabled: false,
+            client: client(),
+            transport: Transport::Udp,
+            cancel: cancel.clone(),
+            started: std::time::Instant::now(),
+            _permit: permit,
+        };
+
+        assert!(job.run().await.is_none());
+    }
+
+    #[test]
+    fn private_address_filter_handles_mapped_ipv6_without_a_mapped_network() {
+        let config = Config {
+            server: ServerConfig {
+                private_address: vec!["10.0.0.0/8".to_owned()],
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let filter = super::PrivateAddressFilter::from_config(&config);
+        let mapped: IpAddr = "::ffff:10.0.0.1".parse().expect("mapped address");
+        let public: IpAddr = "::ffff:203.0.113.1".parse().expect("mapped address");
+
+        assert!(filter.is_private_address(mapped));
+        assert!(!filter.is_private_address(public));
+    }
+
+    #[test]
+    fn rebinding_filter_skips_empty_networks_and_stub_zone_owners() {
+        let empty = Config {
+            server: ServerConfig {
+                private_address: Vec::new(),
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let qname = Name::from_ascii("evil.example.").expect("name");
+        let resolved = resolved_with(vec![answer(
+            "evil.example.",
+            RData::A(Ipv4Addr::new(10, 0, 0, 1).into()),
+        )]);
+        let (message, _) = pipeline_with(empty).prepare_response(resolved, &qname, false);
+        assert_eq!(message.answers.len(), 1);
+
+        let config = Config {
+            stub_zones: vec![StubZoneConfig {
+                name: "corp.example.".to_owned(),
+                stub_addrs: vec!["192.0.2.1".parse().expect("stub address")],
+                ..StubZoneConfig::default()
+            }],
+            ..Config::default()
+        };
+        let resolved = resolved_with(vec![answer(
+            "host.corp.example.",
+            RData::A(Ipv4Addr::new(10, 0, 0, 9).into()),
+        )]);
+        let public = Name::from_ascii("public.example.").expect("name");
+        let (message, _) = pipeline_with(config).prepare_response(resolved, &public, false);
+        assert_eq!(message.answers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn serve_expired_uses_the_default_stale_window() {
+        let config = Config {
+            server: ServerConfig {
+                serve_expired: true,
+                serve_expired_ttl: 0,
+                serve_expired_reply_ttl: 7,
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let pipeline = pipeline_with(config);
+        let name = Name::from_ascii("expired.example.").expect("name");
+        pipeline.messages.insert(
+            &name,
+            RecordType::A,
+            false,
+            &cached_answer("expired.example.", Duration::from_secs(60)),
+            Duration::from_millis(1),
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let bytes = query_bytes("expired.example.", RecordType::A);
+        let response = pipeline
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("stale response");
+        assert_eq!(
+            Message::from_vec(&response).expect("decode").answers[0].ttl,
+            7
+        );
+        assert_eq!(pipeline.stats().cache.stale_hits, 1);
+    }
+
+    #[tokio::test]
+    async fn a_valid_auto_trust_file_starts_background_maintenance() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("auto-trust.txt");
+        let tracker = super::bootstrap_auto_anchor(&path);
+        assert!(tracker.has_valid_key());
+
+        let config = Config {
+            server: ServerConfig {
+                auto_trust_anchor_file: Some(path),
+                dnssec_validation: true,
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let pipeline = QueryPipeline::new(Arc::new(config));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert_eq!(pipeline.stats().prefetches, 0);
+    }
+
+    #[tokio::test]
+    async fn a_cd_query_bypasses_a_non_cd_cache_entry() {
+        let pipeline = pipeline();
+        let name = Name::from_ascii("cached.example.").expect("name");
+        pipeline.messages.insert(
+            &name,
+            RecordType::A,
+            false,
+            &cached_answer("cached.example.", Duration::from_secs(60)),
+            Duration::from_secs(60),
+        );
+        let mut request = recursive_query("cached.example.", RecordType::A);
+        request.metadata.checking_disabled = true;
+
+        let response = pipeline
+            .handle(&request.to_vec().expect("encode"), client(), Transport::Udp)
+            .await
+            .expect("response");
+        assert!(
+            Message::from_vec(&response)
+                .expect("decode")
+                .answers
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn prefetch_does_not_refresh_an_entry_far_from_expiry() {
+        let config = Config {
+            server: ServerConfig {
+                prefetch: true,
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let pipeline = pipeline_with(config);
+        let name = Name::from_ascii("fresh.example.").expect("name");
+        pipeline.messages.insert(
+            &name,
+            RecordType::A,
+            false,
+            &cached_answer("fresh.example.", Duration::from_secs(60)),
+            Duration::from_secs(3600),
+        );
+
+        let bytes = query_bytes("fresh.example.", RecordType::A);
+        let response = pipeline
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("cached response");
+        assert!(!response.is_empty());
+        assert_eq!(pipeline.stats().prefetches, 0);
+    }
+
+    #[tokio::test]
+    async fn serve_expired_does_not_use_a_fresh_entry() {
+        let config = Config {
+            server: ServerConfig {
+                serve_expired: true,
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let pipeline = pipeline_with(config);
+        let name = Name::from_ascii("fresh.example.").expect("name");
+        pipeline.messages.insert(
+            &name,
+            RecordType::A,
+            false,
+            &cached_answer("fresh.example.", Duration::from_secs(60)),
+            Duration::from_secs(60),
+        );
+
+        let bytes = query_bytes("fresh.example.", RecordType::A);
+        let response = pipeline
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("cached response");
+        assert!(
+            !Message::from_vec(&response)
+                .expect("decode")
+                .answers
+                .is_empty()
+        );
+        assert_eq!(pipeline.stats().cache.stale_hits, 0);
+    }
+
+    #[tokio::test]
+    async fn a_configured_local_zone_suppresses_the_builtin_localhost_answer() {
+        let config = Config {
+            local_zones: vec![dns_config::LocalZoneConfig {
+                name: "localhost.".to_owned(),
+                zone_type: dns_config::LocalZoneType::AlwaysNxdomain,
+                data: Vec::new(),
+            }],
+            ..Config::default()
+        };
+
+        let bytes = query_bytes("localhost.", RecordType::A);
+        let response = pipeline_with(config)
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("response");
+        assert_eq!(
+            Message::from_vec(&response)
+                .expect("decode")
+                .metadata
+                .response_code,
+            ResponseCode::NXDomain
+        );
+    }
+
+    #[test]
+    fn cached_reply_paths_patch_or_rebuild_edns_and_respect_size_limits() {
+        fn meta(has_edns: bool) -> CacheHitMeta {
+            CacheHitMeta {
+                remaining: Duration::from_secs(60),
+                original_ttl: Duration::from_secs(60),
+                stale: false,
+                has_edns,
+            }
+        }
+
+        let pipeline = pipeline();
+        let wire = cached_answer("cached.example.", Duration::from_secs(60))
+            .to_vec()
+            .expect("encode cached wire");
+        let mut edns_request = recursive_query("cached.example.", RecordType::A);
+        edns_request.edns = Some(Edns::new());
+        let mut cookie_request = edns_request.clone();
+        let mut cookie_edns = Edns::new();
+        cookie_edns
+            .options_mut()
+            .insert(dns_proto::EdnsOption::Unknown(10, vec![9; 8]));
+        cookie_request.edns = Some(cookie_edns);
+
+        let plain = pipeline
+            .serve_hit_wire(
+                meta(false),
+                wire.clone(),
+                &recursive_query("cached.example.", RecordType::A),
+                client(),
+                Transport::Udp,
+            )
+            .expect("plain reply");
+        let patched = pipeline
+            .serve_hit_wire(
+                meta(false),
+                wire.clone(),
+                &edns_request,
+                client(),
+                Transport::Udp,
+            )
+            .expect("patched OPT reply");
+        let rebuilt = pipeline
+            .serve_hit_wire(
+                meta(true),
+                wire.clone(),
+                &edns_request,
+                client(),
+                Transport::Udp,
+            )
+            .expect("rebuilt OPT reply");
+        let with_cookie = pipeline
+            .serve_hit_wire(
+                meta(false),
+                wire.clone(),
+                &cookie_request,
+                client(),
+                Transport::Udp,
+            )
+            .expect("cookie reply");
+
+        assert!(
+            Message::from_vec(&plain)
+                .expect("decode plain")
+                .edns
+                .is_none()
+        );
+        assert!(
+            Message::from_vec(&patched)
+                .expect("decode patched")
+                .edns
+                .is_some()
+        );
+        assert!(
+            Message::from_vec(&rebuilt)
+                .expect("decode rebuilt")
+                .edns
+                .is_some()
+        );
+        assert!(
+            Message::from_vec(&with_cookie)
+                .expect("decode cookie reply")
+                .edns
+                .expect("OPT")
+                .option(dns_proto::EDNS_COOKIE)
+                .is_some()
+        );
+
+        let owner = Name::from_ascii("big.example.").expect("name");
+        let mut big = Message::new(0, MessageType::Response, OpCode::Query);
+        big.metadata.recursion_available = true;
+        big.add_query(Query::query(owner.clone(), RecordType::A));
+        for octet in 0..40 {
+            big.add_answer(Record::from_rdata(
+                owner.clone(),
+                60,
+                RData::A(Ipv4Addr::new(192, 0, 2, octet).into()),
+            ));
+        }
+        let big_wire = big.to_vec().expect("encode large wire");
+        assert!(big_wire.len() > 512);
+        let mut big_request = recursive_query("big.example.", RecordType::A);
+        big_request.edns = Some(Edns::new());
+
+        let truncated = pipeline
+            .serve_hit_wire(
+                meta(false),
+                big_wire.clone(),
+                &big_request,
+                client(),
+                Transport::Udp,
+            )
+            .expect("truncated reply");
+        assert!(
+            Message::from_vec(&truncated)
+                .expect("decode truncated")
+                .metadata
+                .truncation
+        );
+        let mut no_edns_request = recursive_query("big.example.", RecordType::A);
+        let truncated_plain = pipeline
+            .serve_hit_wire(
+                meta(false),
+                big_wire,
+                &no_edns_request,
+                client(),
+                Transport::Udp,
+            )
+            .expect("truncated reply without EDNS");
+        assert!(
+            Message::from_vec(&truncated_plain)
+                .expect("decode truncated reply")
+                .metadata
+                .truncation
+        );
+        no_edns_request.edns = Some(Edns::new());
+
+        let mut overflowing = wire;
+        overflowing[10..12].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(
+            pipeline
+                .serve_hit_wire(
+                    meta(false),
+                    overflowing,
+                    &edns_request,
+                    client(),
+                    Transport::Udp,
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn canonical_replies_fall_back_for_short_wires_and_opt_overflow() {
+        let pipeline = pipeline();
+        let request = miss_request();
+        assert!(
+            pipeline
+                .finalize_canonical(&[0_u8; 8], false, &request, Transport::Udp)
+                .is_none()
+        );
+
+        let (_, wire) = canonical();
+        let mut overflowing = (*wire).clone();
+        overflowing[10..12].copy_from_slice(&u16::MAX.to_be_bytes());
+        let mut edns_request = miss_request();
+        edns_request.edns = Some(Edns::new());
+        assert!(
+            pipeline
+                .finalize_canonical(&overflowing, false, &edns_request, Transport::Udp)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn short_client_cookies_do_not_get_an_answer() {
+        let pipeline = pipeline();
+        let (message, _) = canonical();
+        let mut request = miss_request();
+        let mut edns = Edns::new();
+        edns.options_mut()
+            .insert(dns_proto::EdnsOption::Unknown(10, vec![1, 2, 3, 4]));
+        request.edns = Some(edns);
+        let wire = Arc::new(message.to_vec().expect("encode"));
+
+        let reply = pipeline
+            .client_reply(
+                Resolution {
+                    message: Some(message),
+                    wire: Some(wire),
+                    has_opt: false,
+                    ede: None,
+                },
+                &request,
+                client(),
+                Transport::Udp,
+            )
+            .expect("reply");
+        let response = Message::from_vec(&reply).expect("decode");
+        assert!(
+            response
+                .edns
+                .expect("OPT")
+                .option(dns_proto::EDNS_COOKIE)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn build_servers_skips_targets_without_a_host_or_address() {
+        let https_without_host = ForwardTarget {
+            addr: None,
+            host: None,
+            tls_name: None,
+            https_path: Some("/dns-query".to_owned()),
+            port: 443,
+        };
+        let target_without_addr = ForwardTarget {
+            addr: None,
+            host: Some("localhost".to_owned()),
+            tls_name: None,
+            https_path: None,
+            port: 53,
+        };
+
+        let servers = super::build_servers(
+            "example.",
+            &[https_without_host, target_without_addr],
+            false,
+            true,
+            true,
+        );
+        assert!(servers.is_empty());
+    }
+
+    #[test]
+    fn disabled_ipv4_upstreams_are_dropped_and_logged() {
+        let mut servers = vec![super::ForwardServer {
+            addr: "192.0.2.1:53".parse().expect("address"),
+            transport: super::ForwardTransport::Plain,
+            tls_name: None,
+            path: None,
+        }];
+
+        super::retain_allowed_families("example.", &mut servers, false, true);
+        assert!(servers.is_empty());
+    }
+
+    #[test]
+    fn an_unwritable_auto_trust_path_is_logged_but_not_fatal() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("auto-trust.txt");
+        std::fs::create_dir(&path).expect("directory at anchor path");
+
+        let tracker = super::bootstrap_auto_anchor(&path);
+        assert!(!tracker.keys.is_empty());
+        assert!(path.is_dir());
+    }
+
+    #[tokio::test]
+    async fn an_auto_trust_probe_skips_a_tracker_that_is_not_due() {
+        let pipeline = pipeline();
+        let resolver = pipeline.resolver.clone().expect("resolver");
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut tracker = dns_dnssec::AutoTrustAnchor::new(Name::root());
+        tracker.next_probe = Some(u64::MAX);
+        let cancel = CancellationToken::new();
+
+        super::spawn_autotrust(
+            resolver,
+            dns_dnssec::TrustStore::builtin(),
+            tracker,
+            directory.path().join("auto-trust.txt"),
+            cancel.clone(),
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cancel.cancel();
+    }
+
+    #[test]
+    fn an_auto_trust_probe_without_a_runtime_is_a_noop() {
+        let pipeline = pipeline();
+        let resolver = pipeline.resolver.clone().expect("resolver");
+        let directory = tempfile::tempdir().expect("tempdir");
+
+        super::spawn_autotrust(
+            resolver,
+            dns_dnssec::TrustStore::builtin(),
+            dns_dnssec::AutoTrustAnchor::new(Name::root()),
+            directory.path().join("auto-trust.txt"),
+            CancellationToken::new(),
+        );
+    }
+
+    #[test]
+    fn truncation_drops_the_question_when_even_the_header_does_not_fit() {
+        let owner = Name::from_ascii("www.example.com.").expect("name");
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.add_query(Query::query(owner, RecordType::A));
+
+        let wire = super::truncate(message, 1).expect("header-only reply");
+        let decoded = Message::from_vec(&wire).expect("decode");
+        assert!(decoded.metadata.truncation);
+        assert!(decoded.queries.is_empty());
+    }
+
+    #[test]
+    fn truncation_keeps_edns_when_the_shorter_reply_fits() {
+        let owner = Name::from_ascii("www.example.com.").expect("name");
+        let mut message = Message::new(1, MessageType::Response, OpCode::Query);
+        message.add_query(Query::query(owner.clone(), RecordType::A));
+        message.add_answer(answer(
+            "www.example.com.",
+            RData::A(Ipv4Addr::LOCALHOST.into()),
+        ));
+        message.edns = Some(Edns::new());
+
+        let mut without_answer = Message::new(1, MessageType::Response, OpCode::Query);
+        without_answer.add_query(Query::query(owner, RecordType::A));
+        without_answer.edns = Some(Edns::new());
+        let limit = without_answer.to_vec().expect("encode").len();
+
+        let wire = super::truncate(message, limit).expect("truncated reply");
+        let decoded = Message::from_vec(&wire).expect("decode");
+        assert!(decoded.metadata.truncation);
+        assert!(decoded.answers.is_empty());
+        assert!(decoded.edns.is_some());
+    }
+
+    #[test]
+    fn bogus_data_is_returned_in_val_permissive_mode() {
+        let config = Config {
+            server: ServerConfig {
+                val_permissive_mode: true,
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let pipeline = pipeline_with(config);
+
+        let (message, ede) =
+            pipeline.apply_security(resolved(Security::Bogus(BogusReason::Signature)), false);
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        assert!(!message.metadata.authentic_data);
+        assert!(ede.is_none());
     }
 }

@@ -68,7 +68,7 @@ pub fn encode(message: &Message) -> Result<Vec<u8>, WireError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, encode};
+    use super::{decode, encode, parse_zone_records};
     use crate::{Message, MessageType, Name, OpCode, Query, RecordType};
 
     #[test]
@@ -92,5 +92,49 @@ mod tests {
     fn truncated_input_is_rejected() {
         let error = decode(&[0x00, 0x01, 0x02]).expect_err("input is too short");
         assert!(matches!(error, super::WireError::Decode(_)));
+        assert!(error.to_string().contains("failed to decode DNS message"));
+    }
+
+    #[test]
+    fn parses_zone_records_with_and_without_an_origin() {
+        let origin = Name::from_ascii("example.com.").expect("origin");
+        let records = parse_zone_records(
+            "example.com. 60 IN A 192.0.2.1\nwww 30 IN AAAA 2001:db8::1\n",
+            Some(&origin),
+        )
+        .expect("zone records");
+        assert_eq!(records.len(), 2);
+        assert!(
+            records
+                .iter()
+                .any(|record| record.name.to_string() == "www.example.com." && record.ttl == 30)
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record.data.to_string() == "192.0.2.1")
+        );
+
+        let absolute =
+            parse_zone_records("example.com. 60 IN A 192.0.2.1\n", None).expect("absolute records");
+        assert_eq!(absolute.len(), 1);
+        assert!(parse_zone_records("this is not a record", None).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_owner_names_before_encoding() {
+        let too_long = format!("{}.example.com.", "a".repeat(64));
+        assert!(Name::from_ascii(&too_long).is_err());
+
+        let mut message = Message::new(1, MessageType::Query, OpCode::Query);
+        message.add_query(Query::query(
+            Name::from_ascii("example.com.").expect("name"),
+            RecordType::A,
+        ));
+        let wire = encode(&message).expect("encode");
+        let mut corrupted = wire.clone();
+        corrupted[5] = 0xff;
+        corrupted[12] = 0xc0;
+        assert!(decode(&corrupted).is_err());
     }
 }

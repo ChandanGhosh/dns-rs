@@ -653,11 +653,19 @@ fn sync_parent(path: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ADD_HOLD_DOWN, AutoTrustAnchor, KeyState, REMOVE_HOLD_DOWN, same_key_ignoring_revoke,
-        unix_now,
-    };
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use data_encoding::BASE64;
     use dns_proto::{Algorithm, DNSKEY, DNSSECRData, Name, PublicKeyBuf, RData, Record};
+
+    use super::{
+        ADD_HOLD_DOWN, AutoTrustAnchor, AutoTrustError, DEFAULT_PROBE_INTERVAL, DEFAULT_RETRY_TIME,
+        KeyState, REMOVE_HOLD_DOWN, civil_from_days, days_from_civil, same_key_ignoring_revoke,
+        sync_parent, unix_now,
+    };
+    use crate::test_support::temp_dir;
+    use crate::trust::TrustAnchor;
 
     fn key(seed: u8, flags: u16) -> Record {
         let dnskey =
@@ -786,6 +794,7 @@ mod tests {
             &key(1, 257 | 0x0080)
         ));
         assert!(!same_key_ignoring_revoke(&key(1, 257), &key(2, 257)));
+        assert!(!same_key_ignoring_revoke(&key(1, 257), &key(1, 256)));
     }
 
     #[test]
@@ -892,5 +901,354 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn key_text(flags: u16) -> String {
+        format!(
+            "{} 3600 IN DNSKEY {flags} 3 15 {}",
+            Name::root(),
+            BASE64.encode(&[9u8; 32])
+        )
+    }
+
+    fn tracked(tracker: &AutoTrustAnchor, seed: u8) -> &super::AutoKey {
+        let expected = key(seed, 257);
+        tracker
+            .keys
+            .iter()
+            .find(|candidate| same_key_ignoring_revoke(&candidate.record, &expected))
+            .expect("tracked key")
+    }
+
+    #[test]
+    fn unbound_state_numbers_map_to_lifecycle_states() {
+        assert_eq!(KeyState::AddPend.as_unbound(), 1);
+        assert_eq!(KeyState::Valid.as_unbound(), 2);
+        assert_eq!(KeyState::Revoked.as_unbound(), 4);
+
+        for value in ["0", "2", "3", "9"] {
+            assert_eq!(super::parse_state(value).0, KeyState::Valid, "{value}");
+        }
+        assert_eq!(super::parse_state("1 [ 0 ] [ 0 ]").0, KeyState::AddPend);
+        assert_eq!(super::parse_state("4 [ 0 ] [ 0 ]").0, KeyState::Revoked);
+        assert_eq!(super::parse_state("5 [ 0 ] [ 0 ]").0, KeyState::Revoked);
+        assert_eq!(super::parse_state("").0, KeyState::Valid);
+    }
+
+    #[test]
+    fn seeding_keeps_only_secure_entry_points() {
+        let anchor =
+            TrustAnchor::from_keys(Name::root(), vec![key(1, 257), key(2, 256), key(3, 0)]);
+        let tracker = AutoTrustAnchor::from_trust_anchor(&anchor, 100);
+
+        assert_eq!(tracker.keys.len(), 1);
+        assert_eq!(tracker.keys[0].state, KeyState::Valid);
+        assert_eq!(tracker.keys[0].first_seen, 100);
+        assert_eq!(tracker.last_success, Some(100));
+        assert_eq!(tracker.next_probe, Some(100 + DEFAULT_PROBE_INTERVAL));
+        assert!(tracker.has_valid_key());
+        assert_eq!(tracker.trust_anchor().keys.len(), 1);
+    }
+
+    #[test]
+    fn parsing_reads_headers_and_iso_state_timestamps() {
+        let text = format!(
+            ";;id: example.com. 1\n;;last_success: 1700000000\n\
+             ;;next_probe_time: 1700000432\n;;query_failed: 2\n\
+             ;;query_interval: 43200\n;;retry_time: 3600\n; ignored\n{}\n\
+             ;;state=4 [ 2023-11-14T22:13:20Z ] [ 2023-11-15T00:00:00Z ]\n",
+            key_text(257)
+        );
+
+        let tracker = AutoTrustAnchor::parse(&text).expect("parse tracker");
+        assert_eq!(
+            tracker.zone,
+            Name::from_ascii("example.com.").expect("name")
+        );
+        assert_eq!(tracker.last_success, Some(1_700_000_000));
+        assert_eq!(tracker.next_probe, Some(1_700_000_432));
+        assert_eq!(tracker.query_failed, 2);
+        assert_eq!(tracker.probe_interval, 43_200);
+        assert_eq!(tracker.retry_time, 3600);
+        assert_eq!(tracker.keys.len(), 1);
+        assert_eq!(tracker.keys[0].state, KeyState::Revoked);
+        assert_eq!(tracker.keys[0].first_seen, 1_700_000_000);
+        assert_eq!(tracker.keys[0].revoked_at, Some(1_700_006_400));
+    }
+
+    #[test]
+    fn parsing_falls_back_on_bad_headers_and_orphan_states() {
+        let text = format!(
+            ";;state=4 [ 0 ] [ 0 ]\n;;id: bad..name. 1\n\
+             ;;last_success: nope\n;;next_probe_time: nope\n\
+             ;;query_failed: nope\n;;query_interval: nope\n;;retry_time: nope\n\
+             {}\n;;state= [ ] [ ]\n",
+            key_text(257)
+        );
+
+        let tracker = AutoTrustAnchor::parse(&text).expect("parse tracker");
+        assert_eq!(tracker.zone, Name::root());
+        assert_eq!(tracker.last_success, None);
+        assert_eq!(tracker.next_probe, None);
+        assert_eq!(tracker.query_failed, 0);
+        assert_eq!(tracker.probe_interval, DEFAULT_PROBE_INTERVAL);
+        assert_eq!(tracker.retry_time, DEFAULT_RETRY_TIME);
+        assert_eq!(tracker.keys.len(), 1);
+        assert_eq!(tracker.keys[0].state, KeyState::Valid);
+        assert_eq!(tracker.keys[0].first_seen, 0);
+    }
+
+    #[test]
+    fn parsing_rejects_unsupported_or_malformed_records() {
+        let invalid = [
+            ";;id: example.com. 1\nexample.com. 3600 IN DS 1 8 2 00\n".to_owned(),
+            ";;id: bad..name. 1\n".to_owned(),
+            "example.com. 3600 IN DNSKEY 256 3 15 AQID\n".to_owned(),
+            "example.com. NS 1\n".to_owned(),
+        ];
+        for text in invalid {
+            assert!(
+                AutoTrustAnchor::parse(&text).is_err(),
+                "expected rejection: {text}"
+            );
+        }
+
+        let error = AutoTrustAnchor::parse("example.com. NS 1\n").expect_err("parse error");
+        assert!(error.to_string().contains("line 1"), "{error}");
+    }
+
+    #[test]
+    fn rendering_skips_non_dnskey_entries_and_formats_revocations() {
+        let mut empty_tracker = AutoTrustAnchor::new(Name::root());
+        empty_tracker.keys.push(super::AutoKey::new(
+            a_record("example.com."),
+            KeyState::Valid,
+            0,
+            0,
+        ));
+        let rendered = empty_tracker.render();
+        assert!(rendered.contains(";;id: . 1"));
+        assert!(rendered.contains(";;query_failed: 0"));
+        assert!(!rendered.contains("DNSKEY"));
+
+        let mut revoked_tracker = tracker();
+        revoked_tracker.keys[0].state = KeyState::Revoked;
+        revoked_tracker.keys[0].first_seen = 1_700_000_000;
+        revoked_tracker.keys[0].revoked_at = Some(1_700_000_000);
+        let rendered = revoked_tracker.render();
+        assert!(rendered.contains(";;state=4 [ 2023-11-14T22:13:20Z ]"));
+        assert!(rendered.contains("2023-11-14T22:13:20Z"));
+    }
+
+    fn a_record(owner: &str) -> Record {
+        Record::from_rdata(
+            Name::from_ascii(owner).expect("name"),
+            300,
+            RData::A(std::net::Ipv4Addr::LOCALHOST.into()),
+        )
+    }
+
+    #[test]
+    fn loading_and_saving_report_io_errors() {
+        let directory = temp_dir("autotrust-io");
+        let missing = directory.join("missing.key");
+        assert!(matches!(
+            AutoTrustAnchor::load(&missing),
+            Err(AutoTrustError::Io { .. })
+        ));
+
+        let blocker = directory.join("blocker");
+        fs::write(&blocker, b"not a directory").expect("write blocker");
+        let result = AutoTrustAnchor::new(Name::root()).save(&blocker.join("root.key"));
+        assert!(matches!(result, Err(AutoTrustError::Io { .. })));
+        fs::remove_dir_all(&directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn probe_scheduling_covers_retry_and_success_resets() {
+        let mut tracker = AutoTrustAnchor::new(Name::root());
+        assert!(tracker.is_due(100));
+
+        tracker.record_success(100);
+        assert!(!tracker.is_due(100));
+        assert!(tracker.is_due(100 + DEFAULT_PROBE_INTERVAL));
+
+        tracker.query_failed = 2;
+        tracker.record_failure(200);
+        assert_eq!(tracker.query_failed, 3);
+        assert_eq!(tracker.next_probe, Some(200 + 8 * DEFAULT_RETRY_TIME));
+
+        tracker.query_failed = 3;
+        tracker.record_failure(250);
+        assert_eq!(tracker.query_failed, 4);
+        assert_eq!(tracker.next_probe, Some(250 + DEFAULT_PROBE_INTERVAL));
+
+        tracker.query_failed = u32::MAX;
+        tracker.record_failure(300);
+        assert_eq!(tracker.query_failed, u32::MAX);
+        assert_eq!(tracker.next_probe, Some(300 + DEFAULT_PROBE_INTERVAL));
+
+        tracker.record_success(400);
+        assert_eq!(tracker.query_failed, 0);
+        assert_eq!(tracker.next_probe, Some(400 + DEFAULT_PROBE_INTERVAL));
+    }
+
+    #[test]
+    fn updates_filter_keys_and_handle_pending_revocation() {
+        let mut tracker = AutoTrustAnchor::new(Name::root());
+        tracker.update(&[key(1, 257), key(3, 1)], 0);
+        assert_eq!(tracker.keys.len(), 1);
+
+        tracker.update(&[key(1, 257)], ADD_HOLD_DOWN);
+        assert_eq!(tracker.keys[0].state, KeyState::Valid);
+
+        tracker.update(&[key(1, 257), key(4, 257)], ADD_HOLD_DOWN + 10);
+        assert_eq!(tracked(&tracker, 4).state, KeyState::AddPend);
+
+        let revoked_pending = key(4, 257 | 0x0080);
+        let revoked_at = ADD_HOLD_DOWN + 20;
+        tracker.update(&[key(1, 257), revoked_pending], revoked_at);
+        assert_eq!(tracked(&tracker, 4).state, KeyState::Revoked);
+        assert_eq!(tracked(&tracker, 4).revoked_at, Some(revoked_at));
+
+        tracker.update(&[key(1, 257)], revoked_at + 10);
+        assert_eq!(tracked(&tracker, 4).state, KeyState::Revoked);
+        tracker.update(&[key(1, 257)], revoked_at + REMOVE_HOLD_DOWN);
+        assert_eq!(tracker.keys.len(), 1);
+    }
+
+    #[test]
+    fn revocation_matches_keys_ignoring_the_revoke_bit() {
+        let mut tracker = tracker();
+        let revoked = key(1, 257 | 0x0080);
+        tracker.update_with_revocations(
+            std::slice::from_ref(&key(1, 257)),
+            std::slice::from_ref(&revoked),
+            ADD_HOLD_DOWN + 100,
+        );
+        assert_eq!(tracker.keys[0].state, KeyState::Revoked);
+        assert_eq!(tracker.keys[0].revoked_at, Some(ADD_HOLD_DOWN + 100));
+    }
+
+    #[test]
+    fn key_identity_requires_dnskey_records() {
+        let other = Record::from_rdata(
+            Name::root(),
+            300,
+            RData::A(std::net::Ipv4Addr::LOCALHOST.into()),
+        );
+        assert!(!same_key_ignoring_revoke(&other, &key(1, 257)));
+        assert!(!same_key_ignoring_revoke(&key(1, 257), &other));
+        assert!(!same_key_ignoring_revoke(&other, &other));
+    }
+
+    #[test]
+    fn timestamps_handle_invalid_and_negative_inputs() {
+        assert_eq!(super::parse_timestamp(""), None);
+        assert_eq!(super::parse_timestamp("not-a-timestamp"), None);
+        assert_eq!(super::parse_timestamp("1969-12-31T23:59:59Z"), None);
+        assert_eq!(super::parse_timestamp("0000-01-01T00:00:00Z"), Some(0));
+        assert_eq!(super::parse_timestamp("2023-00-01T00:00:00Z"), Some(0));
+        assert_eq!(super::parse_timestamp("2023-01-00T00:00:00Z"), Some(0));
+        assert_eq!(
+            super::parse_timestamp("2023-11-14T22:13:20"),
+            Some(1_700_000_000)
+        );
+        assert_eq!(super::parse_timestamp("[1700000000]"), Some(1_700_000_000));
+        assert_eq!(super::format_utc(0), "0000-00-00T00:00:00Z");
+
+        let leap_day = super::parse_timestamp("2024-02-29T12:00:00Z").expect("leap day");
+        assert_eq!(super::format_utc(leap_day), "2024-02-29T12:00:00Z");
+    }
+
+    #[test]
+    fn temporary_state_paths_are_unique_siblings() {
+        let directory = temp_dir("autotrust-temp");
+        let path = directory.join("root.key");
+        let first = super::temp_path(&path);
+        let second = super::temp_path(&path);
+
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), Some(directory.as_path()));
+        assert!(
+            first
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .starts_with(".root.key.tmp.")
+        );
+        fs::remove_dir_all(&directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn unix_now_is_after_the_year_2020() {
+        assert!(unix_now() > 1_577_836_800);
+    }
+
+    #[test]
+    fn parsing_handles_blank_lines_empty_ids_and_unclosed_state_brackets() {
+        let text = format!(
+            "\n;;id:\n{}\n\n;;state=1 1700000000 [ 1700000000\n",
+            key_text(257)
+        );
+        let tracker = AutoTrustAnchor::parse(&text).expect("parse tracker");
+
+        assert_eq!(tracker.zone, Name::root());
+        assert_eq!(tracker.keys.len(), 1);
+        assert_eq!(tracker.keys[0].state, KeyState::AddPend);
+        assert_eq!(tracker.keys[0].first_seen, 1_700_000_000);
+        assert_eq!(tracker.keys[0].last_seen, 1_700_000_000);
+        assert_eq!(tracker.keys[0].revoked_at, Some(1_700_000_000));
+    }
+
+    #[test]
+    fn saving_over_a_directory_reports_an_io_error() {
+        let directory = temp_dir("autotrust-save-dir");
+        let result = tracker().save(&directory);
+
+        assert!(matches!(result, Err(AutoTrustError::Io { .. })));
+        let entries = fs::read_dir(&directory).expect("read directory").count();
+        assert_eq!(entries, 0);
+        fs::remove_dir_all(&directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn civil_date_conversions_handle_negative_dates() {
+        assert_eq!(days_from_civil(1969, 12, 31), -1);
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert!(days_from_civil(-1, 1, 1) < days_from_civil(0, 1, 1));
+
+        let ancient = days_from_civil(-100_000, 1, 1);
+        assert_eq!(civil_from_days(ancient), (-100_000, 1, 1));
+        sync_parent(Path::new("/"));
+    }
+
+    #[test]
+    fn key_identity_compares_the_algorithm() {
+        let ed25519 = key(1, 257);
+        let rsa_sha256 = Record::from_rdata(
+            Name::root(),
+            3600,
+            RData::DNSSEC(DNSSECRData::DNSKEY(DNSKEY::with_flags(
+                257,
+                PublicKeyBuf::new(vec![1; 32], Algorithm::RSASHA256),
+            ))),
+        );
+
+        assert!(!same_key_ignoring_revoke(&ed25519, &rsa_sha256));
+    }
+
+    #[test]
+    fn save_handles_paths_without_a_parent_directory() {
+        let tracker = tracker();
+        let root_error = tracker.save(Path::new("/")).expect_err("root path");
+        assert!(matches!(root_error, AutoTrustError::Io { .. }));
+
+        let relative = PathBuf::from(format!("dns-rs-autotrust-{}.key", std::process::id()));
+        let _ = fs::remove_file(&relative);
+        tracker.save(&relative).expect("relative path");
+        assert!(relative.exists());
+        fs::remove_file(&relative).expect("remove relative state file");
     }
 }
