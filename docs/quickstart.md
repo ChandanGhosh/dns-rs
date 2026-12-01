@@ -22,10 +22,16 @@ git clone https://github.com/ChandanGhosh/dns-rs.git
 cd dns-rs
 
 # 1. Validate the example configuration.
+# TOML
 cargo run -p dns-daemon -- checkconf -c examples/minimal.toml
+# Unbound-compatible .conf
+# cargo run -p dns-daemon -- checkconf -c examples/minimal.conf
 
 # 2. Run in the foreground. Logs go to standard output.
+# TOML
 cargo run -p dns-daemon -- run -c examples/minimal.toml
+# Unbound-compatible .conf
+# cargo run -p dns-daemon -- run -c examples/minimal.conf
 ```
 
 From a second terminal:
@@ -76,7 +82,7 @@ and zone/blocklist layout.
 
 ## What to try next
 
-- Change `verbosity` in `examples/minimal.toml` to `2` and watch one line per
+- Change `verbosity` in `examples/minimal.toml` or `examples/minimal.conf` to `2` and watch one line per
   query, including cache hits and misses. While the daemon is running, edit the
   file and use `dns-rs control reload` (`SIGHUP` also works) to apply the new
   level without a restart.

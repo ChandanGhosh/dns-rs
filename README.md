@@ -22,17 +22,40 @@ serve local zones, and expose operational controls through a local socket.
 > deployments are not. Read [Limitations](docs/limitations.md) before adopting
 > it; that page is the authoritative feature boundary.
 
+## Query flow
+
+A client sends a DNS query and gets one DNS response. dns-rs handles decoding,
+policy, cache, resolution, validation, and response encoding.
+
+![Query flow](docs/diagrams/query-flow.png)
+
+A local answer or fresh/stale cache hit never contacts an upstream server; a
+stale hit is returned immediately while dns-rs refreshes it in the background.
+On a miss, dns-rs resolves through forward, stub, or iterative paths, validates
+DNSSEC, applies policy, caches the result, and returns one encoded response.
+
+The editable [Excalidraw source](docs/diagrams/query-flow.excalidraw) is included so the
+diagram can be adapted. Operational commands and reloads happen out of band;
+see [Architecture](docs/architecture.md) for component internals, crate
+ownership, and control-plane details.
+
 ## Get started
 
 The sample configuration listens on loopback port 5353 and forwards over
-DNS-over-TLS, so no root privileges are needed.
+DNS-over-TLS, so no root privileges are needed. Use the sample that matches
+your style: TOML, or the Unbound-compatible `.conf`.
 
 ```bash
 git clone https://github.com/ChandanGhosh/dns-rs.git
 cd dns-rs
 
+# TOML
 cargo run -p dns-daemon -- checkconf -c examples/minimal.toml
 cargo run -p dns-daemon -- run -c examples/minimal.toml
+
+# Unbound-compatible .conf
+# cargo run -p dns-daemon -- checkconf -c examples/minimal.conf
+# cargo run -p dns-daemon -- run -c examples/minimal.conf
 ```
 
 From another terminal:

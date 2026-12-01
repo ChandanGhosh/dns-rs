@@ -20,6 +20,18 @@ builds the resolver binary.
 | `dns-daemon` | The `dns-rs` binary: `checkconf`, `run`, `control`, `healthcheck`, logging, and signal handling |
 | `dns-testutil` | DNS message builders for tests plus the signed authoritative mock used by the DNSSEC benchmark |
 
+## Component view
+
+The diagram below expands each major component with its internal flow. The
+arrows show the request path and the operational reload path. `dns-filter` is
+marked as a placeholder because it is not active in the current pipeline; see
+[Query path](#query-path) for the step-by-step lookup sequence.
+
+![dns-rs components](diagrams/components.png)
+
+The editable source is [components.excalidraw](diagrams/components.excalidraw). For the
+crate-to-responsibility map, see [Crates](#crates) above.
+
 ## Query path
 
 1. A listener in `dns-server` decodes a query and applies ACL, rate-limit, and
@@ -52,6 +64,39 @@ closed command set. `dns-daemon` assembles the configuration, logging, runtime,
 and control server. The daemon never daemonizes; when started as root it can
 drop to the configured `username` after binding its sockets. Otherwise the
 supervisor owns process identity.
+
+## Compared with Unbound
+
+dns-rs follows Unbound's operational model but is not a drop-in replacement.
+These differences are intentional and affect deployment choices.
+
+- **Implementation and packaging.** dns-rs is a Rust workspace with a Tokio
+  runtime and a small multi-arch `scratch`-based image. Unbound is a mature C
+  daemon. The advantage is a compact, memory-safe implementation with no native
+  runtime dependencies; the trade-off is a smaller feature set.
+- **Configuration.** New deployments can use typed TOML; existing `.conf` files
+  can reuse a practical Unbound subset. Unbound uses one syntax. This gives a
+  typed model without forcing a full migration on day one.
+- **Security defaults.** Rebinding protection and `use-caps-for-id` are enabled
+  by default; Unbound defaults differ. dns-rs also keeps common local namespaces
+  on the LAN instead of sending them to public or encrypted upstreams. These
+  defaults favor safer client-facing deployments and remain configurable.
+- **Control surface.** `remote-control` opens a Unix socket with one JSON
+  command per line and Prometheus text output. `unbound-control` clients do not
+  work. The closed command set is simple to automate in containers, at the cost
+  of protocol compatibility.
+- **Process model.** dns-rs logs to stdout and leaves daemonization, `chroot`,
+  PID files, and syslog to the supervisor. Unbound owns those concerns. This
+  fits systemd, Docker, and Kubernetes, but you must configure the supervisor.
+
+**When dns-rs is a better fit:** you want a compact Rust resolver, typed config
+with an Unbound migration path, safer defaults for client-facing traffic, and a
+small JSON control surface. Keep Unbound when RPZ, DNS64, response-IP filtering,
+DoQ, auth-zone transfers, per-interface views, or `unbound-control`
+compatibility are hard requirements.
+
+See [Limitations](limitations.md) and
+[Unbound compatibility](unbound-compatibility.md) for the authoritative matrix.
 
 ## Where to make a change
 

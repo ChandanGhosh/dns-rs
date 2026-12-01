@@ -129,7 +129,10 @@ make install
 # Equivalent: cargo install --locked --path crates/dns-daemon --bin dns-rs
 
 dns-rs --version
+# TOML
 dns-rs -c examples/minimal.toml checkconf
+# Unbound-compatible .conf
+# dns-rs -c examples/minimal.conf checkconf
 ```
 
 For a system-wide install, build the release binary and copy it yourself:
