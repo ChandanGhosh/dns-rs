@@ -22,96 +22,23 @@ serve local zones, and expose operational controls through a local socket.
 > deployments are not. Read [Limitations](docs/limitations.md) before adopting
 > it; that page is the authoritative feature boundary.
 
-## Architecture at a glance
+## Query flow from a client's perspective
 
-All client transports feed one query pipeline. Local data and cache hits are
-answered immediately; misses are coalesced, resolved through forward, stub, or
-iterative paths, validated, and then encoded for the original transport.
+From the client's point of view, dns-rs is one recursive resolver: the client
+sends a normal DNS query and gets one DNS response. Everything else happens
+inside dns-rs.
 
-```mermaid
-flowchart TB
-  CLIENT["Client"]
+![DNS query flow from a client's perspective](docs/diagrams/query-flow.png)
 
-  subgraph FRONT["Front end - dns-server"]
-    direction LR
-    UDP["UDP"]
-    TCP["TCP"]
-    DOT["DoT"]
-    DOH["DoH"]
-    ADMIT["Decode, ACL, views,<br/>rate limit, question checks"]
-  end
+A local answer or fresh/stale cache hit never contacts an upstream server; a
+stale hit is returned immediately while dns-rs refreshes it in the background.
+On a miss, dns-rs resolves through forward, stub, or iterative paths, validates
+DNSSEC, applies policy, caches the result, and returns one encoded response.
 
-  CLIENT --> UDP --> ADMIT
-  CLIENT --> TCP --> ADMIT
-  CLIENT --> DOT --> ADMIT
-  CLIENT --> DOH --> ADMIT
-
-  subgraph PIPE["Query pipeline"]
-    LOCAL["Local zones, auth zones,<br/>built-in names"]
-    CACHE{"Message cache"}
-    STALE["Serve stale and<br/>refresh in background"]
-    COALESCE["Coalesce identical<br/>in-flight queries"]
-    RESOLVE["Forward, stub, or<br/>iterative resolution"]
-    DNSSEC["DNSSEC validation<br/>and policy"]
-    STORE["Cache eligible answer"]
-    FILTER["Private-address and<br/>rebinding policy"]
-    FINAL["Finalize response:<br/>EDNS, cookies, TTL, truncation"]
-  end
-
-  ADMIT --> LOCAL --> CACHE
-  CACHE -->|fresh hit| FINAL
-  CACHE -->|stale hit| STALE --> FINAL
-  CACHE -->|miss| COALESCE --> RESOLVE --> DNSSEC --> STORE --> FILTER --> FINAL
-
-  subgraph UPSTREAM["Upstream resolution - dns-iter + dns-client"]
-    FWD["Forward zones"]
-    STUB["Stub zones"]
-    ITER["Root priming, hints, referrals,<br/>QNAME minimisation"]
-    WIRE["Upstream UDP / TCP / DoT / DoH"]
-    RR["RRset and infrastructure caches"]
-  end
-
-  RESOLVE --> FWD --> WIRE
-  RESOLVE --> STUB --> WIRE
-  RESOLVE --> ITER --> WIRE
-  WIRE --> RR --> RESOLVE
-
-  subgraph OPS["Operations - dns-daemon + dns-control"]
-    CONFIG["Config: TOML or<br/>Unbound subset"]
-    BOOT["Startup: bind sockets,<br/>drop privileges"]
-    CONTROL["Unix control socket"]
-    RELOAD["SIGHUP or control reload"]
-    SWAP["Rebuild pipeline and<br/>swap it atomically"]
-  end
-
-  CONFIG --> BOOT
-  BOOT --> UDP
-  BOOT --> TCP
-  BOOT --> DOT
-  BOOT --> DOH
-  CONTROL --> RELOAD --> SWAP --> ADMIT
-
-  STATE["Shared state: cookies, trust anchors, counters"]
-  STATE -.-> DNSSEC
-  STATE -.-> FINAL
-  OUT["DNS response"]
-  FINAL --> OUT
-
-  classDef front fill:#ddf4ff,stroke:#0969da,color:#0d1117
-  classDef core fill:#dafbe1,stroke:#1a7f37,color:#0d1117
-  classDef upstream fill:#fff8c5,stroke:#9a6700,color:#0d1117
-  classDef ops fill:#fbefff,stroke:#8250df,color:#0d1117
-  class UDP,TCP,DOT,DOH,ADMIT front
-  class LOCAL,CACHE,STALE,COALESCE,RESOLVE,DNSSEC,STORE,FILTER,FINAL core
-  class FWD,STUB,ITER,WIRE,RR upstream
-  class CONFIG,BOOT,CONTROL,RELOAD,SWAP ops
-```
-
-A reload builds a fresh pipeline with empty caches and swaps it into service;
-in-flight queries finish on the old pipeline. Listeners, TLS acceptors, thread
-pools, and the control socket are bound at startup and are not changed by a
-reload. For crate ownership and contributor details, see
-[Architecture](docs/architecture.md).
+The editable [Excalidraw source](docs/diagrams/query-flow.excalidraw) is included so the
+diagram can be adapted. Operational commands and reloads happen out of band;
+see [Architecture](docs/architecture.md) for component internals, crate
+ownership, and control-plane details.
 
 ## Get started
 
