@@ -36,10 +36,15 @@ the file and reloading applies the new level without a restart; a running
 Command syntax:
 
 ```bash
+# <file> can be TOML (*.toml) or Unbound-compatible (*.conf)
 dns-rs -c <file> checkconf
 dns-rs -c <file> run
 dns-rs -c <file> control <status|stats|stats-prometheus|reload|stop> [--socket PATH]
 dns-rs -c <file> healthcheck [--address IP] [--port PORT] [--name NAME] [--timeout MS] [--tcp]
+
+# Examples
+# dns-rs -c examples/minimal.toml run
+# dns-rs -c examples/minimal.conf run
 ```
 
 `checkconf` prints the configuration path, resolved interfaces, thread count,
