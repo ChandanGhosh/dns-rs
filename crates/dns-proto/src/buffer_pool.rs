@@ -8,9 +8,11 @@
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
+
+use parking_lot::Mutex;
 
 /// Largest possible DNS message, and therefore the receive buffer size.
 const BUFFER_SIZE: usize = 65_535;
@@ -78,10 +80,7 @@ impl BufferPool {
         let shard_idx = self.shard_index();
         // Try to get from the thread-affine shard first.
         {
-            let mut free = self.inner.shards[shard_idx]
-                .free
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut free = self.inner.shards[shard_idx].free.lock();
             if let Some(mut buf) = free.pop() {
                 self.inner.total_free.fetch_sub(1, Ordering::Relaxed);
                 drop(free);
@@ -100,10 +99,7 @@ impl BufferPool {
             if i == shard_idx {
                 continue;
             }
-            let mut free = self.inner.shards[i]
-                .free
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut free = self.inner.shards[i].free.lock();
             if let Some(mut buf) = free.pop() {
                 self.inner.total_free.fetch_sub(1, Ordering::Relaxed);
                 drop(free);
@@ -154,10 +150,7 @@ impl BufferPool {
             return;
         }
         let shard_idx = shard_idx % self.inner.shards.len();
-        let mut free = self.inner.shards[shard_idx]
-            .free
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut free = self.inner.shards[shard_idx].free.lock();
         // Recheck under the shard lock to keep the global cap tight under contention.
         if capacity_reached(
             self.inner.total_free.load(Ordering::Relaxed),
@@ -295,12 +288,7 @@ mod tests {
         let buffers: Vec<_> = (0..5).map(|_| pool.get()).collect();
         drop(buffers);
         // Total recycled buffers across all shards must be capped.
-        let total: usize = pool
-            .inner
-            .shards
-            .iter()
-            .map(|s| s.free.lock().expect("lock").len())
-            .sum();
+        let total: usize = pool.inner.shards.iter().map(|s| s.free.lock().len()).sum();
         assert_eq!(total, 2);
     }
 
@@ -310,12 +298,7 @@ mod tests {
         let mut buf = pool.get();
         buf.truncate(8);
         drop(buf);
-        let total: usize = pool
-            .inner
-            .shards
-            .iter()
-            .map(|s| s.free.lock().expect("lock").len())
-            .sum();
+        let total: usize = pool.inner.shards.iter().map(|s| s.free.lock().len()).sum();
         assert_eq!(total, 0);
     }
 
@@ -379,10 +362,7 @@ mod tests {
         let pool = BufferPool::new(64, 2);
         let shard_idx = pool.shard_index();
         {
-            let mut free = pool.inner.shards[shard_idx]
-                .free
-                .lock()
-                .expect("lock shard");
+            let mut free = pool.inner.shards[shard_idx].free.lock();
             free.push(vec![0; 8]);
         }
         pool.inner.total_free.store(1, Ordering::Relaxed);
@@ -406,10 +386,7 @@ mod tests {
         let pool = BufferPool::new(64, 2);
         let fallback = (pool.shard_index() + 1) % pool.inner.shards.len();
         {
-            let mut free = pool.inner.shards[fallback]
-                .free
-                .lock()
-                .expect("lock fallback shard");
+            let mut free = pool.inner.shards[fallback].free.lock();
             free.push(vec![0; 8]);
         }
         pool.inner.total_free.store(1, Ordering::Relaxed);
@@ -433,7 +410,6 @@ mod tests {
         let taken = pool.inner.shards[affine]
             .free
             .lock()
-            .expect("lock affine shard")
             .pop()
             .expect("recycled buffer");
         pool.inner.total_free.fetch_sub(1, Ordering::Relaxed);

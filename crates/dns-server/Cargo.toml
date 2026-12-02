@@ -30,6 +30,7 @@ tracing.workspace = true
 bytes = "1.10"
 hickory-proto.workspace = true
 ipnet.workspace = true
+parking_lot = "0.12"
 
 [features]
 # Bench-only instrumentation (BENCH_PHASES=1 in scripts/bench-loopback.sh):

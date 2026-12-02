@@ -327,6 +327,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "parking_lot",
  "rustls",
  "socket2",
  "thiserror",
@@ -388,6 +389,7 @@ version = "0.6.10"
 dependencies = [
  "data-encoding",
  "dns-proto",
+ "parking_lot",
  "ring",
  "sha1",
  "thiserror",
@@ -411,6 +413,7 @@ dependencies = [
  "dns-proto",
  "hickory-proto",
  "ipnet",
+ "parking_lot",
  "rand 0.9.5",
  "ring",
  "thiserror",
@@ -423,6 +426,7 @@ name = "dns-proto"
 version = "0.6.10"
 dependencies = [
  "hickory-proto",
+ "parking_lot",
  "thiserror",
 ]
 
@@ -459,6 +463,7 @@ dependencies = [
  "ipnet",
  "libc",
  "nix",
+ "parking_lot",
  "rcgen",
  "ring",
  "rustls",

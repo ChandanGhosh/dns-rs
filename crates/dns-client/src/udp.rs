@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use dns_proto::buffer_pool::{BufferPool, PooledReply};
+use parking_lot::Mutex;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
@@ -193,16 +194,13 @@ impl UdpClient {
         let idx = shard_index(self.pool.shards.len(), server);
         self.pool.shards[idx]
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
             .get_mut(&server)
             .and_then(Vec::pop)
     }
 
     fn put(&self, server: SocketAddr, socket: UdpSocket) {
         let idx = shard_index(self.pool.shards.len(), server);
-        let mut pool = self.pool.shards[idx]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut pool = self.pool.shards[idx].lock();
         if let Some(idle) = pool.get_mut(&server) {
             push_idle(idle, socket, self.pool.idle_per_server);
             return;
@@ -337,7 +335,7 @@ mod tests {
         // Fill every shard to capacity; `put` only needs a full map to
         // exercise eviction.
         for shard in client.pool.shards.iter() {
-            let mut map = shard.lock().unwrap_or_else(|error| error.into_inner());
+            let mut map = shard.lock();
             for port in 0..limit {
                 map.insert(SocketAddr::from(([127, 0, 0, 1], port as u16)), Vec::new());
             }
@@ -348,9 +346,7 @@ mod tests {
         client.put(server, socket);
 
         let idx = shard_index(client.pool.shards.len(), server);
-        let map = client.pool.shards[idx]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let map = client.pool.shards[idx].lock();
         assert_eq!(map.len(), limit);
         assert!(map.contains_key(&server));
     }

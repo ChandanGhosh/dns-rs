@@ -8,9 +8,10 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -143,16 +144,13 @@ impl TcpClient {
         let idx = self.pool.shard_idx(server);
         self.pool.shards[idx]
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
             .get_mut(&server)
             .and_then(Vec::pop)
     }
 
     fn put(&self, server: SocketAddr, stream: TcpStream) {
         let idx = self.pool.shard_idx(server);
-        let mut pool = self.pool.shards[idx]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut pool = self.pool.shards[idx].lock();
         if let Some(idle) = pool.get_mut(&server) {
             push_idle(idle, stream, self.pool.idle_per_server);
             return;
@@ -163,10 +161,7 @@ impl TcpClient {
 
     fn clear(&self, server: SocketAddr) {
         let idx = self.pool.shard_idx(server);
-        self.pool.shards[idx]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&server);
+        self.pool.shards[idx].lock().remove(&server);
     }
 }
 

@@ -13,6 +13,7 @@ dns-client.workspace = true
 dns-dnssec.workspace = true
 dns-proto.workspace = true
 ipnet.workspace = true
+parking_lot = "0.12"
 ring.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

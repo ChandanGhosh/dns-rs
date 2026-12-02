@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -22,6 +22,7 @@ use dns_proto::{
     ResponseCode, SVCB, SvcParamValue,
 };
 use ipnet::IpNet;
+use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -547,10 +548,7 @@ struct RefreshGuard {
 
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
-        self.inflight
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&self.key);
+        self.inflight.lock().remove(&self.key);
     }
 }
 
@@ -1339,10 +1337,7 @@ impl QueryPipeline {
     fn spawn_refresh(&self, query: &Query, do_bit: bool) {
         let key = Self::coalesce_key(query, do_bit, false);
         {
-            let mut inflight = self
-                .prefetch_inflight
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut inflight = self.prefetch_inflight.lock();
             if !inflight.insert(key.clone()) {
                 return;
             }

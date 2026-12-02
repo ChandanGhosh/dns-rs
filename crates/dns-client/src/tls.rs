@@ -9,9 +9,10 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use rustls::ClientConfig;
 use rustls::RootCertStore;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -192,18 +193,12 @@ impl TlsClient {
 
     fn take(&self, key: &PoolKey) -> Option<TlsStream<TcpStream>> {
         let idx = self.pool.shard_idx(key);
-        self.pool.shards[idx]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get_mut(key)
-            .and_then(Vec::pop)
+        self.pool.shards[idx].lock().get_mut(key).and_then(Vec::pop)
     }
 
     fn put(&self, key: PoolKey, stream: TlsStream<TcpStream>) {
         let idx = self.pool.shard_idx(&key);
-        let mut pool = self.pool.shards[idx]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut pool = self.pool.shards[idx].lock();
         if let Some(idle) = pool.get_mut(&key) {
             push_idle(idle, stream, self.pool.idle_per_server);
             return;
@@ -217,10 +212,7 @@ impl TlsClient {
     /// queries open fresh ones instead of retrying on stale pooled sockets.
     fn clear(&self, key: &PoolKey) {
         let idx = self.pool.shard_idx(key);
-        self.pool.shards[idx]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(key);
+        self.pool.shards[idx].lock().remove(key);
     }
 }
 /// Build a rustls client configuration with optional system roots and a PEM

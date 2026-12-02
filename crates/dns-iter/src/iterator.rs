@@ -17,6 +17,7 @@ use dns_proto::{
     Edns, Message, MessageType, Name, OpCode, Query, RData, Record, RecordType, ResponseCode,
 };
 use ipnet::IpNet;
+use parking_lot::RwLock;
 use rand::Rng;
 use tracing::{debug, info, trace, warn};
 
@@ -304,7 +305,7 @@ pub struct IteratorResolver {
     pub(crate) rrsets: Option<Arc<RrsetCache>>,
     pub(crate) infra: Option<Arc<InfraCache>>,
     pub(crate) zones: Arc<std::sync::Mutex<ZoneCache>>,
-    pub(crate) prime_state: Arc<std::sync::RwLock<RootPrimeState>>,
+    pub(crate) prime_state: Arc<RwLock<RootPrimeState>>,
     prime_lock: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     pub(crate) test_udp: Option<Arc<TestUdp>>,
@@ -486,7 +487,7 @@ impl IteratorResolver {
             rrsets: None,
             infra: None,
             zones: Arc::new(std::sync::Mutex::new(ZoneCache::default())),
-            prime_state: Arc::new(std::sync::RwLock::new(RootPrimeState::default())),
+            prime_state: Arc::new(RwLock::new(RootPrimeState::default())),
             prime_lock: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             test_udp: None,
@@ -1776,10 +1777,7 @@ impl IteratorResolver {
             return pinned.clone();
         }
         {
-            let state = self
-                .prime_state
-                .read()
-                .unwrap_or_else(|error| error.into_inner());
+            let state = self.prime_state.read();
             if !state.servers.is_empty() {
                 return state.servers.clone();
             }
@@ -1800,10 +1798,7 @@ impl IteratorResolver {
             return Ok(());
         }
         {
-            let state = self
-                .prime_state
-                .read()
-                .unwrap_or_else(|error| error.into_inner());
+            let state = self.prime_state.read();
             if state
                 .last_success
                 .is_some_and(|at| at.elapsed() < ROOT_PRIME_INTERVAL)
@@ -1834,10 +1829,7 @@ impl IteratorResolver {
 
         // Another caller may have completed priming while we waited.
         {
-            let state = self
-                .prime_state
-                .read()
-                .unwrap_or_else(|error| error.into_inner());
+            let state = self.prime_state.read();
             if state
                 .last_success
                 .is_some_and(|at| at.elapsed() < ROOT_PRIME_INTERVAL)
@@ -1846,10 +1838,7 @@ impl IteratorResolver {
             }
         }
         {
-            let mut state = self
-                .prime_state
-                .write()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut state = self.prime_state.write();
             state.last_attempt = Some(Instant::now());
         }
 
@@ -1905,10 +1894,7 @@ impl IteratorResolver {
             }
 
             {
-                let mut state = self
-                    .prime_state
-                    .write()
-                    .unwrap_or_else(|error| error.into_inner());
+                let mut state = self.prime_state.write();
                 state.servers = servers.clone();
                 state.last_success = Some(Instant::now());
             }
@@ -3762,14 +3748,7 @@ mod tests {
         let error = resolver.prime().await.expect_err("no glue");
         assert!(matches!(error, ResolveError::InvalidResponse(_)), "{error}");
 
-        assert!(
-            resolver
-                .prime_state
-                .read()
-                .expect("prime state")
-                .last_success
-                .is_none()
-        );
+        assert!(resolver.prime_state.read().last_success.is_none());
     }
 
     #[tokio::test]
@@ -4542,7 +4521,7 @@ mod tests {
         };
         let resolver = scripted_resolver(config, script);
         {
-            let mut state = resolver.prime_state.write().expect("prime state lock");
+            let mut state = resolver.prime_state.write();
             state.servers = vec![root];
             state.last_success = Some(Instant::now() - Duration::from_secs(86_400));
             state.last_attempt = None;
@@ -4766,7 +4745,7 @@ mod tests {
         };
         let resolver = IteratorResolver::with_config(config, None).expect("resolver");
         {
-            let mut state = resolver.prime_state.write().expect("prime state lock");
+            let mut state = resolver.prime_state.write();
             state.last_success = Some(Instant::now() - Duration::from_secs(3_600));
             state.last_attempt = Some(Instant::now());
         }
@@ -4776,7 +4755,7 @@ mod tests {
             .expect("recent attempt is kept");
 
         {
-            let mut state = resolver.prime_state.write().expect("prime state lock");
+            let mut state = resolver.prime_state.write();
             state.last_success = Some(Instant::now());
             state.last_attempt = None;
         }

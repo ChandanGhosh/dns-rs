@@ -196,11 +196,7 @@ mod tests {
             assert!(jar.validate_response(server, Some(&edns)));
         }
 
-        let stored = jar
-            .server_cookies
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .len();
+        let stored = jar.server_cookies.lock().expect("cookie jar").len();
         assert_eq!(stored, MAX_SERVER_COOKIES);
     }
 

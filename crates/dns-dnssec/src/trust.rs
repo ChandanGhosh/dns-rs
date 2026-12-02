@@ -1,12 +1,13 @@
 //! Built-in trust anchors and trust-anchor file parsing.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock};
 
 use data_encoding::{BASE64, HEXLOWER};
 use dns_proto::{
     Algorithm, DNSKEY, DNSSECRData, DS, DigestType, Name, PublicKeyBuf, RData, Record,
 };
+use parking_lot::RwLock;
 
 /// Root KSK-2017 (key tag 20326), algorithm 8 (RSA/SHA-256).
 pub const ROOT_KSK_2017: &str = "AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbzxeF3+/4RgWOq7HrxRixHlFlExOLAJr5emLvN7SWXgnLh4+B5xQlNVz8Og8kvArMtNROxVQuCaSnIDdD5LKyWbRd2n9WGe2R8PzgCmr3EgVLrjyBxWezF0jLHwVN8efS3rCj/EWgvIWgb9tarpVUDK/b58Da+sqqls3eNbuv7pr+eoZG+SrDK6nWeL3c6H5Apxz7LjVc1uTIdsIXxuOLYA4/ilBmSVIzuDWfdRUfhHdY6+cn8HFRm+2hM8AnXGXws9555KrUB5qihylGa8subX2Nn6UwNR1AkUTV74bU=";
@@ -99,10 +100,7 @@ impl TrustStore {
 
     /// Add or extend the anchor for a zone.
     pub fn insert(&self, anchor: TrustAnchor) {
-        let mut anchors = self
-            .anchors
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut anchors = self.anchors.write();
         if let Some(existing) = anchors
             .iter_mut()
             .find(|existing| existing.name == anchor.name)
@@ -119,10 +117,7 @@ impl TrustStore {
     /// This is used by RFC 5011 maintenance, where the set of trusted keys is
     /// authoritative rather than additive.
     pub fn replace(&self, anchor: TrustAnchor) {
-        let mut anchors = self
-            .anchors
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut anchors = self.anchors.write();
         if let Some(existing) = anchors
             .iter_mut()
             .find(|existing| existing.name == anchor.name)
@@ -137,7 +132,6 @@ impl TrustStore {
     pub fn anchor_for(&self, zone: &Name) -> Option<TrustAnchor> {
         self.anchors
             .read()
-            .unwrap_or_else(|error| error.into_inner())
             .iter()
             .find(|anchor| anchor.name == *zone)
             .cloned()
@@ -145,10 +139,7 @@ impl TrustStore {
 
     /// All configured anchors.
     pub fn anchors(&self) -> Vec<TrustAnchor> {
-        self.anchors
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        self.anchors.read().clone()
     }
 
     /// Whether an anchor at or below `domain` covers `name`.
@@ -159,17 +150,13 @@ impl TrustStore {
     pub fn anchor_within(&self, domain: &Name, name: &Name) -> bool {
         self.anchors
             .read()
-            .unwrap_or_else(|error| error.into_inner())
             .iter()
             .any(|anchor| domain.zone_of(&anchor.name) && anchor.name.zone_of(name))
     }
 
     /// Whether the store contains no anchors.
     pub fn is_empty(&self) -> bool {
-        self.anchors
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_empty()
+        self.anchors.read().is_empty()
     }
 }
 

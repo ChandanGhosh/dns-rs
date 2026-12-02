@@ -1,10 +1,11 @@
 //! Single-flight registry: coalesce identical concurrent queries.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
 use dns_proto::Name;
+use parking_lot::Mutex;
 use tokio::sync::watch;
 
 /// Identity of a single-flight query.
@@ -100,7 +101,7 @@ impl QueryRegistry {
             .inflight
             .entry(key.clone())
             .or_insert_with(|| Arc::new(Mutex::new(None)));
-        let mut guard = entry.lock().unwrap_or_else(|error| error.into_inner());
+        let mut guard = entry.lock();
 
         if let Some(inflight) = guard.as_ref() {
             self.counters.followers.fetch_add(1, Ordering::Relaxed);
@@ -355,7 +356,7 @@ mod tests {
                 .inflight
                 .get(&key())
                 .expect("leader entry is registered");
-            let guard = entry.lock().unwrap_or_else(|error| error.into_inner());
+            let guard = entry.lock();
             guard
                 .as_ref()
                 .expect("leader registered an in-flight entry")
