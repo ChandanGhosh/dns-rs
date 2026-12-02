@@ -12,10 +12,9 @@ use std::time::{Duration, Instant};
 
 use dns_cache::{InfraCache, RrsetCache};
 use dns_client::{HttpsClient, TcpClient, TlsClient, UdpClient};
-use dns_dnssec::{MAX_NSEC3_ITERATIONS, Security, TrustStore, rrsig_of};
+use dns_dnssec::{MAX_NSEC3_ITERATIONS, Security, TrustStore};
 use dns_proto::{
     Edns, Message, MessageType, Name, OpCode, Query, RData, Record, RecordType, ResponseCode,
-    decode, encode,
 };
 use ipnet::IpNet;
 use rand::Rng;
@@ -293,6 +292,7 @@ impl Default for IteratorConfig {
     }
 }
 
+/// Iterative DNS resolver.
 #[derive(Clone)]
 pub struct IteratorResolver {
     pub(crate) udp: UdpClient,
@@ -434,10 +434,21 @@ fn note_origins(origins: &mut HashMap<Name, Name>, records: &[Record], zone: Opt
 }
 
 impl IteratorResolver {
-    pub fn new() -> std::io::Result<Self> {
+    /// Create a resolver with default configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the default DNS clients cannot be initialised.
+    pub fn try_new() -> std::io::Result<Self> {
         Self::with_config(IteratorConfig::default(), None)
     }
 
+    /// Create a resolver with explicit configuration and an optional source
+    /// bind address.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configured DNS clients cannot be initialised.
     pub fn with_config(
         config: IteratorConfig,
         bind_addr: Option<SocketAddr>,
@@ -454,15 +465,19 @@ impl IteratorResolver {
                 .any(|server| server.transport == ForwardTransport::Https)
         });
         let tls = needs_tls
-            .then(|| TlsClient::new(config.tls_cert_bundle.as_deref(), config.tls_use_system_ca))
+            .then(|| {
+                TlsClient::try_new(config.tls_cert_bundle.as_deref(), config.tls_use_system_ca)
+            })
             .transpose()
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
         let https = needs_https
-            .then(|| HttpsClient::new(config.tls_cert_bundle.as_deref(), config.tls_use_system_ca))
+            .then(|| {
+                HttpsClient::try_new(config.tls_cert_bundle.as_deref(), config.tls_use_system_ca)
+            })
             .transpose()
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
         Ok(Self {
-            udp: UdpClient::new(bind_addr)?,
+            udp: UdpClient::try_new(bind_addr)?,
             tcp: TcpClient::new(),
             tls,
             https,
@@ -487,6 +502,7 @@ impl IteratorResolver {
         self
     }
 
+    /// Return the cookie jar used for outgoing queries.
     pub fn cookies(&self) -> &CookieJar {
         &self.cookies
     }
@@ -1261,8 +1277,8 @@ impl IteratorResolver {
             false,
         );
         query.metadata.checking_disabled = context.checking_disabled;
-        let wire =
-            encode(&query).map_err(|error| ResolveError::InvalidResponse(error.to_string()))?;
+        let wire = dns_proto::encode(&query)
+            .map_err(|error| ResolveError::InvalidResponse(error.to_string()))?;
         let timeout = remaining(context.deadline, TCP_TIMEOUT);
         if timeout.is_zero() {
             return Err(ResolveError::Timeout);
@@ -1295,7 +1311,7 @@ impl IteratorResolver {
                 ForwardTransport::Plain => unreachable!("plain forwarders use exchange"),
             };
 
-        let response = decode(&response_wire)
+        let response = dns_proto::decode(&response_wire)
             .map_err(|error| ResolveError::InvalidResponse(error.to_string()))?;
         if !self.response_valid(
             &query,
@@ -1531,15 +1547,15 @@ impl IteratorResolver {
 
         if response.metadata.truncation {
             debug!(%server, "truncated UDP response; retrying over TCP");
-            let wire =
-                encode(&query).map_err(|error| ResolveError::InvalidResponse(error.to_string()))?;
+            let wire = dns_proto::encode(&query)
+                .map_err(|error| ResolveError::InvalidResponse(error.to_string()))?;
             let wire = self
                 .tcp
                 .send_recv(server, &wire, remaining(context.deadline, TCP_TIMEOUT))
                 .await
                 .map_err(|error| ResolveError::Io(error.to_string()))?;
-            let response =
-                decode(&wire).map_err(|error| ResolveError::InvalidResponse(error.to_string()))?;
+            let response = dns_proto::decode(&wire)
+                .map_err(|error| ResolveError::InvalidResponse(error.to_string()))?;
             if !self.response_valid(
                 &query,
                 &sent_name,
@@ -1584,14 +1600,14 @@ impl IteratorResolver {
         if timeout.is_zero() {
             return Err(ResolveError::Timeout);
         }
-        let wire =
-            encode(query).map_err(|error| ResolveError::InvalidResponse(error.to_string()))?;
+        let wire = dns_proto::encode(query)
+            .map_err(|error| ResolveError::InvalidResponse(error.to_string()))?;
         let wire = self
             .udp
             .send_recv(server, &wire, timeout)
             .await
             .map_err(|error| ResolveError::Io(error.to_string()))?;
-        decode(&wire).map_err(|error| ResolveError::InvalidResponse(error.to_string()))
+        dns_proto::decode(&wire).map_err(|error| ResolveError::InvalidResponse(error.to_string()))
     }
 
     /// UDP exchange with one retry after a timeout.
@@ -2166,7 +2182,7 @@ impl IteratorResolver {
 
 impl Default for IteratorResolver {
     fn default() -> Self {
-        Self::new().expect("failed to create resolver")
+        Self::try_new().expect("failed to create resolver")
     }
 }
 
@@ -2186,7 +2202,7 @@ fn select_rrset(answers: &[Record], name: &Name, qtype: RecordType) -> Vec<Recor
             continue;
         }
         if record.record_type() == RecordType::RRSIG
-            && rrsig_of(record).is_some_and(|sig| sig.input().type_covered == qtype)
+            && dns_dnssec::rrsig_of(record).is_some_and(|sig| sig.input().type_covered == qtype)
         {
             selected.push(record.clone());
         }
@@ -2201,7 +2217,8 @@ fn rrsigs_for(answers: &[Record], name: &Name, covered: RecordType) -> Vec<Recor
         .filter(|record| {
             &record.name == name
                 && record.record_type() == RecordType::RRSIG
-                && rrsig_of(record).is_some_and(|sig| sig.input().type_covered == covered)
+                && dns_dnssec::rrsig_of(record)
+                    .is_some_and(|sig| sig.input().type_covered == covered)
         })
         .cloned()
         .collect()
@@ -2437,7 +2454,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_query_without_local_forwarder_is_refused() {
-        let resolver = IteratorResolver::new().expect("resolver");
+        let resolver = IteratorResolver::try_new().expect("resolver");
 
         let response = resolver
             .resolve("1.1.10.in-addr.arpa.", RecordType::PTR)

@@ -10,12 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use data_encoding::BASE64URL_NOPAD;
-use dns_cache::response_ttl;
-use dns_proto::decode;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE};
-use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
@@ -90,7 +87,7 @@ pub async fn run(
                                             }
                                         };
 
-                                    let service = service_fn(move |request| {
+                                    let service = hyper::service::service_fn(move |request| {
                                         handle(request, pipeline.clone(), client, endpoint.clone())
                                     });
                                     let mut builder = Builder::new(TokioExecutor::new());
@@ -196,11 +193,11 @@ where
         .await
         .ok_or(StatusCode::FORBIDDEN)?;
 
-    let max_age = decode(&response)
+    let max_age = dns_proto::decode(&response)
         .ok()
         .map(|message| {
             let server = &pipeline.config().server;
-            response_ttl(
+            dns_cache::response_ttl(
                 &message,
                 0,
                 server.cache_max_ttl,

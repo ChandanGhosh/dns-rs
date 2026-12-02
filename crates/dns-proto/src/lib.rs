@@ -28,6 +28,7 @@ pub mod buffer_pool;
 
 /// Errors produced while decoding or encoding DNS messages.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum WireError {
     /// The bytes are not a complete, well-formed DNS message.
     #[error("failed to decode DNS message: {0}")]

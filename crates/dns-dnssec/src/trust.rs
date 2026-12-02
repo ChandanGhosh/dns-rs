@@ -175,6 +175,7 @@ impl TrustStore {
 
 /// Errors while parsing trust anchors.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum TrustAnchorError {
     /// The anchor file could not be read.
     #[error("failed to read trust anchor file {path}: {source}")]

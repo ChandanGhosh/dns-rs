@@ -34,10 +34,10 @@ fn report_line(count: u64) -> String {
     format!("stats allocs={count}")
 }
 
-// The workspace bans `unsafe` by default, but a `GlobalAlloc` wrapper is
-// necessarily unsafe: every method hands the caller's raw pointer and layout
-// straight to the inner allocator, preserving exactly the contract the trait
-// prescribes, with no additional invariants of its own.
+// SAFETY: a `GlobalAlloc` wrapper is necessarily unsafe, but every method
+// hands the caller's raw pointer and layout straight to the inner allocator,
+// preserving exactly the contract the trait prescribes with no additional
+// invariants of its own.
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingMiMalloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {

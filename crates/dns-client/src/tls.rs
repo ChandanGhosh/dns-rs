@@ -15,8 +15,7 @@ use std::time::Duration;
 use rustls::ClientConfig;
 use rustls::RootCertStore;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::verify_server_cert_signed_by_trust_anchor;
-use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::ServerName;
 use rustls::pki_types::UnixTime;
@@ -91,6 +90,7 @@ impl ConnectionPool {
     }
 }
 
+/// DNS-over-TLS client with a pooled connection cache.
 #[derive(Clone)]
 pub struct TlsClient {
     connector: TlsConnector,
@@ -102,7 +102,11 @@ pub struct TlsClient {
 
 impl TlsClient {
     /// Create a client that verifies servers against the configured roots.
-    pub fn new(ca_bundle: Option<&Path>, use_system_ca: bool) -> Result<Self, ClientError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the trust roots or TLS configuration cannot be built.
+    pub fn try_new(ca_bundle: Option<&Path>, use_system_ca: bool) -> Result<Self, ClientError> {
         let roots = load_roots(ca_bundle, use_system_ca)?;
         let config = client_config_with_roots(roots.clone(), &[])?;
         let without_name = chain_only_client_config(roots, &[])?;
@@ -320,7 +324,7 @@ impl ServerCertVerifier for ChainOnlyVerifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, RustlsError> {
         let certificate = ParsedCertificate::try_from(end_entity)?;
-        verify_server_cert_signed_by_trust_anchor(
+        rustls::client::verify_server_cert_signed_by_trust_anchor(
             &certificate,
             &self.roots,
             intermediates,
@@ -336,7 +340,7 @@ impl ServerCertVerifier for ChainOnlyVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls12_signature(message, cert, dss, &self.supported)
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.supported)
     }
 
     fn verify_tls13_signature(
@@ -345,7 +349,7 @@ impl ServerCertVerifier for ChainOnlyVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls13_signature(message, cert, dss, &self.supported)
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.supported)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -369,8 +373,8 @@ mod tests {
         assert!(!load_roots(None, true).expect("system roots").is_empty());
         let error = load_roots(None, false).expect_err("no trust anchors");
         assert!(error.to_string().contains("no upstream CA certificates"));
-        assert!(TlsClient::new(None, true).is_ok());
-        assert!(TlsClient::new(None, false).is_err());
+        assert!(TlsClient::try_new(None, true).is_ok());
+        assert!(TlsClient::try_new(None, false).is_err());
     }
 
     #[test]
@@ -426,7 +430,7 @@ mod tests {
         let server = listener.local_addr().expect("address");
         drop(listener);
 
-        let client = TlsClient::new(None, true).expect("client");
+        let client = TlsClient::try_new(None, true).expect("client");
         for name in [Some("localhost"), None] {
             let error = client
                 .send_recv(server, name, &[0u8; 12], Duration::from_millis(200))
@@ -444,7 +448,7 @@ mod tests {
             let _ = listener.accept().await;
         });
 
-        let client = TlsClient::new(None, true).expect("client");
+        let client = TlsClient::try_new(None, true).expect("client");
         let error = client
             .connect(server, Some("bad\0name"), Duration::from_secs(1))
             .await

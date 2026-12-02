@@ -18,6 +18,7 @@ use std::time::Duration;
 
 /// Errors that terminate a resolution.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ResolveError {
     #[error("query cycle detected")]
     Cycle,

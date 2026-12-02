@@ -25,6 +25,7 @@ use crate::{
 
 /// An error from binding or running the control socket.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ControlError {
     /// The configured path is not absolute.
     #[error("control socket path must be absolute: {0}")]

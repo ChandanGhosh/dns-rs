@@ -4,6 +4,7 @@ use crate::Config;
 
 /// A fatal configuration error.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// A configuration file could not be read.
     #[error("failed to read {path}: {source}")]

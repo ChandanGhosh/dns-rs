@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// Linux exposes the kernel routing table through `procfs`; other platforms
 /// return no gateways, which makes local namespaces fail closed instead of
 /// leaking a query to a public resolver.
+#[must_use]
 pub fn default_gateways() -> Vec<IpAddr> {
     gateways_from_tables(
         fs::read_to_string("/proc/net/route").ok().as_deref(),

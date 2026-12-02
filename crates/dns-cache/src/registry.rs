@@ -7,6 +7,7 @@ use dashmap::DashMap;
 use dns_proto::Name;
 use tokio::sync::watch;
 
+/// Identity of a single-flight query.
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub struct QueryKey {
     /// Query name; `Name` compares case-insensitively, so keys match without
@@ -55,6 +56,7 @@ struct InFlight {
     tx: watch::Sender<Option<Arc<Vec<u8>>>>,
 }
 
+/// Coalesces identical concurrent queries so only one upstream resolution runs.
 #[derive(Clone)]
 pub struct QueryRegistry {
     inflight: Arc<DashMap<QueryKey, Arc<Mutex<Option<InFlight>>>>>,
@@ -71,6 +73,7 @@ impl std::fmt::Debug for QueryRegistry {
 }
 
 impl QueryRegistry {
+    /// Create an empty registry.
     pub fn new() -> Self {
         Self {
             inflight: Arc::new(DashMap::new()),
@@ -130,6 +133,7 @@ impl Default for QueryRegistry {
     }
 }
 
+/// Whether a caller became the leader for a query or joined an existing one.
 #[derive(Debug)]
 pub enum RegistryEntry {
     Leader(LeaderGuard),
@@ -149,6 +153,7 @@ pub struct LeaderGuard {
 }
 
 impl LeaderGuard {
+    /// Publish `response` to followers and release the in-flight entry.
     pub fn complete(mut self, response: Arc<Vec<u8>>) {
         // `send` refuses to store the value while no follower is subscribed,
         // but a follower may subscribe between this publish and the entry's

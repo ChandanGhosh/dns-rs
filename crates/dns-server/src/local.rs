@@ -52,10 +52,11 @@ impl Zone {
         records.entry(record.name.clone()).or_default().push(record);
     }
 
-    fn records_for(&self, name: &Name) -> Option<&Vec<Record>> {
+    fn records_for(&self, name: &Name) -> Option<&[Record]> {
         self.records
             .as_deref()
             .and_then(|records| records.get(name))
+            .map(Vec::as_slice)
     }
 
     fn soa(&self) -> Option<&Record> {
@@ -524,7 +525,7 @@ fn records_match(records: &[Record], qtype: RecordType) -> bool {
         })
 }
 
-fn answer_from(zone: &Zone, records: Option<&Vec<Record>>, query: &Query) -> LocalAction {
+fn answer_from(zone: &Zone, records: Option<&[Record]>, query: &Query) -> LocalAction {
     let Some(records) = records else {
         return LocalAction::Answer(Box::new(negative(zone, query, ResponseCode::NoError)));
     };

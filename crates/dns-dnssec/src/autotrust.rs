@@ -611,6 +611,7 @@ pub fn unix_now() -> u64 {
 
 /// Errors while loading or saving an auto-trust-anchor file.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum AutoTrustError {
     /// The file could not be read or written.
     #[error("auto-trust-anchor file {path}: {source}")]

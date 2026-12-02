@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use dns_config::ServerConfig;
 use rustls::ServerConfig as RustlsServerConfig;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::TlsAcceptor;
 
 use crate::ServerError;

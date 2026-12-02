@@ -100,6 +100,7 @@ impl From<DnssecError> for BogusReason {
 
 /// DNSSEC-related failures.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DnssecError {
     /// The public key is malformed.
     #[error("invalid public key")]

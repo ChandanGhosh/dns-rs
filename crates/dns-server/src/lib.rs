@@ -52,6 +52,7 @@ pub use phase::spawn_reporter;
 
 /// Errors that stop the server.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ServerError {
     /// A listener could not be created or serviced.
     #[error("server I/O error: {0}")]

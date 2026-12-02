@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use moka::sync::Cache;
 
+/// Per-upstream infrastructure state: smoothed RTT, failure counters,
+/// lameness, backoff, and capability flags.
 #[derive(Clone, Debug)]
 pub struct InfraEntry {
     pub rtt: Duration,
@@ -66,6 +68,7 @@ fn schedule_backoff(entry: &mut InfraEntry) {
     entry.retry_at = Some(Instant::now() + backoff_delay(attempts));
 }
 
+/// Tracks per-upstream infrastructure state for server selection and reporting.
 #[derive(Clone)]
 pub struct InfraCache {
     // `SocketAddr` is `Hash + Eq`, so keying by it directly avoids the
@@ -97,6 +100,7 @@ impl InfraCache {
         }
     }
 
+    /// Return the cached infrastructure entry for `addr`, if present.
     pub fn get(&self, addr: &SocketAddr) -> Option<InfraEntry> {
         self.cache.get(addr)
     }
@@ -110,6 +114,8 @@ impl InfraCache {
         self.cache.insert(*addr, entry);
     }
 
+    /// Fold a new round-trip sample into `addr`'s smoothed RTT and clear its
+    /// failure state.
     pub fn update_rtt(&self, addr: &SocketAddr, rtt: Duration) {
         let mut entry = self.entry(addr);
         // Exponential moving average.
@@ -125,6 +131,8 @@ impl InfraCache {
         self.store(addr, entry);
     }
 
+    /// Record a timeout for `addr`, mark it lame after repeated timeouts, and
+    /// schedule a retry backoff.
     pub fn record_timeout(&self, addr: &SocketAddr) {
         let mut entry = self.entry(addr);
         entry.timeouts = entry.timeouts.saturating_add(1);
@@ -147,6 +155,7 @@ impl InfraCache {
         self.store(addr, entry);
     }
 
+    /// Mark `addr` lame and back it off for the maximum retry delay.
     pub fn mark_lame(&self, addr: &SocketAddr) {
         let mut entry = self.entry(addr);
         entry.lame = true;
@@ -154,6 +163,7 @@ impl InfraCache {
         self.store(addr, entry);
     }
 
+    /// Return whether `addr` has been marked lame.
     pub fn is_lame(&self, addr: &SocketAddr) -> bool {
         self.get(addr).is_some_and(|entry| entry.lame)
     }
@@ -211,10 +221,12 @@ impl InfraCache {
         )
     }
 
+    /// Return whether `addr` is believed to preserve QNAME case (DNS 0x20).
     pub fn caps_supported(&self, addr: &SocketAddr) -> bool {
         self.get(addr).is_none_or(|entry| entry.caps_ok)
     }
 
+    /// Record that `addr` does not preserve QNAME case.
     pub fn mark_caps_unsupported(&self, addr: &SocketAddr) {
         let mut entry = self.entry(addr);
         entry.caps_ok = false;

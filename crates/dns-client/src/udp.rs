@@ -100,7 +100,11 @@ pub struct UdpClient {
 
 impl UdpClient {
     /// Create a client, optionally binding outgoing sockets to `bind_addr`.
-    pub fn new(bind_addr: Option<SocketAddr>) -> std::io::Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying socket pool cannot be initialised.
+    pub fn try_new(bind_addr: Option<SocketAddr>) -> std::io::Result<Self> {
         Ok(Self {
             bind_addr: bind_addr.map(|addr| addr.ip()),
             pool: SocketPool::default(),
@@ -224,7 +228,7 @@ mod tests {
             .expect("bind");
         let addr = server.local_addr().expect("addr");
 
-        let client = UdpClient::new(None).expect("client");
+        let client = UdpClient::try_new(None).expect("client");
         let query = [0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         let error = client
             .send_recv(addr, &query, Duration::from_millis(50))
@@ -250,7 +254,7 @@ mod tests {
             listener.send_to(&buf[..len], peer).await.expect("send");
         });
 
-        let client = UdpClient::new(None).expect("client");
+        let client = UdpClient::try_new(None).expect("client");
         let query = [0xaa, 0xbb, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         let first = client
             .send_recv(addr, &query, Duration::from_secs(1))
@@ -292,7 +296,7 @@ mod tests {
             listener.send_to(&query, peer).await.expect("send reply");
         });
 
-        let client = UdpClient::new(None).expect("client");
+        let client = UdpClient::try_new(None).expect("client");
         let query = [0xaa, 0xbb, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         let reply = client
             .send_recv(addr, &query, Duration::from_secs(2))
@@ -317,7 +321,7 @@ mod tests {
                 .expect("send reply");
         });
 
-        let client = UdpClient::new(None).expect("client");
+        let client = UdpClient::try_new(None).expect("client");
         let error = client
             .send_recv(addr, &[0x42], Duration::from_millis(100))
             .await
@@ -328,7 +332,7 @@ mod tests {
 
     #[tokio::test]
     async fn pool_bounds_the_tracked_server_count() {
-        let client = UdpClient::new(None).expect("client");
+        let client = UdpClient::try_new(None).expect("client");
         let limit = client.pool.servers_per_shard;
         // Fill every shard to capacity; `put` only needs a full map to
         // exercise eviction.

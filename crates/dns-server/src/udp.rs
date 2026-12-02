@@ -19,6 +19,12 @@ pub(crate) const MAX_DATAGRAM: usize = 65_535;
 /// Maximum number of replies waiting in spawned send tasks per receive loop.
 const MAX_DEFERRED_SENDS: usize = 1_024;
 
+/// Bind a non-blocking UDP socket for a DNS listener with the requested buffer
+/// sizes.
+///
+/// # Errors
+///
+/// Returns an error if the socket cannot be created, configured, or bound.
 pub fn bind(
     addr: SocketAddr,
     recv_buffer_size: usize,

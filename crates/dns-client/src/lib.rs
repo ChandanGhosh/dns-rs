@@ -47,6 +47,7 @@ impl fmt::Display for Transport {
 
 /// Upstream exchange result
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ClientError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

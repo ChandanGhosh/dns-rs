@@ -308,8 +308,6 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use dns_proto::decode;
-
     use super::*;
 
     fn encoded_query(name: &str, qtype: RecordType) -> Vec<u8> {
@@ -373,7 +371,7 @@ mod tests {
 
         let mut response = Vec::new();
         build_response(&mut response, &query, question_end, &template);
-        let message = decode(&response).expect("response decodes");
+        let message = dns_proto::decode(&response).expect("response decodes");
         assert_eq!(message.queries[0].name.to_ascii(), "N00000.BENCH.TEST.");
 
         let rrset: Vec<Record> = message

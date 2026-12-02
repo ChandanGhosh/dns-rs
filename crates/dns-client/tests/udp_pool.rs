@@ -38,7 +38,7 @@ async fn sequential_queries_reuse_one_socket() {
         })
     };
 
-    let client = UdpClient::new(None).expect("client");
+    let client = UdpClient::try_new(None).expect("client");
     for id in [1u8, 2u8] {
         let query = [id, 0, 0, 0];
         let response = client
@@ -79,7 +79,7 @@ async fn stale_wrong_txid_datagram_is_skipped() {
         let _ = socket.send_to(&buf[..len], src).await;
     });
 
-    let client = UdpClient::new(None).expect("client");
+    let client = UdpClient::try_new(None).expect("client");
     let query = [0x12, 0x34, 0x01, 0x00];
     let response = client
         .send_recv(server, &query, Duration::from_secs(2))
@@ -115,7 +115,7 @@ async fn timed_out_exchange_socket_is_not_reused() {
         })
     };
 
-    let client = UdpClient::new(None).expect("client");
+    let client = UdpClient::try_new(None).expect("client");
     let timed_out = client
         .send_recv(server, &[1, 0, 0, 0], Duration::from_millis(100))
         .await;

@@ -160,6 +160,7 @@ pub fn extract_referral(
 }
 
 /// Addresses carried by A/AAAA records.
+#[must_use]
 pub fn addresses(records: &[Record]) -> Vec<std::net::IpAddr> {
     records
         .iter()

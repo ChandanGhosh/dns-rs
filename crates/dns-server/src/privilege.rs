@@ -15,7 +15,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
-use nix::unistd::{Gid, Uid, User, chown, initgroups, setgid, setuid};
+use nix::unistd::{Gid, Uid, User};
 
 /// A failure while resolving, chowning for, or switching to the target user.
 #[derive(Debug, thiserror::Error)]
@@ -149,10 +149,12 @@ impl TargetUser {
         if metadata.uid() == self.uid.as_raw() && metadata.gid() == self.gid.as_raw() {
             return Ok(());
         }
-        chown(path, Some(self.uid), Some(self.gid)).map_err(|source| PrivilegeError::Chown {
-            path: path.to_path_buf(),
-            user: self.display.clone(),
-            source,
+        nix::unistd::chown(path, Some(self.uid), Some(self.gid)).map_err(|source| {
+            PrivilegeError::Chown {
+                path: path.to_path_buf(),
+                user: self.display.clone(),
+                source,
+            }
         })
     }
 
@@ -190,9 +192,9 @@ impl TargetUser {
             user: self.display.clone(),
             source,
         };
-        initgroups(&self.name, self.gid).map_err(drop)?;
-        setgid(self.gid).map_err(drop)?;
-        setuid(self.uid).map_err(drop)?;
+        nix::unistd::initgroups(&self.name, self.gid).map_err(drop)?;
+        nix::unistd::setgid(self.gid).map_err(drop)?;
+        nix::unistd::setuid(self.uid).map_err(drop)?;
 
         let uid = Uid::effective();
         let gid = Gid::effective();

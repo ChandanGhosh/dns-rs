@@ -75,12 +75,14 @@ impl ConnectionPool {
     }
 }
 
+/// Plain DNS-over-TCP client with pooled connections.
 #[derive(Clone, Default)]
 pub struct TcpClient {
     pool: ConnectionPool,
 }
 
 impl TcpClient {
+    /// Create a client with an empty connection pool.
     pub fn new() -> Self {
         Self {
             pool: ConnectionPool::new(),

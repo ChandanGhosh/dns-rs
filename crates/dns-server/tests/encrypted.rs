@@ -92,11 +92,11 @@ impl TestServer {
     }
 
     fn tls_client(&self) -> TlsClient {
-        TlsClient::new(Some(&self.cert), false).expect("TLS client")
+        TlsClient::try_new(Some(&self.cert), false).expect("TLS client")
     }
 
     fn https_client(&self) -> HttpsClient {
-        HttpsClient::new(Some(&self.cert), false).expect("HTTPS client")
+        HttpsClient::try_new(Some(&self.cert), false).expect("HTTPS client")
     }
 }
 

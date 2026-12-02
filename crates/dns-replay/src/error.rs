@@ -6,6 +6,7 @@ use crate::parser::ParseError;
 
 /// A replay harness failure.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ReplayError {
     /// The replay file could not be parsed.
     #[error(transparent)]
