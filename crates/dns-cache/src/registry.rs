@@ -1,12 +1,14 @@
 //! Single-flight registry: coalesce identical concurrent queries.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
 use dns_proto::Name;
+use parking_lot::Mutex;
 use tokio::sync::watch;
 
+/// Identity of a single-flight query.
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub struct QueryKey {
     /// Query name; `Name` compares case-insensitively, so keys match without
@@ -55,6 +57,7 @@ struct InFlight {
     tx: watch::Sender<Option<Arc<Vec<u8>>>>,
 }
 
+/// Coalesces identical concurrent queries so only one upstream resolution runs.
 #[derive(Clone)]
 pub struct QueryRegistry {
     inflight: Arc<DashMap<QueryKey, Arc<Mutex<Option<InFlight>>>>>,
@@ -71,6 +74,7 @@ impl std::fmt::Debug for QueryRegistry {
 }
 
 impl QueryRegistry {
+    /// Create an empty registry.
     pub fn new() -> Self {
         Self {
             inflight: Arc::new(DashMap::new()),
@@ -97,7 +101,7 @@ impl QueryRegistry {
             .inflight
             .entry(key.clone())
             .or_insert_with(|| Arc::new(Mutex::new(None)));
-        let mut guard = entry.lock().unwrap_or_else(|error| error.into_inner());
+        let mut guard = entry.lock();
 
         if let Some(inflight) = guard.as_ref() {
             self.counters.followers.fetch_add(1, Ordering::Relaxed);
@@ -130,6 +134,7 @@ impl Default for QueryRegistry {
     }
 }
 
+/// Whether a caller became the leader for a query or joined an existing one.
 #[derive(Debug)]
 pub enum RegistryEntry {
     Leader(LeaderGuard),
@@ -149,6 +154,7 @@ pub struct LeaderGuard {
 }
 
 impl LeaderGuard {
+    /// Publish `response` to followers and release the in-flight entry.
     pub fn complete(mut self, response: Arc<Vec<u8>>) {
         // `send` refuses to store the value while no follower is subscribed,
         // but a follower may subscribe between this publish and the entry's
@@ -350,7 +356,7 @@ mod tests {
                 .inflight
                 .get(&key())
                 .expect("leader entry is registered");
-            let guard = entry.lock().unwrap_or_else(|error| error.into_inner());
+            let guard = entry.lock();
             guard
                 .as_ref()
                 .expect("leader registered an in-flight entry")

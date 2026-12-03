@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 data-encoding.workspace = true
 dns-proto.workspace = true
+parking_lot = "0.12"
 ring.workspace = true
 sha1.workspace = true
 thiserror.workspace = true

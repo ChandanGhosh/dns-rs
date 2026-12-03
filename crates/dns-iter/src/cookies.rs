@@ -19,6 +19,7 @@ const SERVER_COOKIE_LEN: usize = 8;
 /// 32 bytes, so this bounds the jar when a zone rotates nameserver addresses.
 const MAX_SERVER_COOKIES: usize = 4096;
 
+/// Issues and validates DNS COOKIEs and remembers server cookies per upstream.
 #[derive(Clone)]
 pub struct CookieJar {
     key: Arc<hmac::Key>,
@@ -32,6 +33,7 @@ impl std::fmt::Debug for CookieJar {
 }
 
 impl CookieJar {
+    /// Create a jar using `secret` as the client-cookie HMAC key.
     pub fn new(secret: &[u8]) -> Self {
         Self {
             key: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, secret)),
@@ -194,11 +196,7 @@ mod tests {
             assert!(jar.validate_response(server, Some(&edns)));
         }
 
-        let stored = jar
-            .server_cookies
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .len();
+        let stored = jar.server_cookies.lock().expect("cookie jar").len();
         assert_eq!(stored, MAX_SERVER_COOKIES);
     }
 

@@ -271,6 +271,7 @@ impl ThreadCount {
     /// # Returns
     ///
     /// [`Self::Auto`] for zero, otherwise [`Self::Fixed`].
+    #[must_use]
     pub fn from_count(count: usize) -> Self {
         if count == 0 {
             Self::Auto
@@ -306,6 +307,12 @@ impl fmt::Display for ThreadCount {
             Self::Auto => write!(formatter, "auto ({})", self.resolve()),
             Self::Fixed(count) => write!(formatter, "{count}"),
         }
+    }
+}
+
+impl From<usize> for ThreadCount {
+    fn from(count: usize) -> Self {
+        Self::from_count(count)
     }
 }
 
@@ -986,6 +993,7 @@ impl<'de> Deserialize<'de> for ListenAddress {
 /// Access-control action for a client network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum AccessAction {
     /// Allow recursive service.
     Allow,
@@ -1302,6 +1310,7 @@ impl AuthZoneConfig {
 /// Policy applied to a local zone when local data does not match.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum LocalZoneType {
     /// Drop the query.
     Deny,

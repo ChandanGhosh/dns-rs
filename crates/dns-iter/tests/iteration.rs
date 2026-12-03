@@ -275,11 +275,11 @@ fn echo_cookie(message: &mut Message, query: &Message, corrupt: bool) {
         return;
     };
     let mut data = if corrupt {
-        vec![0xAA; 8]
+        vec![0xaa; 8]
     } else {
         cookie[..8].to_vec()
     };
-    data.extend_from_slice(&[0x5A; 8]);
+    data.extend_from_slice(&[0x5a; 8]);
 
     let mut edns = Edns::new();
     edns.set_max_payload(1232);

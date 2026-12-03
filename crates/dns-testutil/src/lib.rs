@@ -4,7 +4,7 @@
 //! authoritative server used by the DNSSEC benchmark scenario; a virtual clock
 //! and the Unbound replay harness are not implemented yet.
 
-use dns_proto::{Message, MessageType, Name, OpCode, Query, RecordType, encode};
+use dns_proto::{Message, MessageType, Name, OpCode, Query, RecordType};
 
 /// Build a recursive query message with the given ID.
 pub fn query_with_id(id: u16, name: &str, record_type: RecordType) -> Message {
@@ -24,7 +24,7 @@ pub fn query(name: &str, record_type: RecordType) -> Message {
 
 /// Build and encode a recursive query.
 pub fn query_bytes(name: &str, record_type: RecordType) -> Vec<u8> {
-    encode(&query(name, record_type)).expect("test query encodes")
+    dns_proto::encode(&query(name, record_type)).expect("test query encodes")
 }
 
 #[cfg(test)]

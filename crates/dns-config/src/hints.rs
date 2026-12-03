@@ -16,6 +16,7 @@ const ROOT_SERVER_PORT: u16 = 53;
 
 /// Error returned when a `root-hints` file cannot be used.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RootHintsError {
     /// The hints file could not be read.
     #[error("failed to read root hints file {path}: {source}")]

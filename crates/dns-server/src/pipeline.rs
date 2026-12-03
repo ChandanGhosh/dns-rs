@@ -1,28 +1,28 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use dns_cache::{
     CacheHitMeta, CacheStats, CoalesceStats, DEFAULT_STALE_TTL, InfraCache, MessageCache, QueryKey,
-    QueryRegistry, RegistryEntry, RrsetCache, WireRequest, patch_question, patch_wire,
-    response_ttl, wire_has_opt,
+    QueryRegistry, RegistryEntry, RrsetCache, WireRequest,
 };
 use dns_config::{Config, ForwardTarget};
 use dns_control::{TransportCounts, UpstreamStats};
-use dns_dnssec::{AutoTrustAnchor, AutoTrustError, TrustStore, root_trust_anchor, unix_now};
+use dns_dnssec::{AutoTrustAnchor, AutoTrustError, TrustStore};
 use dns_iter::{
     BogusReason, CookieJar, ForwardServer, ForwardTransport, ForwardZone, IteratorConfig,
     IteratorResolver, ResolveError, ResolveOptions, Security, StubZone,
 };
 use dns_proto::{
     DNSClass, Edns, EdnsOption, Message, MessageType, Name, OpCode, Query, RData, RecordType,
-    ResponseCode, SVCB, SvcParamValue, decode, encode,
+    ResponseCode, SVCB, SvcParamValue,
 };
 use ipnet::IpNet;
+use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -49,6 +49,7 @@ const RCODE_LABELS: [&str; 16] = [
 
 /// Client transport, which controls truncation behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Transport {
     Udp,
     Tcp,
@@ -548,10 +549,7 @@ struct RefreshGuard {
 
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
-        self.inflight
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&self.key);
+        self.inflight.lock().remove(&self.key);
     }
 }
 
@@ -675,6 +673,8 @@ impl PrivateAddressFilter {
     }
 }
 
+/// Client-facing query pipeline: cache, single-flight, validation, and
+/// transport selection.
 #[derive(Clone)]
 pub struct QueryPipeline {
     config: Arc<Config>,
@@ -781,6 +781,7 @@ impl PipelineHandle {
 }
 
 impl QueryPipeline {
+    /// Build a pipeline from `config`.
     pub fn new(config: Arc<Config>) -> Self {
         let stale_for = if config.server.serve_expired {
             let seconds = if config.server.serve_expired_ttl == 0 {
@@ -1042,7 +1043,7 @@ impl QueryPipeline {
         let started = Instant::now();
         self.counters.query(transport);
         let decode_timer = PhaseTimer::start(Phase::Decode);
-        let mut request = match decode(bytes) {
+        let mut request = match dns_proto::decode(bytes) {
             Ok(message) => message,
             Err(error) => {
                 debug!(%client, %error, "dropping malformed query");
@@ -1337,10 +1338,7 @@ impl QueryPipeline {
     fn spawn_refresh(&self, query: &Query, do_bit: bool) {
         let key = Self::coalesce_key(query, do_bit, false);
         {
-            let mut inflight = self
-                .prefetch_inflight
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let mut inflight = self.prefetch_inflight.lock();
             if !inflight.insert(key.clone()) {
                 return;
             }
@@ -1418,10 +1416,10 @@ impl QueryPipeline {
                         // broadcast, and this client's reply all patch these
                         // bytes instead of each re-encoding the message.
                         let has_opt = message.edns.is_some();
-                        let wire = encode(&message).ok().map(Arc::new);
+                        let wire = dns_proto::encode(&message).ok().map(Arc::new);
                         if let Some(wire) = &wire {
                             if cacheable {
-                                let ttl = response_ttl(
+                                let ttl = dns_cache::response_ttl(
                                     &message,
                                     self.config.server.cache_min_ttl,
                                     self.config.server.cache_max_ttl,
@@ -1477,7 +1475,7 @@ impl QueryPipeline {
                     Ok(Ok(value)) => {
                         let finalize = PhaseTimer::start(Phase::Finalize);
                         let wire = value.as_ref()?.clone();
-                        let has_opt = wire_has_opt(&wire);
+                        let has_opt = dns_cache::wire_has_opt(&wire);
                         finalize.end();
                         Some(Resolution {
                             message: None,
@@ -1689,7 +1687,7 @@ impl QueryPipeline {
         }
 
         let mut reply = wire.to_vec();
-        patch_wire(
+        dns_cache::patch_wire(
             &mut reply,
             WireRequest {
                 id: request.metadata.id,
@@ -1697,7 +1695,7 @@ impl QueryPipeline {
                 checking_disabled: request.metadata.checking_disabled,
             },
         );
-        if !patch_question(&mut reply, request.queries.first()?) {
+        if !dns_cache::patch_question(&mut reply, request.queries.first()?) {
             return None;
         }
         if needs_opt && !edns::append_empty_opt(&mut reply, advertised, edns::dnssec_ok(request)) {
@@ -1752,7 +1750,7 @@ impl QueryPipeline {
             message.edns = Some(response_edns);
         }
 
-        let wire = encode(&message).ok()?;
+        let wire = dns_proto::encode(&message).ok()?;
         let reply = match transport {
             Transport::Tcp | Transport::Tls | Transport::Https => Some(wire),
             Transport::Udp => {
@@ -2162,8 +2160,8 @@ fn load_or_bootstrap_auto_anchor(path: &Path) -> AutoTrustAnchor {
 
 /// Seed an auto-trust-anchor file with the built-in root keys.
 fn bootstrap_auto_anchor(path: &Path) -> AutoTrustAnchor {
-    let now = unix_now();
-    let tracker = AutoTrustAnchor::from_trust_anchor(root_trust_anchor(), now);
+    let now = dns_dnssec::unix_now();
+    let tracker = AutoTrustAnchor::from_trust_anchor(dns_dnssec::root_trust_anchor(), now);
     if let Err(error) = tracker.save(path) {
         warn!(
             %error,
@@ -2193,7 +2191,7 @@ fn spawn_autotrust(
                 _ = cancel.cancelled() => break,
                 _ = ticker.tick() => {}
             }
-            let now = unix_now();
+            let now = dns_dnssec::unix_now();
             if !tracker.is_due(now) {
                 continue;
             }
@@ -2245,7 +2243,7 @@ fn ede_payload(info_code: u16, text: &str) -> Vec<u8> {
 fn truncate(mut message: Message, limit: usize) -> Option<Vec<u8>> {
     message.metadata.truncation = true;
     loop {
-        if let Ok(wire) = encode(&message)
+        if let Ok(wire) = dns_proto::encode(&message)
             && wire.len() <= limit
         {
             return Some(wire);
@@ -2271,7 +2269,7 @@ fn truncate(mut message: Message, limit: usize) -> Option<Vec<u8>> {
             message.queries.clear();
             continue;
         }
-        return encode(&message).ok();
+        return dns_proto::encode(&message).ok();
     }
 }
 

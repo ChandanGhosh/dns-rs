@@ -4,6 +4,8 @@
 //! is used or cached. They implement the bailiwick, question-match, class and
 //! TTL rules from RFC 2181, RFC 4035 and Unbound's hardening defaults.
 
+use std::net::IpAddr;
+
 use dns_proto::{DNSClass, Message, Name, RData, Record, RecordType, ResponseCode};
 
 /// A validated delegation.
@@ -160,12 +162,13 @@ pub fn extract_referral(
 }
 
 /// Addresses carried by A/AAAA records.
-pub fn addresses(records: &[Record]) -> Vec<std::net::IpAddr> {
+#[must_use]
+pub fn addresses(records: &[Record]) -> Vec<IpAddr> {
     records
         .iter()
         .filter_map(|record| match &record.data {
-            RData::A(address) => Some(std::net::IpAddr::V4(address.0)),
-            RData::AAAA(address) => Some(std::net::IpAddr::V6(address.0)),
+            RData::A(address) => Some(IpAddr::V4(address.0)),
+            RData::AAAA(address) => Some(IpAddr::V6(address.0)),
             _ => None,
         })
         .collect()

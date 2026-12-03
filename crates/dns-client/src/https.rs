@@ -36,6 +36,7 @@ const MAX_SENDERS: usize = 1024;
 type SenderKey = (SocketAddr, String);
 type SenderCache = Arc<Mutex<HashMap<SenderKey, SendRequest<Full<Bytes>>>>>;
 
+/// DNS-over-HTTPS client with a bounded pool of HTTP/2 senders.
 #[derive(Clone)]
 pub struct HttpsClient {
     connector: TlsConnector,
@@ -45,7 +46,11 @@ pub struct HttpsClient {
 
 impl HttpsClient {
     /// Create a client that verifies servers against the configured roots.
-    pub fn new(ca_bundle: Option<&Path>, use_system_ca: bool) -> Result<Self, ClientError> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the trust roots or TLS configuration cannot be built.
+    pub fn try_new(ca_bundle: Option<&Path>, use_system_ca: bool) -> Result<Self, ClientError> {
         let config = client_config(ca_bundle, use_system_ca, &[b"h2"])?;
         Ok(Self {
             connector: TlsConnector::from(config),
@@ -246,7 +251,7 @@ mod tests {
             false,
         )
         .await;
-        let client = HttpsClient::new(None, true).expect("client");
+        let client = HttpsClient::try_new(None, true).expect("client");
 
         let response = client
             .request(
@@ -264,7 +269,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_bad_responses() {
-        let client = HttpsClient::new(None, true).expect("client");
+        let client = HttpsClient::try_new(None, true).expect("client");
         let cases = [
             (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -300,7 +305,7 @@ mod tests {
     #[tokio::test]
     async fn accepts_a_response_without_a_content_type() {
         let (mut sender, server) = h2_pair(StatusCode::OK, None, vec![7, 8], false).await;
-        let client = HttpsClient::new(None, true).expect("client");
+        let client = HttpsClient::try_new(None, true).expect("client");
         let response = client
             .request(
                 &mut sender,
@@ -318,7 +323,7 @@ mod tests {
     #[tokio::test]
     async fn times_out_a_slow_response() {
         let (mut sender, server) = h2_pair(StatusCode::OK, Some(DNS_MESSAGE), vec![1], true).await;
-        let client = HttpsClient::new(None, true).expect("client");
+        let client = HttpsClient::try_new(None, true).expect("client");
         let error = client
             .request(
                 &mut sender,
@@ -340,7 +345,7 @@ mod tests {
         let closed: SocketAddr = listener.local_addr().expect("address");
         drop(listener);
 
-        let client = HttpsClient::new(None, true).expect("client");
+        let client = HttpsClient::try_new(None, true).expect("client");
         let error = client
             .send_recv(
                 closed,

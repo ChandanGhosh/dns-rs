@@ -70,6 +70,7 @@ pub struct Step {
 
 /// Supported replay step actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StepKind {
     /// Inject a client query.
     Query,

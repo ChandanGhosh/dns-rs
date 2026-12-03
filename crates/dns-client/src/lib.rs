@@ -19,6 +19,7 @@ use tokio::time::timeout;
 
 /// An upstream DNS transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Transport {
     /// Classic DNS over UDP.
     Udp,
@@ -47,6 +48,7 @@ impl fmt::Display for Transport {
 
 /// Upstream exchange result
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ClientError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

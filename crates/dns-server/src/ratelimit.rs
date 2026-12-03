@@ -42,7 +42,10 @@ where
     }
 }
 
+/// The action the rate limiter asks the pipeline to take for a query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+#[non_exhaustive]
 pub enum RateDecision {
     Allow,
     /// Drop the query silently.
@@ -104,6 +107,7 @@ impl RateLimiter {
         }
     }
 
+    /// Classify `client`'s next query and consume a token when it is allowed.
     pub fn check(&self, client: IpAddr) -> RateDecision {
         let Some(inner) = &self.inner else {
             return RateDecision::Allow;
@@ -197,6 +201,7 @@ impl RateLimiter {
         removed
     }
 
+    /// Return the number of queries dropped by the rate limiter.
     pub fn limited_count(&self) -> u64 {
         self.inner
             .as_ref()
@@ -227,6 +232,7 @@ pub struct Permit {
 }
 
 impl ClientConcurrency {
+    /// Create a limiter with the given per-client and global concurrency caps.
     pub fn new(max_per_client: usize, max_global: usize) -> Self {
         Self::with_max_clients(max_per_client, max_global, MAX_TRACKED_CLIENTS)
     }
@@ -434,7 +440,7 @@ mod tests {
         let limiter = RateLimiter::with_max_clients(1, 0, 4);
         // Four clients fill the table to its cap, each spending its token.
         for last in 1..=4 {
-            limiter.check(ip(last));
+            let _ = limiter.check(ip(last));
         }
         // Age the buckets past one full refill window.
         thread::sleep(Duration::from_millis(1100));

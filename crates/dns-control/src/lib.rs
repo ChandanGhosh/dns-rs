@@ -37,6 +37,7 @@ pub const MAX_CONNECTIONS: usize = 4;
 /// dynamic dispatch, so a control request cannot turn into arbitrary code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum ControlCommand {
     /// Return process information.
     Status,
@@ -151,6 +152,7 @@ pub struct StatsSnapshot {
 /// One response line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "kebab-case")]
+#[non_exhaustive]
 pub enum ControlResponse {
     /// Reply to [`ControlCommand::Status`].
     Status(StatusInfo),

@@ -56,6 +56,7 @@ impl Security {
 
 /// Why a response was classified as bogus.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BogusReason {
     /// A signature did not verify.
     Signature,
@@ -100,6 +101,7 @@ impl From<DnssecError> for BogusReason {
 
 /// DNSSEC-related failures.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DnssecError {
     /// The public key is malformed.
     #[error("invalid public key")]

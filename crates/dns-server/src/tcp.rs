@@ -11,7 +11,6 @@ use tracing::{debug, warn};
 
 use crate::pipeline::{PipelineHandle, Transport};
 use dns_proto::buffer_pool::BufferPool;
-use dns_proto::{decode, encode};
 
 /// Non-consuming readability probe used to notice a client disconnect while a
 /// query is still resolving.
@@ -232,13 +231,13 @@ async fn serve_connection_with_timeouts<S>(
             // transport that handles the answer, instead of desyncing the
             // stream when the tail is re-read as a new length prefix.
             debug!(%client, "response exceeds the TCP message limit");
-            let truncation = match decode(&response) {
+            let truncation = match dns_proto::decode(&response) {
                 Ok(mut message) => {
                     message.answers.clear();
                     message.authorities.clear();
                     message.additionals.clear();
                     message.metadata.truncation = true;
-                    encode(&message).ok()
+                    dns_proto::encode(&message).ok()
                 }
                 Err(_) => None,
             };
@@ -285,7 +284,8 @@ mod tests {
     use std::time::Duration;
 
     use dns_config::{Config, ForwardTarget, ForwardZoneConfig};
-    use dns_proto::{RecordType, buffer_pool::BufferPool, decode};
+    use dns_proto::RecordType;
+    use dns_proto::buffer_pool::BufferPool;
     use dns_testutil::{query_bytes, query_with_id};
     use rustls::pki_types::{PrivateKeyDer, ServerName};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -418,7 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_framed_accepts_a_full_size_message() {
-        let body = vec![0xABu8; u16::MAX as usize];
+        let body = vec![0xabu8; u16::MAX as usize];
         let mut out = Vec::new();
 
         write_framed(&mut out, 0x1234u16.to_be_bytes(), &body)
@@ -438,12 +438,12 @@ mod tests {
             max_per_write: 7,
         };
 
-        write_framed(&mut writer, [0x00, 0x2A], &body)
+        write_framed(&mut writer, [0x00, 0x2a], &body)
             .await
             .expect("write");
 
         assert_eq!(writer.written.len(), 2 + body.len());
-        assert_eq!(&writer.written[..2], &[0x00, 0x2A]);
+        assert_eq!(&writer.written[..2], &[0x00, 0x2a]);
         assert_eq!(&writer.written[2..], body.as_slice());
     }
 
@@ -737,7 +737,12 @@ mod tests {
         assert_eq!(replies.len(), 2, "both pipelined queries are answered");
         let ids: Vec<u16> = replies
             .iter()
-            .map(|reply| decode(reply).expect("decode response").metadata.id)
+            .map(|reply| {
+                dns_proto::decode(reply)
+                    .expect("decode response")
+                    .metadata
+                    .id
+            })
             .collect();
         assert_eq!(ids, vec![11, 22]);
     }
@@ -809,7 +814,7 @@ mod tests {
         let guard = written.lock().expect("written lock");
         let replies = responses(&guard);
         assert_eq!(replies.len(), 1, "one stub replaces the oversized answer");
-        let message = decode(&replies[0]).expect("decode stub");
+        let message = dns_proto::decode(&replies[0]).expect("decode stub");
         assert!(message.metadata.truncation, "stub must carry TC");
         assert!(message.answers.is_empty());
         assert!(message.authorities.is_empty());

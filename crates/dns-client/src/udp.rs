@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use dns_proto::buffer_pool::{BufferPool, PooledReply};
+use parking_lot::Mutex;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
@@ -100,7 +101,11 @@ pub struct UdpClient {
 
 impl UdpClient {
     /// Create a client, optionally binding outgoing sockets to `bind_addr`.
-    pub fn new(bind_addr: Option<SocketAddr>) -> std::io::Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying socket pool cannot be initialised.
+    pub fn try_new(bind_addr: Option<SocketAddr>) -> std::io::Result<Self> {
         Ok(Self {
             bind_addr: bind_addr.map(|addr| addr.ip()),
             pool: SocketPool::default(),
@@ -189,16 +194,13 @@ impl UdpClient {
         let idx = shard_index(self.pool.shards.len(), server);
         self.pool.shards[idx]
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
             .get_mut(&server)
             .and_then(Vec::pop)
     }
 
     fn put(&self, server: SocketAddr, socket: UdpSocket) {
         let idx = shard_index(self.pool.shards.len(), server);
-        let mut pool = self.pool.shards[idx]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut pool = self.pool.shards[idx].lock();
         if let Some(idle) = pool.get_mut(&server) {
             push_idle(idle, socket, self.pool.idle_per_server);
             return;
@@ -224,7 +226,7 @@ mod tests {
             .expect("bind");
         let addr = server.local_addr().expect("addr");
 
-        let client = UdpClient::new(None).expect("client");
+        let client = UdpClient::try_new(None).expect("client");
         let query = [0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         let error = client
             .send_recv(addr, &query, Duration::from_millis(50))
@@ -250,7 +252,7 @@ mod tests {
             listener.send_to(&buf[..len], peer).await.expect("send");
         });
 
-        let client = UdpClient::new(None).expect("client");
+        let client = UdpClient::try_new(None).expect("client");
         let query = [0xaa, 0xbb, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         let first = client
             .send_recv(addr, &query, Duration::from_secs(1))
@@ -292,7 +294,7 @@ mod tests {
             listener.send_to(&query, peer).await.expect("send reply");
         });
 
-        let client = UdpClient::new(None).expect("client");
+        let client = UdpClient::try_new(None).expect("client");
         let query = [0xaa, 0xbb, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         let reply = client
             .send_recv(addr, &query, Duration::from_secs(2))
@@ -317,7 +319,7 @@ mod tests {
                 .expect("send reply");
         });
 
-        let client = UdpClient::new(None).expect("client");
+        let client = UdpClient::try_new(None).expect("client");
         let error = client
             .send_recv(addr, &[0x42], Duration::from_millis(100))
             .await
@@ -328,12 +330,12 @@ mod tests {
 
     #[tokio::test]
     async fn pool_bounds_the_tracked_server_count() {
-        let client = UdpClient::new(None).expect("client");
+        let client = UdpClient::try_new(None).expect("client");
         let limit = client.pool.servers_per_shard;
         // Fill every shard to capacity; `put` only needs a full map to
         // exercise eviction.
         for shard in client.pool.shards.iter() {
-            let mut map = shard.lock().unwrap_or_else(|error| error.into_inner());
+            let mut map = shard.lock();
             for port in 0..limit {
                 map.insert(SocketAddr::from(([127, 0, 0, 1], port as u16)), Vec::new());
             }
@@ -344,9 +346,7 @@ mod tests {
         client.put(server, socket);
 
         let idx = shard_index(client.pool.shards.len(), server);
-        let map = client.pool.shards[idx]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let map = client.pool.shards[idx].lock();
         assert_eq!(map.len(), limit);
         assert!(map.contains_key(&server));
     }

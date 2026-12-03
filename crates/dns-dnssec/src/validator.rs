@@ -118,11 +118,13 @@ impl RrsetValidator {
 }
 
 /// Extract DNSKEY rdata from records.
+#[must_use]
 pub fn dnskey_records(records: &[Record]) -> Vec<&DNSKEY> {
     records.iter().filter_map(dnskey_of).collect()
 }
 
 /// Extract DS rdata from records.
+#[must_use]
 pub fn ds_records(records: &[Record]) -> Vec<&DS> {
     records.iter().filter_map(ds_of).collect()
 }

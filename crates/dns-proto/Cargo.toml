@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 hickory-proto.workspace = true
+parking_lot = "0.12"
 thiserror.workspace = true
 
 [lints]

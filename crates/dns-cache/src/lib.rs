@@ -33,6 +33,7 @@ where
     K: Hash + Eq + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
+    /// Build a cache with the given capacity and default entry lifetime.
     pub fn new(max_capacity: u64, default_ttl: Duration) -> Self {
         Self {
             inner: moka::sync::Cache::new(max_capacity),
@@ -40,15 +41,18 @@ where
         }
     }
 
+    /// Insert `value` under `key` using the cache's default TTL.
     pub fn insert_default(&self, key: K, value: V) {
         self.insert(key, value, self.default_ttl);
     }
 
+    /// Insert `value` under `key` with an explicit TTL.
     pub fn insert(&self, key: K, value: V, ttl: Duration) {
         let now = Instant::now();
         self.insert_at(key, value, now, ttl);
     }
 
+    /// Insert `value` under `key`, evaluating expiry against `now`.
     pub fn insert_at(&self, key: K, value: V, now: Instant, ttl: Duration) {
         self.inner.insert(
             key,
@@ -59,10 +63,12 @@ where
         );
     }
 
+    /// Return an unexpired value for `key`.
     pub fn get(&self, key: &K) -> Option<V> {
         self.get_at(key, Instant::now())
     }
 
+    /// Return the value for `key` if it has not expired at `now`.
     pub fn get_at(&self, key: &K, now: Instant) -> Option<V> {
         let entry = self.inner.get(key)?;
         if entry.expires_at <= now {
@@ -72,18 +78,22 @@ where
         Some(entry.value)
     }
 
+    /// Remove `key` from the cache.
     pub fn remove(&self, key: &K) {
         self.inner.invalidate(key);
     }
 
+    /// Remove every entry from the cache.
     pub fn clear(&self) {
         self.inner.invalidate_all();
     }
 
+    /// Return the number of cached entries.
     pub fn len(&self) -> u64 {
         self.inner.entry_count()
     }
 
+    /// Return whether the cache holds no entries.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

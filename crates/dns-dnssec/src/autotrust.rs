@@ -48,6 +48,7 @@ pub enum KeyState {
 
 impl KeyState {
     /// The numeric state used by Unbound's file format.
+    #[must_use]
     pub fn as_unbound(self) -> u8 {
         match self {
             Self::AddPend => 1,
@@ -611,6 +612,7 @@ pub fn unix_now() -> u64 {
 
 /// Errors while loading or saving an auto-trust-anchor file.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum AutoTrustError {
     /// The file could not be read or written.
     #[error("auto-trust-anchor file {path}: {source}")]

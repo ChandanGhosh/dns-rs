@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use dns_proto::{Message, Name, Query, RData, RecordType, encode};
+use dns_proto::{Message, Name, Query, RData, RecordType};
 use moka::sync::Cache;
 
 /// Default stale window when `serve-expired-ttl` is zero (Unbound semantics).
@@ -88,6 +88,7 @@ impl CacheHit {
     }
 }
 
+/// Whole-message cache keyed by question and the EDNS DO bit.
 #[derive(Clone)]
 pub struct MessageCache {
     cache: Cache<(Name, u16, bool), CachedWire>,
@@ -146,7 +147,7 @@ impl MessageCache {
         message: &Message,
         ttl: Duration,
     ) {
-        let Ok(wire) = encode(message) else {
+        let Ok(wire) = dns_proto::encode(message) else {
             return;
         };
         self.insert_encoded(name, record_type, do_bit, Arc::new(wire), ttl);
@@ -316,10 +317,12 @@ impl MessageCache {
         meta.remaining <= threshold
     }
 
+    /// Invalidate the cached response for one question.
     pub fn remove(&self, name: &Name, record_type: RecordType, do_bit: bool) {
         self.cache.invalidate(&Self::key(name, record_type, do_bit));
     }
 
+    /// Return cumulative hit, miss, and stale-hit counters.
     pub fn stats(&self) -> CacheStats {
         CacheStats {
             hits: self.hits.load(Ordering::Relaxed),
@@ -328,10 +331,12 @@ impl MessageCache {
         }
     }
 
+    /// Return the number of cached messages.
     pub fn entry_count(&self) -> u64 {
         self.cache.entry_count()
     }
 
+    /// Remove every cached message.
     pub fn clear(&self) {
         self.cache.invalidate_all();
     }
@@ -543,7 +548,7 @@ fn age_wire(wire: &mut [u8], elapsed: u32, set_ttl: Option<u32>) -> bool {
 fn skip_name(wire: &[u8], mut offset: usize) -> Option<usize> {
     loop {
         let length = *wire.get(offset)?;
-        if length & 0xC0 == 0xC0 {
+        if length & 0xc0 == 0xc0 {
             return Some(offset + 2);
         }
         if length == 0 {
@@ -604,7 +609,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use dns_proto::{Message, MessageType, Name, OpCode, RData, Record, RecordType, SOA, encode};
+    use dns_proto::{Message, MessageType, Name, OpCode, RData, Record, RecordType, SOA};
 
     use crate::CacheHitMeta;
 
@@ -852,7 +857,7 @@ mod tests {
         let name = Name::from_ascii("example.com.").expect("name");
         let mut message = answer(60);
         message.edns = Some(dns_proto::Edns::new());
-        let wire = Arc::new(encode(&message).expect("encode"));
+        let wire = Arc::new(dns_proto::encode(&message).expect("encode"));
 
         cache.insert_encoded(
             &name,
@@ -881,7 +886,7 @@ mod tests {
             Name::from_ascii("ExAmPlE.CoM.").expect("name"),
             RecordType::A,
         ));
-        let mut wire = encode(&stored).expect("encode");
+        let mut wire = dns_proto::encode(&stored).expect("encode");
 
         let question = dns_proto::Query::query(
             Name::from_ascii("example.com.").expect("name"),
@@ -899,7 +904,7 @@ mod tests {
             Name::from_ascii("example.com.").expect("name"),
             RecordType::A,
         ));
-        let mut wire = encode(&stored).expect("encode");
+        let mut wire = dns_proto::encode(&stored).expect("encode");
 
         // Same label lengths but a different name must not be patched over.
         let other_name = dns_proto::Query::query(
@@ -924,12 +929,12 @@ mod tests {
 
     #[test]
     fn wire_has_opt_detects_an_opt_record() {
-        let without_opt = encode(&answer(60)).expect("encode");
+        let without_opt = dns_proto::encode(&answer(60)).expect("encode");
         assert!(!wire_has_opt(&without_opt));
 
         let mut with_opt = answer(60);
         with_opt.edns = Some(dns_proto::Edns::new());
-        assert!(wire_has_opt(&encode(&with_opt).expect("encode")));
+        assert!(wire_has_opt(&dns_proto::encode(&with_opt).expect("encode")));
 
         assert!(!wire_has_opt(&[0u8; 11]));
     }
@@ -993,7 +998,7 @@ mod tests {
     fn stale_entries_are_bounded_by_the_stale_window() {
         let name = Name::from_ascii("example.com.").expect("name");
         let cache = MessageCache::with_stale_window(64 * 1024, Duration::from_secs(30));
-        let wire = encode(&answer(60)).expect("encode");
+        let wire = dns_proto::encode(&answer(60)).expect("encode");
         cache.cache.insert(
             MessageCache::key(&name, RecordType::A, false),
             cached_wire(wire.clone(), Instant::now() - Duration::from_secs(1)),
@@ -1031,7 +1036,7 @@ mod tests {
         let mut message = Message::new(1, MessageType::Response, OpCode::Query);
         message.add_queries(std::iter::repeat_n(query, u16::MAX as usize + 1));
         assert!(
-            encode(&message).is_err(),
+            dns_proto::encode(&message).is_err(),
             "too many queries to fit in the header"
         );
 
@@ -1068,12 +1073,12 @@ mod tests {
     fn ages_records_but_not_opt_pseudorecords() {
         let mut message = answer(60);
         message.edns = Some(dns_proto::Edns::new());
-        let mut wire = encode(&message).expect("encode");
+        let mut wire = dns_proto::encode(&message).expect("encode");
         assert!(age_wire(&mut wire, 10, None));
         let decoded = Message::from_vec(&wire).expect("decode");
         assert!(decoded.answers[0].ttl <= 50);
 
-        let mut wire = encode(&message).expect("encode");
+        let mut wire = dns_proto::encode(&message).expect("encode");
         assert!(age_wire(&mut wire, 0, Some(7)));
         assert_eq!(Message::from_vec(&wire).expect("decode").answers[0].ttl, 7);
 
@@ -1148,7 +1153,7 @@ mod tests {
             Name::from_ascii("example.org.").expect("name"),
             RecordType::A,
         ));
-        let mut wire = encode(&message).expect("encode");
+        let mut wire = dns_proto::encode(&message).expect("encode");
         let question = dns_proto::Query::query(
             Name::from_ascii("example.com.").expect("name"),
             RecordType::A,
@@ -1158,7 +1163,7 @@ mod tests {
             "only one question is patchable"
         );
 
-        let mut single = encode(&answer(60)).expect("encode");
+        let mut single = dns_proto::encode(&answer(60)).expect("encode");
         let mut wrong_class = dns_proto::Query::query(
             Name::from_ascii("example.com.").expect("name"),
             RecordType::A,
@@ -1232,7 +1237,7 @@ mod tests {
             Name::from_ascii("example.com.").expect("name"),
             RecordType::A,
         ));
-        let wire = encode(&stored).expect("encode");
+        let wire = dns_proto::encode(&stored).expect("encode");
         let question = dns_proto::Query::query(
             Name::from_ascii("example.com.").expect("name"),
             RecordType::A,

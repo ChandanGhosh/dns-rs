@@ -116,6 +116,7 @@ fn send(path: &Path, command: ControlCommand) -> Result<()> {
         ControlResponse::Reloaded => println!("reloaded"),
         ControlResponse::Stopping => println!("stopping"),
         ControlResponse::Error { message } => bail!("{message}"),
+        _ => bail!("unexpected control response"),
     }
     Ok(())
 }

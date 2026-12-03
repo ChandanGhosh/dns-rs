@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 ///
 /// These are only a bootstrap: the first iterative query primes the root NS
 /// set and replaces this list with the learned addresses and glue.
+#[must_use]
 pub fn root_hints() -> Vec<SocketAddr> {
     let roots: [([u8; 4], [u16; 8]); 13] = [
         ([198, 41, 0, 4], [0x2001, 0x503, 0xba3e, 0, 0, 0, 0x2, 0x30]), // a

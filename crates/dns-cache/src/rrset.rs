@@ -25,6 +25,7 @@ fn entry_bytes(records: &[Record]) -> u32 {
     u32::try_from(bytes).unwrap_or(u32::MAX).max(1)
 }
 
+/// An answer RRset stored with its TTL and expiry.
 #[derive(Clone, Debug)]
 pub struct CachedRrset {
     pub name: Name,
@@ -35,6 +36,7 @@ pub struct CachedRrset {
     bytes: u32,
 }
 
+/// Cache of answer RRsets bounded by a byte budget.
 #[derive(Clone)]
 pub struct RrsetCache {
     cache: Cache<(Name, u16), CachedRrset>,
@@ -60,6 +62,7 @@ impl RrsetCache {
         (name.clone(), u16::from(record_type))
     }
 
+    /// Insert an RRset, replacing any existing entry for the same name and type.
     pub fn insert(&self, name: Name, record_type: RecordType, records: Vec<Record>, ttl: Duration) {
         let now = Instant::now();
         let bytes = entry_bytes(&records);
@@ -75,6 +78,7 @@ impl RrsetCache {
             .insert(Self::key(&entry.name, entry.record_type), entry);
     }
 
+    /// Return an unexpired RRset for `name` and `record_type`.
     pub fn get(&self, name: &Name, record_type: RecordType) -> Option<CachedRrset> {
         let key = Self::key(name, record_type);
         let entry = self.cache.get(&key)?;
@@ -85,6 +89,7 @@ impl RrsetCache {
         Some(entry)
     }
 
+    /// Remove every cached RRset.
     pub fn clear(&self) {
         self.cache.invalidate_all();
     }
