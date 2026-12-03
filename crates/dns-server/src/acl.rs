@@ -35,6 +35,8 @@ impl From<AccessAction> for Decision {
             AccessAction::Deny => Decision::Deny,
             AccessAction::DenyNonLocal => Decision::DenyNonLocal,
             AccessAction::RefuseNonLocal => Decision::RefuseNonLocal,
+            // Conservative fallback for future access-control actions.
+            _ => Decision::Refuse,
         }
     }
 }

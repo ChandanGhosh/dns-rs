@@ -84,12 +84,22 @@ pub struct TcpClient {
 
 impl TcpClient {
     /// Create a client with an empty connection pool.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             pool: ConnectionPool::new(),
         }
     }
 
+    /// Send one DNS query over TCP and return the response bytes.
+    ///
+    /// A pooled connection for `server` is reused when available. If that
+    /// connection fails, the client retries once with a fresh connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] when both attempts fail to connect, write the
+    /// query, or read a complete response within `dur`.
     pub async fn send_recv(
         &self,
         server: SocketAddr,

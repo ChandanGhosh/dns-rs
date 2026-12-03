@@ -82,6 +82,7 @@ pub const DEFAULT_INFRA_TTL: Duration = Duration::from_secs(3_600);
 
 impl InfraCache {
     /// Build a cache with the default entry lifetime and no RTT floor.
+    #[must_use]
     pub fn new(max_capacity: u64) -> Self {
         Self::with_options(max_capacity, DEFAULT_INFRA_TTL, Duration::ZERO)
     }

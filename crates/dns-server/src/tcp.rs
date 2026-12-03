@@ -418,7 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn write_framed_accepts_a_full_size_message() {
-        let body = vec![0xABu8; u16::MAX as usize];
+        let body = vec![0xabu8; u16::MAX as usize];
         let mut out = Vec::new();
 
         write_framed(&mut out, 0x1234u16.to_be_bytes(), &body)
@@ -438,12 +438,12 @@ mod tests {
             max_per_write: 7,
         };
 
-        write_framed(&mut writer, [0x00, 0x2A], &body)
+        write_framed(&mut writer, [0x00, 0x2a], &body)
             .await
             .expect("write");
 
         assert_eq!(writer.written.len(), 2 + body.len());
-        assert_eq!(&writer.written[..2], &[0x00, 0x2A]);
+        assert_eq!(&writer.written[..2], &[0x00, 0x2a]);
         assert_eq!(&writer.written[2..], body.as_slice());
     }
 

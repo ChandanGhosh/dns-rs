@@ -48,6 +48,7 @@ pub enum KeyState {
 
 impl KeyState {
     /// The numeric state used by Unbound's file format.
+    #[must_use]
     pub fn as_unbound(self) -> u8 {
         match self {
             Self::AddPend => 1,

@@ -132,6 +132,7 @@ pub struct StubZone {
 
 /// Transport used to reach one forwarder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ForwardTransport {
     /// Classic UDP with TCP fallback.
     Plain,

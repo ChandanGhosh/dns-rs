@@ -153,7 +153,7 @@ fn parse_question(message: &[u8]) -> Option<(String, RecordType, usize)> {
         if length == 0 {
             break;
         }
-        if length & 0xC0 != 0 {
+        if length & 0xc0 != 0 {
             return None;
         }
         let end = offset.checked_add(length)?;
@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn parse_question_rejects_a_compressed_owner() {
         let mut wire = vec![0u8; 12];
-        wire.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+        wire.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
         assert!(parse_question(&wire).is_none());
     }
 

@@ -224,8 +224,8 @@ mod tests {
         assert!(nsec3_covers(&[0x10], &[0x20], &[0x18]));
         assert!(!nsec3_covers(&[0x10], &[0x20], &[0x30]));
         assert!(!nsec3_covers(&[0x10], &[0x20], &[0x10]));
-        assert!(nsec3_covers(&[0xF0], &[0x10], &[0x05]));
-        assert!(nsec3_covers(&[0xF0], &[0x10], &[0xF5]));
+        assert!(nsec3_covers(&[0xf0], &[0x10], &[0x05]));
+        assert!(nsec3_covers(&[0xf0], &[0x10], &[0xf5]));
     }
 
     #[test]

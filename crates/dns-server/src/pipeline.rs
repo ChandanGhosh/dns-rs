@@ -49,6 +49,7 @@ const RCODE_LABELS: [&str; 16] = [
 
 /// Client transport, which controls truncation behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Transport {
     Udp,
     Tcp,

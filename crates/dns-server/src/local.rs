@@ -391,6 +391,8 @@ impl LocalZones {
                     LocalAction::Answer(Box::new(negative(zone, query, ResponseCode::NoError)))
                 }
             }
+            // Preserve resolver behavior for future zone types.
+            _ => LocalAction::NotHandled,
         }
     }
 }

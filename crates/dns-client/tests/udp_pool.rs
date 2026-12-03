@@ -69,12 +69,12 @@ async fn stale_wrong_txid_datagram_is_skipped() {
         };
         // A short datagram and a reply for a different transaction ID, as a
         // pooled socket could still hold from an earlier exchange.
-        let _ = socket.send_to(&[0xAB], src).await;
-        let mut stale = vec![0xFF; len];
+        let _ = socket.send_to(&[0xab], src).await;
+        let mut stale = vec![0xff; len];
         let _ = socket.send_to(&stale, src).await;
         stale[..len].copy_from_slice(&buf[..len]);
-        stale[0] ^= 0xFF;
-        stale[1] ^= 0xFF;
+        stale[0] ^= 0xff;
+        stale[1] ^= 0xff;
         let _ = socket.send_to(&stale, src).await;
         let _ = socket.send_to(&buf[..len], src).await;
     });

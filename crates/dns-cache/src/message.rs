@@ -548,7 +548,7 @@ fn age_wire(wire: &mut [u8], elapsed: u32, set_ttl: Option<u32>) -> bool {
 fn skip_name(wire: &[u8], mut offset: usize) -> Option<usize> {
     loop {
         let length = *wire.get(offset)?;
-        if length & 0xC0 == 0xC0 {
+        if length & 0xc0 == 0xc0 {
             return Some(offset + 2);
         }
         if length == 0 {

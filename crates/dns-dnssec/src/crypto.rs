@@ -690,15 +690,15 @@ mod tests {
 
     #[test]
     fn rsa_components_parses_both_length_forms() {
-        let short = [3u8, 1, 0, 1, 0xAA, 0xBB];
+        let short = [3u8, 1, 0, 1, 0xaa, 0xbb];
         let (modulus, exponent) = super::rsa_components(&short).expect("short exponent");
         assert_eq!(exponent, &[1, 0, 1]);
-        assert_eq!(modulus, &[0xAA, 0xBB]);
+        assert_eq!(modulus, &[0xaa, 0xbb]);
 
-        let long = [0u8, 0, 3, 1, 0, 1, 0xCC];
+        let long = [0u8, 0, 3, 1, 0, 1, 0xcc];
         let (modulus, exponent) = super::rsa_components(&long).expect("long exponent");
         assert_eq!(exponent, &[1, 0, 1]);
-        assert_eq!(modulus, &[0xCC]);
+        assert_eq!(modulus, &[0xcc]);
     }
 
     fn signed_rrset() -> (Vec<Record>, TestKey, Record) {
@@ -988,7 +988,7 @@ mod tests {
             &[0][..],
             &[0, 0][..],
             &[0, 0, 0][..],
-            &[0, 0, 1, 0xAA][..],
+            &[0, 0, 1, 0xaa][..],
             &[3, 1, 0, 1][..],
         ];
         for key in cases {
@@ -1048,7 +1048,7 @@ mod tests {
     #[test]
     fn legacy_rsa_verifiers_report_bad_signatures() {
         let mut public_key = vec![3, 1, 0, 1];
-        public_key.extend_from_slice(&[0xAB; 256]);
+        public_key.extend_from_slice(&[0xab; 256]);
         let signature = [0u8; 256];
 
         #[allow(deprecated)]

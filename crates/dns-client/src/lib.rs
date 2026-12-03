@@ -19,6 +19,7 @@ use tokio::time::timeout;
 
 /// An upstream DNS transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Transport {
     /// Classic DNS over UDP.
     Udp,

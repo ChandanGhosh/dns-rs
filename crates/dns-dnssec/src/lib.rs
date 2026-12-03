@@ -56,6 +56,7 @@ impl Security {
 
 /// Why a response was classified as bogus.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BogusReason {
     /// A signature did not verify.
     Signature,
