@@ -19,7 +19,7 @@ attestations.
 | `sha256:...` digest | No | Available for every pushed manifest |
 
 `X.Y.Z` tags and digests are the production pins. `latest` and date tags are
-convenience aliases. The current release at the time of writing is `0.6.0`.
+convenience aliases. The current release at the time of writing is `0.6.11`.
 
 The version compiled into the binary comes from `[workspace.package] version`
 in `Cargo.toml` through the `VERSION` Docker build argument, which the
@@ -132,11 +132,11 @@ pushing a tag by hand does not publish an image.
 ## Verify a published image
 
 ```bash
-docker buildx imagetools inspect docker.io/chandanghosh/dns-rs:0.6.0
+docker buildx imagetools inspect docker.io/chandanghosh/dns-rs:0.6.11
 docker run --rm --platform linux/amd64 \
-  docker.io/chandanghosh/dns-rs:0.6.0 --version
+  docker.io/chandanghosh/dns-rs:0.6.11 --version
 docker run --rm --platform linux/arm64 \
-  docker.io/chandanghosh/dns-rs:0.6.0 --version
+  docker.io/chandanghosh/dns-rs:0.6.11 --version
 ```
 
 For a security-sensitive deployment, pin the digest printed by `imagetools

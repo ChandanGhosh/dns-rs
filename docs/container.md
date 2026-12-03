@@ -16,13 +16,13 @@ Published images live on Docker Hub at
 [`chandanghosh/dns-rs`](https://hub.docker.com/r/chandanghosh/dns-rs):
 
 ```bash
-docker pull chandanghosh/dns-rs:0.6.0
-docker run --rm chandanghosh/dns-rs:0.6.0 --version
+docker pull chandanghosh/dns-rs:0.6.11
+docker run --rm chandanghosh/dns-rs:0.6.11 --version
 ```
 
 | Tag | Stable? | Meaning |
 |---|---|---|
-| `X.Y.Z` | Immutable | Release image, for example `0.6.0` |
+| `X.Y.Z` | Immutable | Release image, for example `0.6.11` |
 | `latest` | Mutable | Repointed to the newest release |
 | `DDMMYYYY` (UTC) | Mutable | Edge build from `main`; rebuilt when `main` changes |
 | Digest | Immutable | `chandanghosh/dns-rs@sha256:...`, the strongest pin |
@@ -459,7 +459,7 @@ docker run -d --name dns-rs \
   -p 53:53/udp -p 53:53/tcp \
   -v "$PWD/config:/etc/dns-rs:ro" \
   -v dns-rs-data:/var/lib/dns-rs \
-  chandanghosh/dns-rs:0.6.0
+  chandanghosh/dns-rs:0.6.11
 ```
 
 If your Unbound-style file has another name, either mount it as
@@ -481,7 +481,7 @@ docker run -d --name dns-rs \
   -p 53:53/udp -p 53:53/tcp \
   -v "$PWD/config:/etc/dns-rs:ro" \
   -v dns-rs-data:/var/lib/dns-rs \
-  chandanghosh/dns-rs:0.6.0 -c /etc/dns-rs/dns-rs.toml run
+  chandanghosh/dns-rs:0.6.11 -c /etc/dns-rs/dns-rs.toml run
 ```
 
 For Compose, override `command` and the healthcheck in an override file. The
@@ -588,7 +588,7 @@ docker run --rm --name dns-rs-test \
   --security-opt no-new-privileges=true \
   -p 127.0.0.1:15353:53/udp \
   -p 127.0.0.1:15353:53/tcp \
-  chandanghosh/dns-rs:0.6.0
+  chandanghosh/dns-rs:0.6.11
 ```
 
 ```bash
@@ -615,7 +615,7 @@ docker run -d --name dns-rs \
   -p 53:53/tcp \
   -v "$PWD/packaging/config:/etc/dns-rs:ro" \
   -v dns-rs-data:/var/lib/dns-rs \
-  chandanghosh/dns-rs:0.6.0
+  chandanghosh/dns-rs:0.6.11
 ```
 
 Operate it with:
@@ -1014,7 +1014,7 @@ and CM5 running 64-bit Raspberry Pi OS (or another 64-bit ARM Linux). Pi 1,
 Pi 2, Pi 3, and Pi Zero are not supported by the published tags.
 
 ```bash
-docker pull chandanghosh/dns-rs:0.6.0
+docker pull chandanghosh/dns-rs:0.6.11
 DNS_RS_HOST_PORT=53 docker compose up -d
 ```
 

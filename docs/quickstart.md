@@ -67,7 +67,7 @@ docker run -d --rm --name dns-rs-test \
   --security-opt no-new-privileges=true \
   -p 127.0.0.1:15353:53/udp \
   -p 127.0.0.1:15353:53/tcp \
-  chandanghosh/dns-rs:0.6.0
+  chandanghosh/dns-rs:0.6.11
 
 dig @127.0.0.1 -p 15353 example.com A
 docker logs dns-rs-test

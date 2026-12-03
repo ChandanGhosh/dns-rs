@@ -351,7 +351,7 @@ name: dns-rs
 
 services:
     resolver:
-        image: ${DNS_RS_IMAGE:-chandanghosh/dns-rs:0.6.0}
+        image: ${DNS_RS_IMAGE:-chandanghosh/dns-rs:0.6.11}
         container_name: dns-rs
         restart: unless-stopped
         command: ["-c", "/etc/dns-rs/unbound.conf", "run"]
