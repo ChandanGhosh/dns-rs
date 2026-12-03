@@ -103,7 +103,7 @@ impl Parser<'_> {
         let mut config = ReplayConfig::default();
         let mut scenarios = Vec::new();
         while let Some(line) = self.peek() {
-            let directive = line.tokens.first().map(String::as_str).unwrap_or_default();
+            let directive = line.tokens.first().map_or_default(String::as_str);
             match directive {
                 "CONFIG_END" => {
                     self.index += 1;

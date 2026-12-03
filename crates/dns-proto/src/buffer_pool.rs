@@ -50,6 +50,7 @@ struct PoolInner {
 impl BufferPool {
     /// Create a pool that hands out buffers of `buffer_size` bytes and keeps at
     /// most `max_capacity` of them for reuse.
+    #[must_use]
     pub fn new(buffer_size: usize, max_capacity: usize) -> Self {
         let shard_count = DEFAULT_SHARD_COUNT;
         let shard_capacity = if max_capacity == 0 {
@@ -76,6 +77,7 @@ impl BufferPool {
     /// Take a buffer from the pool, allocating one if the pool is empty.
     ///
     /// The buffer returns to the pool when the [`PooledBuffer`] is dropped.
+    #[must_use]
     pub fn get(&self) -> PooledBuffer {
         let shard_idx = self.shard_index();
         // Try to get from the thread-affine shard first.
@@ -232,6 +234,7 @@ impl PooledReply {
     ///
     /// * `buf` - Pooled buffer the datagram was received into
     /// * `len` - Number of bytes received, clamped to the buffer's length
+    #[must_use]
     pub fn new(buf: PooledBuffer, len: usize) -> Self {
         Self {
             len: len.min(buf.len()),

@@ -34,6 +34,7 @@ where
     V: Clone + Send + Sync + 'static,
 {
     /// Build a cache with the given capacity and default entry lifetime.
+    #[must_use]
     pub fn new(max_capacity: u64, default_ttl: Duration) -> Self {
         Self {
             inner: moka::sync::Cache::new(max_capacity),
@@ -89,11 +90,13 @@ where
     }
 
     /// Return the number of cached entries.
+    #[must_use]
     pub fn len(&self) -> u64 {
         self.inner.entry_count()
     }
 
     /// Return whether the cache holds no entries.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

@@ -210,8 +210,7 @@ fn query_tcp(address: SocketAddr, query: &[u8], timeout: Duration) -> Result<Vec
 fn message_id() -> u16 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.subsec_nanos())
-        .unwrap_or(0);
+        .map_or(0, |duration| duration.subsec_nanos());
     (nanos as u16) ^ (std::process::id() as u16)
 }
 

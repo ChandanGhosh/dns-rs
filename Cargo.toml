@@ -17,7 +17,7 @@ members = [
 default-members = ["crates/dns-daemon"]
 
 [workspace.package]
-version = "0.6.10"
+version = "0.6.11"
 edition = "2024"
 rust-version = "1.100"
 license = "BSD-3-Clause"
@@ -74,10 +74,21 @@ dns-testutil = { version = "0.6.3", path = "crates/dns-testutil" }
 [workspace.lints.rust]
 unsafe_code = "warn"
 unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 dbg_macro = "deny"
+must_use_candidate = "warn"
+return_self_not_must_use = "warn"
+missing_safety_doc = "warn"
+len_without_is_empty = "warn"
+new_without_default = "warn"
+should_implement_trait = "warn"
+wrong_self_convention = "warn"
+ptr_arg = "warn"
+borrowed_box = "warn"
+ref_option = "warn"
 
 # Cargo 1.100 checks manifests as well as code. Fail instead of warning so a
 # stale dependency or workspace field cannot accumulate.

@@ -70,26 +70,31 @@ pub struct AddressMap {
 
 impl AddressMap {
     /// Return the replay address used as the pinned root server.
+    #[must_use]
     pub fn root(&self) -> IpAddr {
         self.root
     }
 
     /// Return the loopback address standing in for a replay address.
+    #[must_use]
     pub fn local(&self, address: IpAddr) -> Option<IpAddr> {
         self.aliases.get(&address).copied()
     }
 
     /// Return the shared fake-server port.
+    #[must_use]
     pub fn port(&self) -> u16 {
         self.port
     }
 
     /// Return aliases from loopback addresses back to replay addresses.
+    #[must_use]
     pub fn reverse(&self) -> &HashMap<IpAddr, IpAddr> {
         &self.reverse
     }
 
     /// Return the socket address the resolver should use as its root server.
+    #[must_use]
     pub fn root_socket(&self) -> SocketAddr {
         SocketAddr::new(
             self.local(self.root)
@@ -188,11 +193,13 @@ impl FakeNetwork {
     }
 
     /// Return the address map used by this fake network.
+    #[must_use]
     pub fn map(&self) -> &AddressMap {
         &self.map
     }
 
     /// Return the shared state used by this fake network.
+    #[must_use]
     pub fn state(&self) -> &Arc<FakeNetworkState> {
         &self.state
     }
@@ -207,6 +214,7 @@ impl FakeNetwork {
 }
 
 /// Build resolver configuration pointing at the fake root server.
+#[must_use]
 pub fn resolver_config(map: &AddressMap) -> IteratorConfig {
     IteratorConfig {
         root_servers: Some(vec![map.root_socket()]),
@@ -337,18 +345,15 @@ async fn response_for(
             name: query
                 .queries
                 .first()
-                .map(|entry| entry.name().to_string())
-                .unwrap_or_default(),
+                .map_or_default(|entry| entry.name().to_string()),
             rtype: query
                 .queries
                 .first()
-                .map(|entry| entry.query_type().to_string())
-                .unwrap_or_default(),
+                .map_or_default(|entry| entry.query_type().to_string()),
             class: query
                 .queries
                 .first()
-                .map(|entry| entry.query_class().to_string())
-                .unwrap_or_default(),
+                .map_or_default(|entry| entry.query_class().to_string()),
         })
         .await;
     let time = state.time().await;

@@ -37,11 +37,13 @@ pub struct RrsetValidator {
 
 impl RrsetValidator {
     /// Create a validator for the given Unix time in seconds.
+    #[must_use]
     pub fn new(now: u64) -> Self {
         Self { now }
     }
 
     /// Current validation time.
+    #[must_use]
     pub fn now(&self) -> u64 {
         self.now
     }
@@ -50,6 +52,7 @@ impl RrsetValidator {
     ///
     /// An RRset without any RRSIG is classified as insecure; callers that know
     /// the zone is signed should treat that as bogus themselves.
+    #[must_use]
     pub fn verify_signed_rrset(
         &self,
         rrset: &[Record],
@@ -94,6 +97,7 @@ impl RrsetValidator {
     }
 
     /// Verify a DNSKEY RRset against configured DNSKEY trust anchors.
+    #[must_use]
     pub fn verify_dnskey_with_anchor(
         &self,
         zone: &Name,
@@ -130,6 +134,7 @@ pub fn ds_records(records: &[Record]) -> Vec<&DS> {
 }
 
 /// Whether a record is a DNSKEY.
+#[must_use]
 pub fn is_dnskey(record: &Record) -> bool {
     matches!(
         record.data,

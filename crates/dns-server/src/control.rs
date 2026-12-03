@@ -111,7 +111,7 @@ pub(crate) fn start(
     config: &RemoteControlConfig,
     pipeline: PipelineHandle,
     reloader: Option<Reloader>,
-    shutdown: CancellationToken,
+    shutdown: &CancellationToken,
 ) -> Result<Vec<PathBuf>, ControlError> {
     let mut servers = Vec::with_capacity(config.interfaces.len());
     for path in &config.interfaces {
@@ -423,7 +423,7 @@ mod tests {
         };
         let shutdown = CancellationToken::new();
 
-        let paths = start(&config, pipeline(), None, shutdown.clone()).expect("start");
+        let paths = start(&config, pipeline(), None, &shutdown).expect("start");
 
         assert_eq!(paths, config.interfaces);
         assert!(first.exists() && second.exists());
@@ -455,7 +455,7 @@ mod tests {
         };
 
         let error =
-            start(&config, pipeline(), None, CancellationToken::new()).expect_err("relative path");
+            start(&config, pipeline(), None, &CancellationToken::new()).expect_err("relative path");
 
         assert!(matches!(error, ControlError::RelativePath(_)), "{error:?}");
         assert!(
@@ -471,7 +471,7 @@ mod tests {
             ..RemoteControlConfig::default()
         };
         let error =
-            start(&config, pipeline(), None, CancellationToken::new()).expect_err("bad parent");
+            start(&config, pipeline(), None, &CancellationToken::new()).expect_err("bad parent");
         assert!(matches!(error, ControlError::NotDirectory(_)), "{error:?}");
     }
 }

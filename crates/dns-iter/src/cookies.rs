@@ -34,6 +34,7 @@ impl std::fmt::Debug for CookieJar {
 
 impl CookieJar {
     /// Create a jar using `secret` as the client-cookie HMAC key.
+    #[must_use]
     pub fn new(secret: &[u8]) -> Self {
         Self {
             key: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, secret)),
@@ -56,6 +57,7 @@ impl CookieJar {
     }
 
     /// Deterministic client cookie for one upstream server.
+    #[must_use]
     pub fn client_cookie(&self, server: SocketAddr) -> [u8; 8] {
         let mac = self.mac(&Self::ip_bytes(server.ip()));
         let mut cookie = [0u8; 8];
@@ -64,6 +66,7 @@ impl CookieJar {
     }
 
     /// Build the COOKIE option to include in an outgoing query.
+    #[must_use]
     pub fn option_for(&self, server: SocketAddr) -> EdnsOption {
         let mut data = self.client_cookie(server).to_vec();
         if let Ok(cookies) = self.server_cookies.lock()
@@ -78,6 +81,7 @@ impl CookieJar {
     ///
     /// Returns `false` when the response contains a cookie whose client part
     /// does not match ours, which means the packet did not answer our query.
+    #[must_use]
     pub fn validate_response(&self, server: SocketAddr, edns: Option<&Edns>) -> bool {
         let Some(edns) = edns else {
             return true;
@@ -113,6 +117,7 @@ impl CookieJar {
     /// client+server cookie echoed from a previous response. RFC 7873 section
     /// 5.2.2 requires the server to keep answering with a fresh server cookie
     /// in either case, so only the leading client cookie is significant.
+    #[must_use]
     pub fn answer_cookie(&self, client: IpAddr, data: &[u8]) -> Option<Vec<u8>> {
         let client_cookie = data.get(..8)?;
         let mut input = Self::ip_bytes(client);
@@ -124,6 +129,7 @@ impl CookieJar {
     }
 
     /// Verify a cookie echoed by a downstream client.
+    #[must_use]
     pub fn verify_client_cookie(&self, client: IpAddr, data: &[u8]) -> bool {
         if data.len() != 8 + SERVER_COOKIE_LEN {
             return false;

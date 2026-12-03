@@ -49,6 +49,7 @@ pub enum Security {
 
 impl Security {
     /// Whether the data may be returned to a client.
+    #[must_use]
     pub fn is_acceptable(&self) -> bool {
         !matches!(self, Self::Bogus(_))
     }

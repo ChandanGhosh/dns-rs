@@ -551,8 +551,7 @@ fn delv_available() -> bool {
     Command::new("delv")
         .arg("-v")
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+        .is_ok_and(|output| output.status.success())
 }
 
 fn write_delv_anchor(path: &PathBuf, root: &SigningKey) {

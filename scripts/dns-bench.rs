@@ -38,7 +38,7 @@ fn build_queries(count: usize, zone: &str) -> Vec<Vec<u8>> {
             packet.extend_from_slice(&QTYPE_A.to_be_bytes());
             packet.extend_from_slice(&CLASS_IN.to_be_bytes());
             // OPT: root name, type 41, UDP size 1232, TTL 0, empty rdata.
-            packet.extend_from_slice(&[0, 0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0]);
+            packet.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
             packet
         })
         .collect()
@@ -52,7 +52,7 @@ fn question_end(message: &[u8]) -> Option<usize> {
         if len == 0 {
             break;
         }
-        if len & 0xC0 == 0xC0 {
+        if len & 0xc0 == 0xc0 {
             offset += 1;
             break;
         }
@@ -81,9 +81,14 @@ fn serve(addr: SocketAddr, ttl: u32, records: usize) -> ! {
     eprintln!("mock: listening on {addr} ttl={ttl} records={records}");
     let answered = Arc::new(AtomicU64::new(0));
     let reporter = Arc::clone(&answered);
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_millis(250));
-        println!("stats upstream_queries={}", reporter.load(Ordering::Relaxed));
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_millis(250));
+            println!(
+                "stats upstream_queries={}",
+                reporter.load(Ordering::Relaxed)
+            );
+        }
     });
     let ttl_bytes = ttl.to_be_bytes();
     let mut buf = [0u8; 1500];
@@ -107,12 +112,12 @@ fn serve(addr: SocketAddr, ttl: u32, records: usize) -> ! {
         response[10..12].copy_from_slice(&0u16.to_be_bytes()); // ARCOUNT
         for index in 0..records {
             response.extend_from_slice(&[
-                0xC0, 0x0C, // name pointer to the question
+                0xc0, 0x0c, // name pointer to the question
                 0x00, 0x01, // A
                 0x00, 0x01, // IN
             ]);
             response.extend_from_slice(&ttl_bytes);
-            response.extend_from_slice(&[0x00, 0x04, 192, 0, 2, (index & 0xFF) as u8]);
+            response.extend_from_slice(&[0x00, 0x04, 192, 0, 2, (index & 0xff) as u8]);
         }
         let _ = socket.send_to(&response, peer);
         answered.fetch_add(1, Ordering::Relaxed);
@@ -283,7 +288,7 @@ fn run_thread<E: Exchange>(
             errors += 1;
             continue;
         }
-        if buf[3] & 0x0F != 0 {
+        if buf[3] & 0x0f != 0 {
             rcode_errors += 1;
             continue;
         }

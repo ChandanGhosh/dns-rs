@@ -44,6 +44,7 @@ pub struct RrsetCache {
 
 impl RrsetCache {
     /// Build a cache with a byte budget.
+    #[must_use]
     pub fn new(max_bytes: u64) -> Self {
         Self {
             cache: Cache::builder()
@@ -79,6 +80,7 @@ impl RrsetCache {
     }
 
     /// Return an unexpired RRset for `name` and `record_type`.
+    #[must_use]
     pub fn get(&self, name: &Name, record_type: RecordType) -> Option<CachedRrset> {
         let key = Self::key(name, record_type);
         let entry = self.cache.get(&key)?;

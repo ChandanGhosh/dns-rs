@@ -75,6 +75,7 @@ impl std::fmt::Debug for QueryRegistry {
 
 impl QueryRegistry {
     /// Create an empty registry.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             inflight: Arc::new(DashMap::new()),
@@ -83,6 +84,7 @@ impl QueryRegistry {
     }
 
     /// Return the current leader, follower, and abandoned-leader counts.
+    #[must_use]
     pub fn stats(&self) -> CoalesceStats {
         self.counters.snapshot()
     }

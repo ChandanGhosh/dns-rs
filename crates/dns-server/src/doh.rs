@@ -193,19 +193,16 @@ where
         .await
         .ok_or(StatusCode::FORBIDDEN)?;
 
-    let max_age = dns_proto::decode(&response)
-        .ok()
-        .map(|message| {
-            let server = &pipeline.config().server;
-            dns_cache::response_ttl(
-                &message,
-                0,
-                server.cache_max_ttl,
-                server.cache_max_negative_ttl,
-            )
-            .as_secs()
-        })
-        .unwrap_or(0);
+    let max_age = dns_proto::decode(&response).ok().map_or(0, |message| {
+        let server = &pipeline.config().server;
+        dns_cache::response_ttl(
+            &message,
+            0,
+            server.cache_max_ttl,
+            server.cache_max_negative_ttl,
+        )
+        .as_secs()
+    });
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, DNS_MESSAGE)

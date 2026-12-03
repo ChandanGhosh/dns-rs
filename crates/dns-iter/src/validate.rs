@@ -438,8 +438,8 @@ impl IteratorResolver {
         }
 
         for key in order {
-            let rrset = rrsets.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-            let signatures = signatures.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+            let rrset = rrsets.get(&key).map_or_default(Vec::as_slice);
+            let signatures = signatures.get(&key).map_or_default(Vec::as_slice);
             let outcome = self
                 .validate_rrset(rrset, signatures, key.0, &answer, context.clone(), now)
                 .await;
@@ -1846,7 +1846,7 @@ mod tests {
             combine(Security::Insecure, Security::Secure),
             Security::Insecure
         );
-        assert_eq!(combine(Security::Secure, bogus.clone()), bogus.clone());
+        assert_eq!(combine(Security::Secure, bogus.clone()), bogus);
         assert_eq!(combine(bogus.clone(), Security::Insecure), bogus);
     }
 

@@ -13,6 +13,7 @@ use crate::DnssecError;
 pub const MAX_NSEC3_ITERATIONS: u16 = 150;
 
 /// Whether `name` falls strictly between an NSEC owner and its next name.
+#[must_use]
 pub fn nsec_covers(owner: &Name, next: &Name, name: &Name) -> bool {
     if owner == next {
         // A single NSEC in the zone covers every name except its owner.
@@ -27,6 +28,7 @@ pub fn nsec_covers(owner: &Name, next: &Name, name: &Name) -> bool {
 }
 
 /// Whether an NSEC proves that `qtype` does not exist at its owner.
+#[must_use]
 pub fn nsec_proves_nodata(nsec: &NSEC, qtype: RecordType) -> bool {
     let types: Vec<RecordType> = nsec.type_bit_maps().collect();
     if types.contains(&qtype) {
@@ -66,12 +68,14 @@ pub fn nsec3_hash(
 }
 
 /// Decode the hashed owner name from an NSEC3 record's first label.
+#[must_use]
 pub fn nsec3_owner_hash(record: &Record) -> Option<Vec<u8>> {
     let label = record.name.iter().next()?;
     BASE32HEX_NOPAD.decode(&label.to_ascii_uppercase()).ok()
 }
 
 /// Whether a hash falls strictly between an NSEC3 owner hash and its next hash.
+#[must_use]
 pub fn nsec3_covers(owner_hash: &[u8], next_hash: &[u8], hash: &[u8]) -> bool {
     if owner_hash == next_hash {
         return hash != owner_hash;
@@ -84,6 +88,7 @@ pub fn nsec3_covers(owner_hash: &[u8], next_hash: &[u8], hash: &[u8]) -> bool {
 }
 
 /// Whether an NSEC3 proves that `qtype` does not exist at its owner.
+#[must_use]
 pub fn nsec3_proves_nodata(nsec3: &NSEC3, qtype: RecordType) -> bool {
     let types: Vec<RecordType> = nsec3.type_bit_maps().collect();
     if types.contains(&qtype) {
@@ -93,11 +98,13 @@ pub fn nsec3_proves_nodata(nsec3: &NSEC3, qtype: RecordType) -> bool {
 }
 
 /// Build the wildcard name for a closest encloser.
+#[must_use]
 pub fn wildcard_name(closest_encloser: &Name) -> Option<Name> {
     closest_encloser.prepend_label("*").ok()
 }
 
 /// Whether an NSEC3 record's hash algorithm is one we implement.
+#[must_use]
 pub fn nsec3_algorithm_supported(nsec3: &NSEC3) -> bool {
     matches!(nsec3.hash_algorithm(), Nsec3HashAlgorithm::SHA1)
 }

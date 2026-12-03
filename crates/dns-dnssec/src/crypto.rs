@@ -18,6 +18,7 @@ use ring::signature::{
 use crate::DnssecError;
 
 /// Extract the DNSKEY rdata from a record.
+#[must_use]
 pub fn dnskey_of(record: &Record) -> Option<&DNSKEY> {
     match &record.data {
         RData::DNSSEC(DNSSECRData::DNSKEY(key)) => Some(key),
@@ -26,6 +27,7 @@ pub fn dnskey_of(record: &Record) -> Option<&DNSKEY> {
 }
 
 /// Extract the DS rdata from a record.
+#[must_use]
 pub fn ds_of(record: &Record) -> Option<&DS> {
     match &record.data {
         RData::DNSSEC(DNSSECRData::DS(ds)) => Some(ds),
@@ -34,6 +36,7 @@ pub fn ds_of(record: &Record) -> Option<&DS> {
 }
 
 /// Extract the RRSIG rdata from a record.
+#[must_use]
 pub fn rrsig_of(record: &Record) -> Option<&RRSIG> {
     match &record.data {
         RData::DNSSEC(DNSSECRData::RRSIG(sig)) => Some(sig),
@@ -42,6 +45,7 @@ pub fn rrsig_of(record: &Record) -> Option<&RRSIG> {
 }
 
 /// Extract the NSEC rdata from a record.
+#[must_use]
 pub fn nsec_of(record: &Record) -> Option<&NSEC> {
     match &record.data {
         RData::DNSSEC(DNSSECRData::NSEC(nsec)) => Some(nsec),
@@ -50,6 +54,7 @@ pub fn nsec_of(record: &Record) -> Option<&NSEC> {
 }
 
 /// Extract the NSEC3 rdata from a record.
+#[must_use]
 pub fn nsec3_of(record: &Record) -> Option<&NSEC3> {
     match &record.data {
         RData::DNSSEC(DNSSECRData::NSEC3(nsec3)) => Some(nsec3),
@@ -58,6 +63,7 @@ pub fn nsec3_of(record: &Record) -> Option<&NSEC3> {
 }
 
 /// Whether two DNSKEY rdata values are the same key.
+#[must_use]
 pub fn same_key(left: &DNSKEY, right: &DNSKEY) -> bool {
     left.flags() == right.flags()
         && left.public_key().algorithm() == right.public_key().algorithm()
@@ -65,6 +71,7 @@ pub fn same_key(left: &DNSKEY, right: &DNSKEY) -> bool {
 }
 
 /// Whether a DS record covers a DNSKEY at `zone`.
+#[must_use]
 pub fn ds_matches_key(ds: &DS, zone: &Name, key: &DNSKEY) -> bool {
     if !key.zone_key() {
         return false;
@@ -333,6 +340,7 @@ pub fn verify_signature(
 }
 
 /// Whether we can verify signatures made with `algorithm`.
+#[must_use]
 pub fn algorithm_supported(algorithm: Algorithm) -> bool {
     matches!(
         algorithm,
@@ -407,11 +415,13 @@ pub fn rsa_components(public_key: &[u8]) -> Result<(&[u8], &[u8]), DnssecError> 
 }
 
 /// Whether a record type is DNSSEC metadata that should not be cached as data.
+#[must_use]
 pub fn is_dnssec_type(record_type: RecordType) -> bool {
     record_type.is_dnssec()
 }
 
 /// Digest types we can compute.
+#[must_use]
 pub fn digest_supported(digest: DigestType) -> bool {
     matches!(
         digest,
@@ -525,7 +535,7 @@ mod tests {
         )
         .expect("rrset verifies");
 
-        let mut modified = rrset.clone();
+        let mut modified = rrset;
         modified[0] = a_record("www.example.com.", [192, 0, 2, 2]);
         assert!(verify_rrsig(&modified, &sig_record, &key_record, 1_700_000_000).is_err());
     }
@@ -619,8 +629,7 @@ mod tests {
         assert!(!ds_matches_key(&ds, &other, &key));
 
         let bytes = key.public_key().public_bytes().to_vec();
-        let non_zone_key =
-            DNSKEY::with_flags(256, PublicKeyBuf::new(bytes.clone(), Algorithm::ED25519));
+        let non_zone_key = DNSKEY::with_flags(256, PublicKeyBuf::new(bytes, Algorithm::ED25519));
         assert!(!ds_matches_key(&ds, &zone, &non_zone_key));
 
         let other_algorithm = dns_proto::DS::new(
@@ -754,10 +763,8 @@ mod tests {
         let bytes = key.dnskey.public_key().public_bytes().to_vec();
         let different_flags =
             DNSKEY::with_flags(256, PublicKeyBuf::new(bytes.clone(), Algorithm::ED25519));
-        let different_algorithm = DNSKEY::with_flags(
-            257,
-            PublicKeyBuf::new(bytes.clone(), Algorithm::ECDSAP256SHA256),
-        );
+        let different_algorithm =
+            DNSKEY::with_flags(257, PublicKeyBuf::new(bytes, Algorithm::ECDSAP256SHA256));
         let different_bytes =
             DNSKEY::with_flags(257, PublicKeyBuf::new(vec![1; 32], Algorithm::ED25519));
 
@@ -1096,7 +1103,7 @@ mod tests {
         let now = u64::from(NOW);
 
         let non_key = a_record("example.com.", [1, 2, 3, 4]);
-        let mixed_keys = vec![non_key.clone(), key.record.clone()];
+        let mixed_keys = vec![non_key, key.record.clone()];
         assert!(
             super::verify_dnskey_with_ds(
                 &zone,
@@ -1131,7 +1138,7 @@ mod tests {
         let wrong_owner = Record::from_rdata(
             name("other.example."),
             3600,
-            RData::DNSSEC(DNSSECRData::DNSKEY(key.dnskey.clone())),
+            RData::DNSSEC(DNSSECRData::DNSKEY(key.dnskey)),
         );
         assert!(
             super::verify_dnskey_with_ds(

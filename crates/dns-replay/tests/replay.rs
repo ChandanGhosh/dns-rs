@@ -47,7 +47,7 @@ fn manifest_covers_every_bundled_scenario() {
         .filter(|name| name.ends_with(".rpl"))
         .collect::<Vec<_>>();
     on_disk.sort_unstable();
-    let mut sorted = listed.clone();
+    let mut sorted = listed;
     sorted.sort_unstable();
     assert_eq!(on_disk, sorted, "add excluded scenarios to UNSUPPORTED.md");
 }

@@ -133,7 +133,7 @@ mod tests {
             RecordType::A,
         ));
         let wire = encode(&message).expect("encode");
-        let mut corrupted = wire.clone();
+        let mut corrupted = wire;
         corrupted[5] = 0xff;
         corrupted[12] = 0xc0;
         assert!(decode(&corrupted).is_err());

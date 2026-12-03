@@ -104,11 +104,13 @@ pub enum StepKind {
 
 impl StepKind {
     /// Whether the first-pass runner can execute the step.
+    #[must_use]
     pub fn is_supported(&self) -> bool {
         matches!(self, Self::Query | Self::CheckAnswer | Self::TimePasses(_))
     }
 
     /// Event name as written in a replay file.
+    #[must_use]
     pub fn name(&self) -> String {
         match self {
             Self::Query => "QUERY".to_owned(),
@@ -161,6 +163,7 @@ pub struct Entry {
 
 impl Entry {
     /// Return the first packet in the entry.
+    #[must_use]
     pub fn first_reply(&self) -> Option<&Reply> {
         self.replies.first()
     }

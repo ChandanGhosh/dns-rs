@@ -11,11 +11,9 @@ pub const EMPTY_OPT_LEN: usize = 11;
 
 /// UDP payload size advertised by a client, clamped to at least 512.
 pub fn payload_size(message: &Message) -> u16 {
-    message
-        .edns
-        .as_ref()
-        .map(|edns| edns.max_payload().max(MIN_UDP_PAYLOAD))
-        .unwrap_or(MIN_UDP_PAYLOAD)
+    message.edns.as_ref().map_or(MIN_UDP_PAYLOAD, |edns| {
+        edns.max_payload().max(MIN_UDP_PAYLOAD)
+    })
 }
 
 /// Whether the client set the DNSSEC OK bit.
@@ -23,8 +21,7 @@ pub fn dnssec_ok(message: &Message) -> bool {
     message
         .edns
         .as_ref()
-        .map(|edns| edns.flags().dnssec_ok)
-        .unwrap_or(false)
+        .is_some_and(|edns| edns.flags().dnssec_ok)
 }
 
 /// The raw COOKIE option payload sent by a client, if any.

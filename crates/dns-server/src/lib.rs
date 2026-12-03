@@ -389,7 +389,7 @@ async fn serve_inner(
             &config.remote_control,
             pipeline.clone(),
             reloader.clone(),
-            shutdown.clone(),
+            &shutdown,
         )?
     } else {
         Vec::new()

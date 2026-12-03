@@ -7,6 +7,7 @@
 use dns_proto::{Message, MessageType, Name, OpCode, Query, RecordType};
 
 /// Build a recursive query message with the given ID.
+#[must_use]
 pub fn query_with_id(id: u16, name: &str, record_type: RecordType) -> Message {
     let mut message = Message::new(id, MessageType::Query, OpCode::Query);
     message.metadata.recursion_desired = true;
@@ -18,11 +19,13 @@ pub fn query_with_id(id: u16, name: &str, record_type: RecordType) -> Message {
 }
 
 /// Build a recursive query message with ID 0.
+#[must_use]
 pub fn query(name: &str, record_type: RecordType) -> Message {
     query_with_id(0, name, record_type)
 }
 
 /// Build and encode a recursive query.
+#[must_use]
 pub fn query_bytes(name: &str, record_type: RecordType) -> Vec<u8> {
     dns_proto::encode(&query(name, record_type)).expect("test query encodes")
 }
