@@ -1,3 +1,9 @@
+dns-rs (0.6.11) unstable; urgency=low
+
+  * Enforce Google Rust style lints and apply mechanical fixes.
+
+  -- Chandan Ghosh <ckghosh1983@gmail.com>  Thu, 03 Dec 2026 17:19:26 +0000
+
 dns-rs (0.6.10) unstable; urgency=high
 
   * Emit local-zone decisions at info level so they remain visible without

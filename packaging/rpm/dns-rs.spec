@@ -14,7 +14,7 @@
 %endif
 
 Name:           dns-rs
-Version:        0.6.10
+Version:        0.6.11
 Release:        1%{?dist}
 Summary:        Validating, recursive, caching DNS resolver
 

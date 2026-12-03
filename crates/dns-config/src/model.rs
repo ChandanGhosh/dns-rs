@@ -288,9 +288,9 @@ impl ThreadCount {
     /// the platform cannot report a CPU count.
     pub fn resolve(self) -> usize {
         let count = match self {
-            Self::Auto => std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(1),
+            Self::Auto => {
+                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+            }
             Self::Fixed(count) => count,
         };
         // A hand-built configuration can bypass parsing, so clamp instead of
@@ -682,6 +682,7 @@ impl ServerConfig {
     ///
     /// The values are validated by [`Config::validate`]; invalid entries are
     /// skipped here so the accessor is also safe for hand-built configs.
+    #[must_use]
     pub fn insecure_domains(&self) -> Vec<Name> {
         let mut domains = self
             .domain_insecure
@@ -707,6 +708,7 @@ impl ServerConfig {
     /// adds `127.0.0.0/8` and `::1/128` like Unbound does. The values are
     /// validated by [`Config::validate`]; invalid entries are skipped here so
     /// the accessor is also safe for hand-built configs.
+    #[must_use]
     pub fn do_not_query_networks(&self) -> Vec<IpNet> {
         let mut networks = self
             .do_not_query_address
@@ -730,6 +732,7 @@ impl ServerConfig {
     ///
     /// The values are validated by [`Config::validate`]; invalid entries are
     /// skipped here so the accessor is also safe for hand-built configs.
+    #[must_use]
     pub fn private_networks(&self) -> Vec<IpNet> {
         let mut networks = self
             .private_address
@@ -745,6 +748,7 @@ impl ServerConfig {
     ///
     /// The values are validated by [`Config::validate`]; invalid entries are
     /// skipped here so the accessor is also safe for hand-built configs.
+    #[must_use]
     pub fn private_domains(&self) -> Vec<Name> {
         let mut seen = BTreeSet::new();
         self.private_domain
@@ -881,6 +885,7 @@ const LOCAL_NAMESPACES: [&str; 10] = [
 /// so a configuration cannot silently disable the protection. The reserved
 /// `.test` namespace is deliberately absent: it is for documentation and test
 /// fixtures, not private LAN data.
+#[must_use]
 pub fn local_domains() -> Vec<Name> {
     let mut domains = LOCAL_NAMESPACES
         .iter()
@@ -932,11 +937,13 @@ pub struct ListenAddress {
 
 impl ListenAddress {
     /// Create a listening address.
+    #[must_use]
     pub const fn new(addr: IpAddr, port: Option<u16>) -> Self {
         Self { addr, port }
     }
 
     /// Resolve the effective socket address using the server's default port.
+    #[must_use]
     pub fn socket_addr(self, default_port: u16) -> SocketAddr {
         SocketAddr::new(self.addr, self.port.unwrap_or(default_port))
     }
@@ -1358,6 +1365,7 @@ pub enum LocalZoneType {
 impl LocalZoneType {
     /// Whether the zone should be answered from local data before applying
     /// the fallback policy.
+    #[must_use]
     pub const fn uses_local_data(self) -> bool {
         !matches!(
             self,
@@ -1380,6 +1388,7 @@ impl LocalZoneType {
     /// the response, so the query path can drop it as redundant. This is the
     /// common shape of a generated blocklist, which repeats `always_nxdomain`
     /// for a parent and many of its children.
+    #[must_use]
     pub const fn is_name_independent(self) -> bool {
         matches!(
             self,
@@ -1662,6 +1671,7 @@ pub struct ForwardTarget {
 
 impl ForwardTarget {
     /// Create a plain DNS or DNS-over-TLS target.
+    #[must_use]
     pub const fn new(addr: SocketAddr, tls_name: Option<String>) -> Self {
         Self {
             addr: Some(addr),
@@ -1673,6 +1683,7 @@ impl ForwardTarget {
     }
 
     /// Create a DNS-over-HTTPS target.
+    #[must_use]
     pub fn https(host: String, port: u16, path: String) -> Self {
         Self {
             addr: None,
@@ -1684,11 +1695,13 @@ impl ForwardTarget {
     }
 
     /// Whether this target uses DNS-over-HTTPS.
+    #[must_use]
     pub const fn is_https(&self) -> bool {
         self.https_path.is_some()
     }
 
     /// Destination port.
+    #[must_use]
     pub const fn port(&self) -> u16 {
         self.port
     }
@@ -2778,7 +2791,6 @@ mod tests {
             "bogus"
                 .parse::<AccessAction>()
                 .expect_err("unknown action must fail")
-                .to_string()
                 .contains("unknown access-control action")
         );
     }
@@ -2800,14 +2812,12 @@ mod tests {
             "192.0.2.0/24 allow extra"
                 .parse::<AccessControl>()
                 .expect_err("trailing data must fail")
-                .to_string()
                 .contains("unexpected trailing data")
         );
         assert!(
             "bad allow"
                 .parse::<AccessControl>()
                 .expect_err("invalid network must fail")
-                .to_string()
                 .contains("invalid access-control network")
         );
 
@@ -2849,14 +2859,12 @@ mod tests {
             "10.0.0.0/8 trusted extra"
                 .parse::<AccessControlView>()
                 .expect_err("trailing data must fail")
-                .to_string()
                 .contains("unexpected trailing data")
         );
         assert!(
             "bad trusted"
                 .parse::<AccessControlView>()
                 .expect_err("invalid network must fail")
-                .to_string()
                 .contains("invalid network")
         );
 
@@ -2925,7 +2933,6 @@ mod tests {
             "bogus"
                 .parse::<LocalZoneType>()
                 .expect_err("unknown zone type must fail")
-                .to_string()
                 .contains("unknown local-zone type")
         );
 
@@ -2951,63 +2958,54 @@ mod tests {
             "192.0.2.1#"
                 .parse::<ForwardTarget>()
                 .expect_err("empty TLS name must fail")
-                .to_string()
                 .contains("empty TLS name after '#'")
         );
         assert!(
             "192.0.2.1@abc"
                 .parse::<ForwardTarget>()
                 .expect_err("non-numeric port must fail")
-                .to_string()
                 .contains("invalid port")
         );
         assert!(
             "192.0.2.1@0"
                 .parse::<ForwardTarget>()
                 .expect_err("zero port must fail")
-                .to_string()
                 .contains("port must be between 1 and 65535")
         );
         assert!(
             "example.com"
                 .parse::<ForwardTarget>()
                 .expect_err("hostname must be rejected")
-                .to_string()
                 .contains("is not an IP address; use forward-host")
         );
         assert!(
             "https://"
                 .parse::<ForwardTarget>()
                 .expect_err("missing HTTPS host must fail")
-                .to_string()
                 .contains("HTTPS forwarder is missing a hostname")
         );
         assert!(
             "https://dns.example:"
                 .parse::<ForwardTarget>()
                 .expect_err("invalid HTTPS port must fail")
-                .to_string()
                 .contains("invalid port")
         );
         assert!(
             "https://[::1/dns-query"
                 .parse::<ForwardTarget>()
                 .expect_err("invalid IPv6 authority must fail")
-                .to_string()
                 .contains("invalid IPv6 HTTPS authority")
         );
         assert!(
             "https://[::1]x/dns-query"
                 .parse::<ForwardTarget>()
                 .expect_err("malformed IPv6 authority must fail")
-                .to_string()
                 .contains("invalid HTTPS authority")
         );
         assert!(
             "https://:443/x"
                 .parse::<ForwardTarget>()
                 .expect_err("empty HTTPS host must fail")
-                .to_string()
                 .contains("HTTPS forwarder is missing a hostname")
         );
 

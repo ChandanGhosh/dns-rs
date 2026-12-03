@@ -12,6 +12,7 @@ use crate::model::{Entry, RecordLine, Reply};
 /// Header flags are checked only when the replay entry asserts them as true.
 /// Record TTLs are ignored; compression, record order, and the fake-network
 /// address aliases do not affect the result.
+#[must_use]
 pub fn compare_answer(
     expected: &Entry,
     actual: &Message,
@@ -154,8 +155,7 @@ fn canonical_actual(record: &Record, aliases: &HashMap<IpAddr, IpAddr>) -> Strin
         .map(|token| match token.parse::<IpAddr>() {
             Ok(address) => aliases
                 .get(&address)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| token.to_owned()),
+                .map_or_else(|| token.to_owned(), ToString::to_string),
             Err(_) => token.to_owned(),
         })
         .collect::<Vec<_>>()
@@ -286,7 +286,7 @@ mod tests {
 
         assert!(compare_answer(&entry, &actual, &aliases).is_empty());
 
-        let mut mismatched = entry.clone();
+        let mut mismatched = entry;
         mismatched.replies[0].answer[0].rdata = vec!["192.0.2.9".to_owned()];
         let problems = compare_answer(&mismatched, &actual, &aliases);
         assert!(

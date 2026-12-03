@@ -315,6 +315,7 @@ pub struct PipelineStats {
 
 impl PipelineStats {
     /// Render the snapshot in Prometheus text exposition format.
+    #[must_use]
     pub fn render_prometheus(&self) -> String {
         use std::fmt::Write;
 
@@ -728,6 +729,7 @@ pub struct PipelineHandle {
 
 impl PipelineHandle {
     /// Create a handle around a pipeline built from `config`.
+    #[must_use]
     pub fn new(config: Arc<Config>) -> Self {
         Self {
             current: Arc::new(ArcSwap::from_pointee(QueryPipeline::new(config))),
@@ -765,6 +767,7 @@ impl PipelineHandle {
     }
 
     /// Return a snapshot of the current pipeline's counters.
+    #[must_use]
     pub fn stats(&self) -> PipelineStats {
         self.current.load().stats()
     }
@@ -913,13 +916,7 @@ impl QueryPipeline {
         if let (Some((tracker, path)), Some(resolver)) = (auto_anchor, resolver.clone())
             && config.server.dnssec_validation
         {
-            spawn_autotrust(
-                resolver,
-                trust_store.clone(),
-                tracker,
-                path,
-                lifetime.0.clone(),
-            );
+            spawn_autotrust(resolver, trust_store, tracker, path, lifetime.0.clone());
         }
 
         let local_policy = local::LocalPolicy::from_config(&config);
@@ -954,6 +951,7 @@ impl QueryPipeline {
     }
 
     /// Return a snapshot of cache, query, and upstream counters.
+    #[must_use]
     pub fn stats(&self) -> PipelineStats {
         let (upstreams, upstreams_omitted) = self.infra.snapshot(MAX_REPORTED_UPSTREAMS);
         PipelineStats {
@@ -1519,7 +1517,7 @@ impl QueryPipeline {
                 let mut failure = Message::new(0, MessageType::Response, OpCode::Query);
                 failure.metadata.response_code = ResponseCode::ServFail;
                 failure.metadata.recursion_available = true;
-                failure.queries = message.queries.clone();
+                failure.queries = message.queries;
                 (failure, Some(reason))
             }
             Security::Bogus(_) => {
@@ -3349,7 +3347,7 @@ mod tests {
         message.metadata.recursion_available = true;
         message.add_query(Query::query(name.clone(), RecordType::A));
         message.add_answer(Record::from_rdata(
-            name.clone(),
+            name,
             ttl.as_secs().try_into().expect("ttl"),
             RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
         ));
@@ -4658,7 +4656,7 @@ mod tests {
     #[test]
     fn an_auto_trust_probe_without_a_runtime_is_a_noop() {
         let pipeline = pipeline();
-        let resolver = pipeline.resolver.clone().expect("resolver");
+        let resolver = pipeline.resolver.expect("resolver");
         let directory = tempfile::tempdir().expect("tempdir");
 
         super::spawn_autotrust(

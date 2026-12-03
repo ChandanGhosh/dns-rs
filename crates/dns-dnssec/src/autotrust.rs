@@ -94,6 +94,7 @@ impl AutoKey {
     }
 
     /// The key tag of the tracked record.
+    #[must_use]
     pub fn key_tag(&self) -> Option<u16> {
         dnskey_of(&self.record)?.calculate_key_tag().ok()
     }
@@ -120,6 +121,7 @@ pub struct AutoTrustAnchor {
 
 impl AutoTrustAnchor {
     /// Create an empty tracker for `zone`.
+    #[must_use]
     pub fn new(zone: Name) -> Self {
         Self {
             zone,
@@ -133,6 +135,7 @@ impl AutoTrustAnchor {
     }
 
     /// Seed a tracker from already-trusted keys.
+    #[must_use]
     pub fn from_trust_anchor(anchor: &TrustAnchor, now: u64) -> Self {
         let mut tracker = Self::new(anchor.name.clone());
         for record in &anchor.keys {
@@ -254,6 +257,7 @@ impl AutoTrustAnchor {
     }
 
     /// Serialize the tracker in Unbound-style text.
+    #[must_use]
     pub fn render(&self) -> String {
         let mut output = String::new();
         let _ = writeln!(output, ";;id: {} 1", self.zone);
@@ -330,6 +334,7 @@ impl AutoTrustAnchor {
     }
 
     /// Records that are currently trusted.
+    #[must_use]
     pub fn trusted_keys(&self) -> Vec<Record> {
         self.keys
             .iter()
@@ -339,16 +344,19 @@ impl AutoTrustAnchor {
     }
 
     /// A [`TrustAnchor`] containing the currently valid keys.
+    #[must_use]
     pub fn trust_anchor(&self) -> TrustAnchor {
         TrustAnchor::from_keys(self.zone.clone(), self.trusted_keys())
     }
 
     /// Whether the tracker has at least one valid key.
+    #[must_use]
     pub fn has_valid_key(&self) -> bool {
         self.keys.iter().any(|key| key.state == KeyState::Valid)
     }
 
     /// Whether a probe is due at `now`.
+    #[must_use]
     pub fn is_due(&self, now: u64) -> bool {
         self.next_probe.is_none_or(|next| now >= next)
     }
@@ -487,6 +495,7 @@ impl AutoTrustAnchor {
 }
 
 /// Whether two DNSKEY records are the same key, ignoring the REVOKE bit.
+#[must_use]
 pub fn same_key_ignoring_revoke(left: &Record, right: &Record) -> bool {
     let (Some(left), Some(right)) = (dnskey_of(left), dnskey_of(right)) else {
         return false;
@@ -502,8 +511,7 @@ fn parse_state(text: &str) -> (KeyState, Option<u64>, Option<u64>) {
     let state = parts
         .next()
         .and_then(|value| value.parse::<u8>().ok())
-        .map(KeyState::from_unbound)
-        .unwrap_or(KeyState::Valid);
+        .map_or(KeyState::Valid, KeyState::from_unbound);
 
     let mut timestamps = Vec::new();
     let tokens: Vec<&str> = parts.collect();
@@ -603,6 +611,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 }
 
 /// Unix time in seconds.
+#[must_use]
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -632,10 +641,10 @@ pub enum AutoTrustError {
 /// anchors from colliding on the same temporary name.
 fn temp_path(path: &Path) -> PathBuf {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "autotrust".to_owned());
+    let name = path.file_name().map_or_else(
+        || "autotrust".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     path.with_file_name(format!(".{name}.tmp.{}.{sequence}", std::process::id()))
 }

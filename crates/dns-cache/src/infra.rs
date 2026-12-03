@@ -91,6 +91,7 @@ impl InfraCache {
     ///
     /// `min_rtt` mirrors Unbound's `infra-cache-min-rtt`: stored RTTs below it
     /// are raised so server selection does not over-favour a single sample.
+    #[must_use]
     pub fn with_options(max_capacity: u64, ttl: Duration, min_rtt: Duration) -> Self {
         Self {
             cache: Cache::builder()
@@ -102,6 +103,7 @@ impl InfraCache {
     }
 
     /// Return the cached infrastructure entry for `addr`, if present.
+    #[must_use]
     pub fn get(&self, addr: &SocketAddr) -> Option<InfraEntry> {
         self.cache.get(addr)
     }
@@ -165,16 +167,19 @@ impl InfraCache {
     }
 
     /// Return whether `addr` has been marked lame.
+    #[must_use]
     pub fn is_lame(&self, addr: &SocketAddr) -> bool {
         self.get(addr).is_some_and(|entry| entry.lame)
     }
 
     /// True while the server is inside its retry backoff window.
+    #[must_use]
     pub fn is_backed_off(&self, addr: &SocketAddr) -> bool {
         self.backoff_remaining(addr).is_some()
     }
 
     /// Time left in the current backoff window, if any.
+    #[must_use]
     pub fn backoff_remaining(&self, addr: &SocketAddr) -> Option<Duration> {
         let retry_at = self.get(addr)?.retry_at?;
         let remaining = retry_at.saturating_duration_since(Instant::now());
@@ -185,6 +190,7 @@ impl InfraCache {
     ///
     /// `limit` bounds the result so a large cache cannot overflow the control
     /// socket's response. The second value counts entries left out.
+    #[must_use]
     pub fn snapshot(&self, limit: usize) -> (Vec<InfraSnapshot>, usize) {
         let now = Instant::now();
         let mut entries = self
@@ -223,6 +229,7 @@ impl InfraCache {
     }
 
     /// Return whether `addr` is believed to preserve QNAME case (DNS 0x20).
+    #[must_use]
     pub fn caps_supported(&self, addr: &SocketAddr) -> bool {
         self.get(addr).is_none_or(|entry| entry.caps_ok)
     }

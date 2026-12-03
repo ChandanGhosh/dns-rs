@@ -16,7 +16,7 @@ operational model of [Unbound](https://github.com/NLnetLabs/unbound): it can
 iterate from the root, forward through encrypted upstreams, validate DNSSEC,
 serve local zones, and expose operational controls through a local socket.
 
-> **Status: working resolver, version 0.6.10, pre-1.0.** The core resolver,
+> **Status: working resolver, version 0.6.11, pre-1.0.** The core resolver,
 > DNSSEC validation, cache, listeners, configuration front-ends, and container
 > image are implemented. Several features commonly found in production Unbound
 > deployments are not. Read [Limitations](docs/limitations.md) before adopting
@@ -80,7 +80,7 @@ docker run -d --rm --name dns-rs-test \
   --security-opt no-new-privileges=true \
   -p 127.0.0.1:15353:53/udp \
   -p 127.0.0.1:15353:53/tcp \
-  chandanghosh/dns-rs:0.6.10
+  chandanghosh/dns-rs:0.6.11
 
 dig @127.0.0.1 -p 15353 example.com A
 docker logs dns-rs-test
@@ -178,7 +178,7 @@ Published images support `linux/amd64` and `linux/arm64` under
 
 | Tag | Stable? | Meaning |
 |---|---|---|
-| `X.Y.Z` | Immutable | Release image, for example `0.6.3` |
+| `X.Y.Z` | Immutable | Release image, for example `0.6.11` |
 | `latest` | Mutable | Repointed to the newest release |
 | `DDMMYYYY` (UTC) | Mutable | Edge build from `main` |
 | Digest | Immutable | `chandanghosh/dns-rs@sha256:...` |

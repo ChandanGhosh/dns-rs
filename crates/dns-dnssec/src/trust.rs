@@ -28,6 +28,7 @@ pub struct TrustAnchor {
 
 impl TrustAnchor {
     /// Create an anchor from DNSKEY records.
+    #[must_use]
     pub fn from_keys(name: Name, keys: Vec<Record>) -> Self {
         Self {
             name,
@@ -37,6 +38,7 @@ impl TrustAnchor {
     }
 
     /// Create an anchor from DS records.
+    #[must_use]
     pub fn from_ds(name: Name, ds: Vec<Record>) -> Self {
         Self {
             name,
@@ -57,6 +59,7 @@ pub struct TrustStore {
 
 impl TrustStore {
     /// A store containing only the built-in root anchor.
+    #[must_use]
     pub fn builtin() -> Self {
         Self {
             anchors: Arc::new(RwLock::new(vec![root_trust_anchor().clone()])),
@@ -129,6 +132,7 @@ impl TrustStore {
     }
 
     /// The anchor configured for exactly this zone.
+    #[must_use]
     pub fn anchor_for(&self, zone: &Name) -> Option<TrustAnchor> {
         self.anchors
             .read()
@@ -138,6 +142,7 @@ impl TrustStore {
     }
 
     /// All configured anchors.
+    #[must_use]
     pub fn anchors(&self) -> Vec<TrustAnchor> {
         self.anchors.read().clone()
     }
@@ -147,6 +152,7 @@ impl TrustStore {
     /// `domain-insecure` ignores anchors above the excluded domain, but an
     /// explicit anchor inside the excluded subtree re-enables validation for
     /// the names it covers.
+    #[must_use]
     pub fn anchor_within(&self, domain: &Name, name: &Name) -> bool {
         self.anchors
             .read()
@@ -155,6 +161,7 @@ impl TrustStore {
     }
 
     /// Whether the store contains no anchors.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.anchors.read().is_empty()
     }
@@ -323,6 +330,7 @@ fn strip_comment(line: &str) -> &str {
 }
 
 /// The built-in root trust anchor.
+#[must_use]
 pub fn root_trust_anchor() -> &'static TrustAnchor {
     static ANCHOR: LazyLock<TrustAnchor> =
         LazyLock::new(|| TrustAnchor::from_keys(Name::root(), root_trust_anchor_keys().to_vec()));
@@ -330,6 +338,7 @@ pub fn root_trust_anchor() -> &'static TrustAnchor {
 }
 
 /// Root KSK records, parsed from the built-in public keys.
+#[must_use]
 pub fn root_trust_anchor_keys() -> &'static [Record] {
     static KEYS: LazyLock<Vec<Record>> = LazyLock::new(|| {
         [ROOT_KSK_2017, ROOT_KSK_2024]
@@ -568,14 +577,8 @@ example.org. DNSKEY 257 3 8 AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbz
 
         assert!(store.is_empty());
         store.insert(TrustAnchor::from_ds(zone.clone(), vec![ds.clone()]));
-        store.insert(TrustAnchor::from_keys(
-            zone.clone(),
-            vec![key.record.clone()],
-        ));
-        store.insert(TrustAnchor::from_ds(
-            other.record.name.clone(),
-            vec![ds.clone()],
-        ));
+        store.insert(TrustAnchor::from_keys(zone.clone(), vec![key.record]));
+        store.insert(TrustAnchor::from_ds(other.record.name, vec![ds.clone()]));
         assert_eq!(store.anchors().len(), 2);
 
         let anchor = store.anchor_for(&zone).expect("inserted anchor");

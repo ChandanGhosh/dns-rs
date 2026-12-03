@@ -100,12 +100,14 @@ pub struct MessageCache {
 
 impl MessageCache {
     /// Build a cache with a byte budget.
+    #[must_use]
     pub fn new(max_bytes: u64) -> Self {
         Self::with_stale_window(max_bytes, Duration::ZERO)
     }
 
     /// Build a cache with a byte budget that keeps expired entries for
     /// `stale_for` so they can be served while a refresh is in flight (RFC 8767).
+    #[must_use]
     pub fn with_stale_window(max_bytes: u64, stale_for: Duration) -> Self {
         Self {
             // Entries enforce their own expiry. The backend TTL only bounds
@@ -191,6 +193,7 @@ impl MessageCache {
     }
 
     /// Return a fresh cached response patched for `request`.
+    #[must_use]
     pub fn get(
         &self,
         name: &Name,
@@ -249,6 +252,7 @@ impl MessageCache {
     /// Return an expired entry if it is still inside the configured stale
     /// window. TTLs are set to `reply_ttl` so downstream clients do not cache
     /// stale data for long.
+    #[must_use]
     pub fn get_stale(
         &self,
         name: &Name,
@@ -299,6 +303,7 @@ impl MessageCache {
 
     /// Prefetch when less than 10% of the original TTL remains, or three
     /// seconds, whichever is larger (Unbound's prefetch trigger).
+    #[must_use]
     pub fn should_prefetch(hit: &CacheHit) -> bool {
         Self::should_prefetch_meta(&CacheHitMeta {
             remaining: hit.remaining,
@@ -309,6 +314,7 @@ impl MessageCache {
     }
 
     /// Like [`Self::should_prefetch`], but takes hit metadata directly.
+    #[must_use]
     pub fn should_prefetch_meta(meta: &CacheHitMeta) -> bool {
         if meta.stale {
             return true;
@@ -323,6 +329,7 @@ impl MessageCache {
     }
 
     /// Return cumulative hit, miss, and stale-hit counters.
+    #[must_use]
     pub fn stats(&self) -> CacheStats {
         CacheStats {
             hits: self.hits.load(Ordering::Relaxed),
@@ -332,6 +339,7 @@ impl MessageCache {
     }
 
     /// Return the number of cached messages.
+    #[must_use]
     pub fn entry_count(&self) -> u64 {
         self.cache.entry_count()
     }
@@ -421,6 +429,7 @@ pub fn patch_question(wire: &mut [u8], question: &Query) -> bool {
 /// Callers that answer a client from an already-encoded wire use this to
 /// decide whether an OPT record may be appended without producing a second
 /// OPT.
+#[must_use]
 pub fn wire_has_opt(wire: &[u8]) -> bool {
     if wire.len() < 12 {
         return false;
@@ -567,6 +576,7 @@ fn skip_name(wire: &[u8], mut offset: usize) -> Option<usize> {
 /// RFC 2308 by taking the smaller of the SOA TTL and its MINIMUM field. The
 /// result is clamped to the configured cache TTL bounds; negative responses
 /// are additionally capped by `max_negative_ttl`.
+#[must_use]
 pub fn response_ttl(
     message: &Message,
     min_ttl: u32,
@@ -1249,7 +1259,7 @@ mod tests {
         let mut partial_label = wire[..15].to_vec();
         assert!(!patch_question(&mut partial_label, &question));
 
-        let mut missing_terminator = wire.clone();
+        let mut missing_terminator = wire;
         missing_terminator[24] = 3;
         assert!(!patch_question(&mut missing_terminator, &question));
     }

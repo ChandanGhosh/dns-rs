@@ -498,6 +498,7 @@ impl IteratorResolver {
     }
 
     /// Attach shared RRset and infrastructure caches.
+    #[must_use]
     pub fn with_caches(mut self, rrsets: Arc<RrsetCache>, infra: Arc<InfraCache>) -> Self {
         self.rrsets = Some(rrsets);
         self.infra = Some(infra);
@@ -505,6 +506,7 @@ impl IteratorResolver {
     }
 
     /// Return the cookie jar used for outgoing queries.
+    #[must_use]
     pub fn cookies(&self) -> &CookieJar {
         &self.cookies
     }
@@ -833,13 +835,13 @@ impl IteratorResolver {
             if response.metadata.response_code == ResponseCode::NXDomain {
                 debug!(qname = %name, "authoritative NXDOMAIN");
                 return Ok(WalkAnswer::new(
-                    self.negative_message(name, qtype, response),
+                    self.negative_message(&name, qtype, response),
                 ));
             }
             if scrub::is_negative(&response) {
                 debug!(qname = %name, "authoritative NODATA");
                 return Ok(WalkAnswer::new(
-                    self.negative_message(name, qtype, response),
+                    self.negative_message(&name, qtype, response),
                 ));
             }
 
@@ -938,11 +940,9 @@ impl IteratorResolver {
                 if self.config.qname_minimization_strict || suffix == *qname {
                     debug!(step = %suffix, "minimised query proved NXDOMAIN");
                     scrub::scrub_authorities(&mut response, qname);
-                    return Ok(Minimized::Answer(self.negative_message(
-                        qname.clone(),
-                        qtype,
-                        response,
-                    )));
+                    return Ok(Minimized::Answer(
+                        self.negative_message(qname, qtype, response),
+                    ));
                 }
                 debug!(step = %suffix, "minimisation relaxed after NXDOMAIN");
                 return Ok(Minimized::Continue);
@@ -1012,11 +1012,9 @@ impl IteratorResolver {
                 && suffix == *qname
                 && scrub::is_negative(&response)
             {
-                return Ok(Minimized::Answer(self.negative_message(
-                    qname.clone(),
-                    qtype,
-                    response,
-                )));
+                return Ok(Minimized::Answer(
+                    self.negative_message(qname, qtype, response),
+                ));
             }
 
             debug!(step = %suffix, "minimisation relaxed after NODATA");
@@ -1227,11 +1225,9 @@ impl IteratorResolver {
                 || (response.metadata.response_code == ResponseCode::NoError
                     && response.answers.is_empty());
             if negative {
-                return Ok(WalkAnswer::new(self.negative_message(
-                    name.clone(),
-                    qtype,
-                    response,
-                )));
+                return Ok(WalkAnswer::new(
+                    self.negative_message(name, qtype, response),
+                ));
             }
 
             if let Some(answer) = self
@@ -1731,9 +1727,9 @@ impl IteratorResolver {
         response
     }
 
-    fn negative_message(&self, name: Name, qtype: RecordType, response: Message) -> Message {
+    fn negative_message(&self, name: &Name, qtype: RecordType, response: Message) -> Message {
         self.build_response(
-            &name,
+            name,
             qtype,
             response.metadata.response_code,
             Vec::new(),
@@ -1957,9 +1953,7 @@ impl IteratorResolver {
                 (
                     entry.as_ref().is_some_and(|entry| entry.lame),
                     infra.is_backed_off(server),
-                    entry
-                        .map(|entry| entry.rtt)
-                        .unwrap_or(Duration::from_millis(100)),
+                    entry.map_or(Duration::from_millis(100), |entry| entry.rtt),
                 )
             });
         }
@@ -2765,9 +2759,9 @@ mod tests {
                 60,
             )),
         )];
-        let negative = resolver.negative_message(n("www.example.com."), RecordType::A, {
+        let negative = resolver.negative_message(&n("www.example.com."), RecordType::A, {
             let mut message = response(ResponseCode::NXDomain);
-            message.authorities = authorities.clone();
+            message.authorities = authorities;
             message
         });
         assert_eq!(negative.metadata.response_code, ResponseCode::NXDomain);
