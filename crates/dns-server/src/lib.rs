@@ -581,6 +581,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
@@ -600,6 +602,17 @@ mod tests {
         config.server.do_ip6 = false;
         config.server.dnssec_validation = false;
         config
+    }
+
+    /// Create an owner-only tempdir. `tempfile` inherits the process umask, and
+    /// the control socket rejects a group- or other-writable parent, so a
+    /// permissive umask would otherwise break these tests.
+    #[cfg(unix)]
+    fn secure_tempdir() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("secure tempdir");
+        directory
     }
 
     fn no_listener_config() -> Config {
@@ -825,7 +838,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_control_socket_is_bound_and_served_until_shutdown() {
-        let directory = tempfile::tempdir().expect("tempdir");
+        let directory = secure_tempdir();
         let path = directory.path().join("control.sock");
         let mut config = no_listener_config();
         config.remote_control.enabled = true;
@@ -834,13 +847,26 @@ mod tests {
         let shutdown = CancellationToken::new();
         let server_shutdown = shutdown.clone();
         let server = tokio::spawn(async move { serve(Arc::new(config), server_shutdown).await });
+        let mut bound = false;
         for _ in 0..200 {
             if path.exists() {
+                bound = true;
+                break;
+            }
+            // A startup error removes the socket and leaves the path missing,
+            // so surface the server's error instead of timing out.
+            if server.is_finished() {
                 break;
             }
             sleep(Duration::from_millis(10)).await;
         }
-        assert!(path.exists(), "control socket was not bound");
+        if !bound {
+            if server.is_finished() {
+                let result = server.await.expect("server task");
+                panic!("control socket was not bound: server exited early: {result:?}");
+            }
+            panic!("control socket was not bound after 2 s");
+        }
 
         shutdown.cancel();
         server.await.expect("server task").expect("server runs");

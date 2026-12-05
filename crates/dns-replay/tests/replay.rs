@@ -27,9 +27,23 @@ async fn bundled_replay_scenarios_pass() {
         let path = scenarios_dir().join(&name);
         let text =
             fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        let report = run_file(&name, &text)
-            .await
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let report = match run_file(&name, &text).await {
+            Ok(report) => report,
+            // A scenario with several servers needs distinct addresses in
+            // 127.0.0.0/8. Linux accepts the whole range, but macOS and some
+            // BSDs require explicit loopback aliases. Skip instead of failing
+            // when the host has none.
+            Err(ReplayError::Io(error)) if error.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                eprintln!(
+                    "skipping {name}: loopback aliases are unavailable; add \
+                     127.0.0.2-5 (macOS: for i in 2 3 4 5; do \
+                     sudo ifconfig lo0 alias 127.0.0.$i up; done) to run replay"
+                );
+                // Single-server scenarios still run; keep checking the rest.
+                continue;
+            }
+            Err(error) => panic!("{name}: {error}"),
+        };
         assert!(!report.scenarios.is_empty(), "{name} has no scenarios");
         for scenario in report.scenarios {
             assert!(scenario.steps_run > 0, "{name}/{}: no steps", scenario.name);

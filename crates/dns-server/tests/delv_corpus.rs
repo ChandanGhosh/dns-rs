@@ -9,13 +9,14 @@
 //!   chain and validate it independently with the same fake root anchor.
 //!
 //! This is deterministic and offline: no public DNS or network access is
-//! required. The test is skipped when `delv` is not installed.
+//! required. The test is skipped when `delv` is missing or older than the
+//! `trust-anchors` syntax it writes.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::BASE64;
 use dns_config::{Config, ForwardTarget, ForwardZoneConfig, ListenAddress, ThreadCount};
@@ -548,10 +549,22 @@ const CORPUS: &[Case] = &[
 ];
 
 fn delv_available() -> bool {
-    Command::new("delv")
-        .arg("-v")
-        .output()
-        .is_ok_and(|output| output.status.success())
+    let Ok(output) = Command::new("delv").arg("-v").output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    // The written anchor file uses the `trust-anchors` statement, which BIND
+    // added in 9.16. Older builds (including the one Apple ships) reject it.
+    let version = String::from_utf8_lossy(&output.stdout);
+    let Some(version) = version.trim().strip_prefix("delv ") else {
+        return false;
+    };
+    let mut parts = version.split('.');
+    let major = parts.next().and_then(|part| part.parse::<u32>().ok());
+    let minor = parts.next().and_then(|part| part.parse::<u32>().ok());
+    matches!((major, minor), (Some(major), Some(minor)) if (major, minor) >= (9, 16))
 }
 
 fn write_delv_anchor(path: &PathBuf, root: &SigningKey) {
@@ -565,9 +578,7 @@ fn write_delv_anchor(path: &PathBuf, root: &SigningKey) {
 
 async fn run_delv(server: SocketAddr, anchor: PathBuf, name: String, qtype: RecordType) -> String {
     tokio::task::spawn_blocking(move || {
-        let output = Command::new("timeout")
-            .arg("20")
-            .arg("delv")
+        let mut child = Command::new("delv")
             .arg(format!("@{}", server.ip()))
             .arg("-p")
             .arg(server.port().to_string())
@@ -575,8 +586,25 @@ async fn run_delv(server: SocketAddr, anchor: PathBuf, name: String, qtype: Reco
             .arg(&anchor)
             .arg(&name)
             .arg(format!("{qtype}"))
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .expect("run delv");
+        // `timeout(1)` is GNU coreutils and is absent from a stock macOS, so
+        // enforce the deadline here instead of shelling out to it.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match child.try_wait().expect("wait for delv") {
+                Some(_) => break,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        let output = child.wait_with_output().expect("collect delv output");
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
         text
@@ -588,7 +616,7 @@ async fn run_delv(server: SocketAddr, anchor: PathBuf, name: String, qtype: Reco
 #[tokio::test]
 async fn delv_corpus_matches_resolver_security_status() {
     if !delv_available() {
-        eprintln!("delv is not installed; skipping the corpus parity test");
+        eprintln!("delv 9.16 or newer is required; skipping the corpus parity test");
         return;
     }
 

@@ -37,12 +37,19 @@ Last reviewed: 2026-11-20.
 
 - CI runs on Linux x86_64 only. macOS and Windows builds are best effort and
   are not automatically tested.
+- Tests that bind several fake authoritative servers need loopback aliases
+  `127.0.0.2-5`. Linux accepts the whole range; macOS and some BSDs require
+  explicit aliases, and those tests skip when the aliases are absent.
 - The `linux/arm64` image is built and smoke-tested under QEMU, but sustained
   Raspberry Pi hardware validation is still pending.
 - No native OS packages are published. Install from source or use the container
   image; see [Installation](installation.md).
-- Host-mode benchmark CPU pinning uses `taskset` and container tooling targets
-  Linux. The resolver itself builds and runs on the Tier 3 platforms above.
+- Host-mode benchmarks run on macOS and other Unix platforms: CPU pinning uses
+  `taskset` where it is available, and RSS/load sampling falls back to `ps` and
+  `sysctl`. The container benchmark targets need Linux host networking, so they
+  run only on Linux.
+- `make fuzz` defaults `FUZZ_TARGET` to the host triple, so it works off Linux;
+  fuzzing still requires a nightly toolchain and `cargo-fuzz`.
 
 ## Benchmark coverage
 

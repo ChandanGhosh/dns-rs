@@ -385,9 +385,10 @@ async fn wait_ready(addr: SocketAddr) {
     panic!("listener at {addr} did not become ready");
 }
 
-fn unique() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
+fn unique() -> u64 {
+    // A wall-clock stamp is not enough on platforms with a coarse clock: two
+    // tests starting in the same tick would share a directory and race writing
+    // different certificates into it. A process-local counter is unique.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }

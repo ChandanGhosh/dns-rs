@@ -38,7 +38,7 @@ fi
 
 docker run --detach \
     --name "$CONTAINER" \
-    "${platform_args[@]}" \
+    "${platform_args[@]+"${platform_args[@]}"}" \
     --read-only \
     --tmpfs /tmp:rw,noexec,nosuid,size=16m \
     --cap-drop ALL \

@@ -51,8 +51,18 @@ if [ ${#threads[@]} -eq 0 ]; then
 fi
 
 repeats="${AB_REPEATS:-3}"
-cpus="$(nproc 2>/dev/null || echo 1)"
+cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
 load_limit="${AB_LOAD_LIMIT:-$((cpus / 4))}"
+
+# One-minute load average. /proc is Linux-only; macOS and the BSDs expose the
+# same three values through sysctl.
+load_avg_1m() {
+    if [ -r /proc/loadavg ]; then
+        awk '{print $1}' /proc/loadavg
+    else
+        sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}'
+    fi
+}
 
 # Instrumentation requested for both variants: the A/B must compare like with
 # like, so each feature is compiled into the candidate and the baseline.
@@ -96,7 +106,7 @@ trap cleanup EXIT INT TERM
 
 # --- build both variants up front so no build runs between measurements ---
 echo "building candidate (working tree)..."
-cargo build --release -p dns-daemon "${feature_args[@]}"
+cargo build --release -p dns-daemon "${feature_args[@]+"${feature_args[@]}"}"
 bin_b="$PWD/target/release/dns-rs"
 
 # Instrumented baselines cache separately so toggling a feature does not
@@ -125,7 +135,7 @@ if [ ! -x "$bin_a" ]; then
     fi
     CARGO_TARGET_DIR="$ab_root/cargo" \
         cargo build --release -p dns-daemon --manifest-path "$ab_root/src/Cargo.toml" \
-        "${feature_args[@]}"
+        "${feature_args[@]+"${feature_args[@]}"}"
 fi
 
 # --- measurement helpers -------------------------------------------------
@@ -135,7 +145,7 @@ fi
 wait_for_capacity() {
     local load1 waited=0
     while :; do
-        load1="$(awk '{print $1}' /proc/loadavg)"
+        load1="$(load_avg_1m)"
         if ! awk -v l="$load1" -v lim="$load_limit" 'BEGIN { exit !(l > lim) }'; then
             return 0
         fi
@@ -173,14 +183,14 @@ run_one() {
     local label="$1" bin="$2" workers="$3"
     local out line load_before load_after qps p50 apq phase_value
     wait_for_capacity
-    load_before="$(awk '{print $1}' /proc/loadavg)"
+    load_before="$(load_avg_1m)"
     echo "== $label workers=$workers load=$load_before"
     if ! out="$(BENCH_BINARY="$bin" scripts/bench-loopback.sh "$workers")"; then
         echo "error: $label run failed for $workers worker(s)" >&2
         exit 1
     fi
     echo "$out"
-    load_after="$(awk '{print $1}' /proc/loadavg)"
+    load_after="$(load_avg_1m)"
     if ! line="$(printf '%s\n' "$out" | grep -o 'RESULT.*' | tail -1)"; then
         echo "error: $label produced no RESULT line" >&2
         exit 1

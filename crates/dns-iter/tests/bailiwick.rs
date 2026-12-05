@@ -23,6 +23,29 @@ const TLD: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 const ATTACKER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
 const VICTIM: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 4);
 
+/// Report whether the four authorities can bind their loopback aliases.
+///
+/// Linux routes all of `127.0.0.0/8` to `lo`, but macOS and some BSDs only
+/// accept loopback addresses that are explicitly assigned. The test is skipped
+/// with a hint rather than failing on those hosts.
+fn loopback_aliases_available() -> bool {
+    [TLD, ATTACKER, VICTIM]
+        .iter()
+        .all(|address| std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(*address), 0)).is_ok())
+}
+
+fn require_loopback_aliases() -> bool {
+    if loopback_aliases_available() {
+        return true;
+    }
+    eprintln!(
+        "skipping: loopback aliases 127.0.0.2-4 are unavailable; add them \
+         (macOS: for i in 2 3 4; do sudo ifconfig lo0 alias 127.0.0.$i up; done) \
+         to run this test"
+    );
+    false
+}
+
 type Handler = Arc<dyn Fn(&Message) -> Option<Message> + Send + Sync>;
 
 #[derive(Clone)]
@@ -321,6 +344,9 @@ fn resolver(root: SocketAddr, port: u16, rrsets: Arc<RrsetCache>) -> IteratorRes
 
 #[tokio::test]
 async fn foreign_ns_in_answer_section_is_not_cached() {
+    if !require_loopback_aliases() {
+        return;
+    }
     let (root, _tld, attacker, victim, port) = hierarchy().await;
     let rrsets = Arc::new(RrsetCache::new(64));
     let resolver = resolver(root.addr, port, Arc::clone(&rrsets));
@@ -374,6 +400,9 @@ async fn foreign_ns_in_answer_section_is_not_cached() {
 
 #[tokio::test]
 async fn foreign_a_record_in_answer_section_is_not_cached() {
+    if !require_loopback_aliases() {
+        return;
+    }
     let (root, _tld, attacker, victim, port) = hierarchy().await;
     let rrsets = Arc::new(RrsetCache::new(64));
     let resolver = resolver(root.addr, port, Arc::clone(&rrsets));

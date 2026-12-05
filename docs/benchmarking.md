@@ -140,9 +140,9 @@ cat /tmp/bench-anchor.txt   # DNSKEY record to use as trust_anchor
 | `BENCH_DURATION` | 10 | Measured seconds |
 | `BENCH_PORT` | 15353 | Resolver port (UDP listener, and the TCP listener when `BENCH_TRANSPORT=tcp`) |
 | `BENCH_MOCK_PORT` | 15354 | Mock authority UDP port |
-| `BENCH_SERVER_CPUS` | 0-3 (hosts with >= 8 CPUs) | CPU list for the resolver (`taskset`) |
+| `BENCH_SERVER_CPUS` | 0-3 (hosts with >= 8 CPUs) | CPU list for the resolver (`taskset`; skipped on hosts without it) |
 | `BENCH_CLIENT_CPUS` | remaining CPUs | CPU list for the load generator |
-| `BENCH_SERVER_IMAGE` | unset | Run the resolver from a container image instead of the host binary (host networking; needs Docker) |
+| `BENCH_SERVER_IMAGE` | unset | Run the resolver from a container image instead of the host binary (Linux host networking; needs Docker) |
 | `BENCH_BINARY` | `target/release/dns-rs` | Host-mode resolver binary to run; skips the build. Set automatically by `bench-compare.sh`. Cannot be combined with `BENCH_SERVER_IMAGE` |
 | `BENCH_ALLOCS` | unset | `1` builds the resolver with `--features alloc-stats` and appends `allocs=`/`allocs_per_query=` to RESULT (host mode only; the counter adds an atomic to every allocation, so read the allocs fields from these runs, not their QPS) |
 | `BENCH_PHASES` | unset | `1` builds the resolver with `--features phase-stats` and appends `phase_<name>_us=` per pipeline phase to RESULT (host mode only; every phase costs a clock read and an atomic, so read the phase fields from these runs, not their QPS) |
@@ -153,7 +153,7 @@ cat /tmp/bench-anchor.txt   # DNSKEY record to use as trust_anchor
 | Variable | Default | Meaning |
 |---|---|---|
 | `AB_REPEATS` | 3 | Baseline/candidate pairs per thread count (more pairs = tighter median) |
-| `AB_LOAD_LIMIT` | `nproc / 4` | Wait for the 1-minute load average below this before each run; waits up to 180 s, then proceeds with a warning |
+| `AB_LOAD_LIMIT` | CPU count / 4 | Wait for the 1-minute load average below this before each run; waits up to 180 s, then proceeds with a warning. The CPU count comes from `nproc` or `getconf`, and the load average from procfs or `sysctl` |
 
 ### Make variables
 

@@ -43,7 +43,9 @@ IMAGE_SIZE_LIMIT ?= 10485760
 TRIVY_SEVERITY ?= CRITICAL,HIGH
 FUZZ_RUNS ?= 20000
 FUZZ_SECONDS ?= 60
-FUZZ_TARGET ?= x86_64-unknown-linux-gnu
+# Default to the host triple so `make fuzz` works on macOS and other developer
+# platforms; CI sets this explicitly to its Linux runner triple.
+FUZZ_TARGET ?= $(shell rustc -vV 2>/dev/null | sed -n 's/^host: //p')
 
 # Build arguments shared by local and multi-arch builds. `VERSION` is the
 # workspace semver, which the image also reports through `dns-rs --version`.
@@ -234,6 +236,13 @@ coverage-html: ## Write an HTML coverage report to target/llvm-cov/html
 
 ##@ Benchmarks
 
+# Container benchmarks need Linux host networking. Pull in the image build only
+# there so other platforms fail fast in the script instead of building an image
+# they cannot reach over loopback.
+ifeq ($(shell uname -s),Linux)
+BENCH_IMAGE_DEP := image
+endif
+
 bench: ## Run the loopback benchmark for THREADS (host binary)
 	scripts/bench-loopback.sh $(THREADS)
 
@@ -243,10 +252,10 @@ bench-miss: ## Run the loopback benchmark on the cache-miss path
 bench-dnssec: ## Run the loopback benchmark with DNSSEC validation
 	BENCH_SCENARIO=dnssec scripts/bench-loopback.sh $(THREADS)
 
-bench-container: image ## Build IMAGE and run the loopback benchmark against it
+bench-container: $(BENCH_IMAGE_DEP) ## Build IMAGE and run the loopback benchmark against it
 	BENCH_SERVER_IMAGE="$(IMAGE)" scripts/bench-loopback.sh $(THREADS)
 
-bench-ci: image ## Reproduce the CI one- and two-worker load stats
+bench-ci: $(BENCH_IMAGE_DEP) ## Reproduce the CI one- and two-worker load stats
 	BENCH_SERVER_IMAGE="$(IMAGE)" BENCH_NAMES=4000 BENCH_CONCURRENCY=8 \
 		BENCH_WARMUP=5 BENCH_DURATION=15 scripts/bench-loopback.sh 1 2
 
