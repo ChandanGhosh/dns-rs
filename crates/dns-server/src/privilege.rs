@@ -97,6 +97,32 @@ pub(crate) struct TargetUser {
     gid: Gid,
 }
 
+/// Replace the process supplementary group list with the groups for `name`.
+///
+/// `nix` exposes this on most Unix targets but omits it on Apple platforms,
+/// where libc takes a `c_int` group argument instead of `gid_t`.
+fn initgroups(name: &CString, gid: Gid) -> Result<(), Errno> {
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        nix::unistd::initgroups(name, gid)
+    }
+    #[cfg(target_vendor = "apple")]
+    #[allow(unsafe_code)]
+    {
+        // Darwin takes an `int` base group, so reject a GID that does not fit
+        // rather than silently wrapping it to a negative value.
+        let group = libc::c_int::try_from(gid.as_raw()).map_err(|_| Errno::EINVAL)?;
+        // SAFETY: `name` is a valid NUL-terminated C string and `group` is a
+        // plain integer with no pointer provenance.
+        let result = unsafe { libc::initgroups(name.as_ptr(), group) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(Errno::last())
+        }
+    }
+}
+
 impl TargetUser {
     /// Resolve a configured user name through the system user database.
     ///
@@ -192,7 +218,7 @@ impl TargetUser {
             user: self.display.clone(),
             source,
         };
-        nix::unistd::initgroups(&self.name, self.gid).map_err(drop)?;
+        initgroups(&self.name, self.gid).map_err(drop)?;
         nix::unistd::setgid(self.gid).map_err(drop)?;
         nix::unistd::setuid(self.uid).map_err(drop)?;
 

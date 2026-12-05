@@ -63,7 +63,9 @@ if [ ! -S "$work/control.sock" ]; then
     exit 1
 fi
 
-mode="$(stat -c '%a' "$work/control.sock")"
+# GNU stat uses -c; BSD/macOS stat uses -f '%Lp' for the permission bits.
+mode="$(stat -c '%a' "$work/control.sock" 2>/dev/null \
+    || stat -f '%Lp' "$work/control.sock")"
 if [ "$mode" != "600" ]; then
     echo "control socket mode is $mode, expected 600" >&2
     exit 1

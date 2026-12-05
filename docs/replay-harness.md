@@ -68,7 +68,10 @@ referral fixtures use.
 1. `parser.rs` turns the file into scenarios, ranges, entries, and steps.
 2. `fake.rs` binds one UDP socket and one TCP listener per replay server address,
    using aliases in `127.0.0.0/8` and a shared port. Each address serves only
-   the ranges whose `ADDRESS` matches it.
+   the ranges whose `ADDRESS` matches it. Linux routes the whole range to
+   loopback; macOS and some BSDs need explicit aliases for
+   `127.0.0.2-5` (see [Contributing](../CONTRIBUTING.md)), and the replay test
+   skips when they are unavailable.
 3. `resolver_config` pins `IteratorConfig::root_servers` to the alias for the
    replay root server and disables case randomisation, QNAME minimisation,
    cookies, IPv6, and forwarders. The harness runs `IteratorResolver`, not a

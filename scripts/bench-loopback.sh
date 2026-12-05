@@ -241,6 +241,15 @@ if [ -n "$server_image" ]; then
         echo "BENCH_SERVER_IMAGE is set but docker is not available" >&2
         exit 1
     fi
+    # Container mode relies on Linux host networking so the host-side load
+    # generator reaches the resolver on 127.0.0.1. Docker Desktop on macOS and
+    # Windows isolates the container loopback, so reject it with a clear hint
+    # instead of failing later at the healthcheck.
+    if [ "$(uname -s)" != "Linux" ]; then
+        echo "BENCH_SERVER_IMAGE needs Linux host networking; run the host benchmark" \
+            "instead (unset BENCH_SERVER_IMAGE)" >&2
+        exit 1
+    fi
 elif [ -z "${BENCH_BINARY:-}" ] && [ "${SKIP_BUILD:-0}" != "1" ]; then
     if [ -n "$features" ]; then
         cargo build --release -p dns-daemon --features "$features"
@@ -290,9 +299,31 @@ trap cleanup EXIT INT TERM
 
 rustc --edition 2024 -O -o "$tmp/dns-bench" scripts/dns-bench.rs
 
+# Resident set size in KiB. Linux tracks VmRSS in procfs; macOS and the BSDs
+# only report the current RSS through ps.
+process_rss_kib() {
+    local pid="$1"
+    if [ -r "/proc/$pid/status" ]; then
+        awk '/^VmRSS:/ {print $2}' "/proc/$pid/status"
+    else
+        ps -o rss= -p "$pid" 2>/dev/null | tr -d ' '
+    fi
+}
+
+# Peak resident set size in KiB. Linux tracks VmHWM; elsewhere the allocator
+# rarely returns memory, so the post-load RSS is a close approximation.
+process_peak_rss_kib() {
+    local pid="$1"
+    if [ -r "/proc/$pid/status" ]; then
+        awk '/^VmHWM:/ {print $2}' "/proc/$pid/status"
+    else
+        ps -o rss= -p "$pid" 2>/dev/null | tr -d ' '
+    fi
+}
+
 server_cpus="${BENCH_SERVER_CPUS:-}"
 client_cpus="${BENCH_CLIENT_CPUS:-}"
-cpus="$(nproc 2>/dev/null || echo 1)"
+cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
 if [ -z "$server_cpus" ] && [ -z "$client_cpus" ] && [ "$cpus" -ge 8 ] \
     && command -v taskset >/dev/null 2>&1; then
     server_cpus="0-3"
@@ -393,7 +424,7 @@ EOF
             }
         server_pid="$(docker inspect -f '{{.State.Pid}}' "$container_name" 2>/dev/null || echo 0)"
     else
-        "${pin_server[@]}" "$binary" -c "$config" run >"$tmp/server-$workers.log" 2>&1 &
+        ${pin_server[@]+"${pin_server[@]}"} "$binary" -c "$config" run >"$tmp/server-$workers.log" 2>&1 &
         server_pid=$!
     fi
 
@@ -423,7 +454,7 @@ EOF
         exit 1
     fi
 
-    idle_kib="$(awk '/^VmRSS:/ {print $2}' "/proc/$server_pid/status")"
+    idle_kib="$(process_rss_kib "$server_pid")"
     # In miss and dnssec runs the mock's cumulative query counter brackets the
     # load window: the snapshot after the healthcheck excludes readiness
     # queries, and the delta over the run measures how many queries actually
@@ -454,7 +485,7 @@ EOF
             exit 1
         fi
     fi
-    result="$("${pin_client[@]}" "$tmp/dns-bench" load "127.0.0.1:$port" "$names" \
+    result="$(${pin_client[@]+"${pin_client[@]}"} "$tmp/dns-bench" load "127.0.0.1:$port" "$names" \
         "$zone" "$concurrency" "$warmup" "$duration" "$transport")"
     if [ "$scenario" = "dnssec" ]; then
         # Every measured DNSSEC answer must be authenticated, otherwise the run
@@ -492,7 +523,7 @@ EOF
         phases1="$(sed -n 's/^stats phases //p' "$tmp/server-$workers.log" | tail -1)"
         result="$result$(phases_summary "$phases0" "$phases1" "$sent")"
     fi
-    peak_kib="$(awk '/^VmHWM:/ {print $2}' "/proc/$server_pid/status")"
+    peak_kib="$(process_peak_rss_kib "$server_pid")"
 
     echo "threads=$workers idle_rss_kib=$idle_kib peak_rss_kib=$peak_kib $result"
 

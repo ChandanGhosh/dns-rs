@@ -360,7 +360,7 @@ mod tests {
         roots
             .add(certified.cert.der().clone())
             .expect("root certificate");
-        let server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .expect("protocol versions")
             .with_no_client_auth()
@@ -369,6 +369,10 @@ mod tests {
                 PrivateKeyDer::try_from(certified.key_pair.serialize_der()).expect("private key"),
             )
             .expect("server config");
+        // A post-handshake session ticket is application data the client has
+        // not read yet. Dropping that socket can reset the connection on macOS,
+        // which would mask the EOF this fixture is trying to produce.
+        server.send_tls13_tickets = 0;
         let client_config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("protocol versions")

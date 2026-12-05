@@ -12,7 +12,12 @@ contributors are in [AGENTS.md](AGENTS.md).
 - `make`, Git, and a C toolchain for dependencies such as `ring`.
 - Docker for container smoke tests. Not required for host-only changes.
 - `dig` or `drill` for manual query checks. The `delv` corpus test is skipped
-  when `delv` is absent.
+  when `delv` is absent or older than 9.16.
+- Linux accepts all of `127.0.0.0/8` on loopback. Tests that need several fake
+  authoritative servers (the bailiwick and replay suites) require explicit
+  aliases on macOS and some BSDs; without them those tests skip with a hint. Add
+  aliases 2-5 once with:
+  `for i in 2 3 4 5; do sudo ifconfig lo0 alias 127.0.0.$i up; done`.
 
 Install optional CI tools with `make tools`, and check what is present with
 `make doctor`.

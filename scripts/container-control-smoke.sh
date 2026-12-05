@@ -58,7 +58,7 @@ fi
 docker rm --force "$CONTAINER" >/dev/null 2>&1 || true
 docker run --detach \
     --name "$CONTAINER" \
-    "${platform_args[@]}" \
+    "${platform_args[@]+"${platform_args[@]}"}" \
     --read-only \
     --tmpfs /run/dns-rs:rw,noexec,nosuid,size=16m,uid=65532,gid=65532,mode=0700 \
     --cap-drop ALL \
