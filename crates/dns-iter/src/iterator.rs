@@ -2483,6 +2483,7 @@ mod tests {
 
     type Script =
         Arc<Mutex<HashMap<(SocketAddr, Name, u16), VecDeque<Result<Message, ResolveError>>>>>;
+    type QueryLog = Arc<Mutex<Vec<(SocketAddr, Name, RecordType)>>>;
 
     fn n(text: &str) -> Name {
         Name::from_ascii(text).expect("valid name")
@@ -2571,6 +2572,10 @@ mod tests {
         Arc::new(Mutex::new(HashMap::new()))
     }
 
+    fn empty_query_log() -> QueryLog {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+
     fn queue(script: &Script, server: SocketAddr, name: &str, qtype: RecordType, message: Message) {
         let key = (server, n(name), u16::from(qtype));
         script
@@ -2598,15 +2603,33 @@ mod tests {
     }
 
     fn scripted_resolver(config: IteratorConfig, script: Script) -> IteratorResolver {
+        scripted_resolver_with_log(config, script, empty_query_log())
+    }
+
+    fn scripted_resolver_with_log(
+        config: IteratorConfig,
+        script: Script,
+        queries: QueryLog,
+    ) -> IteratorResolver {
         let mut resolver = IteratorResolver::with_config(config, None).expect("resolver");
         resolver.test_udp = Some(Arc::new(move |server, query| {
             let question = query.queries.first()?;
-            let key = (
-                server,
-                question.name.clone(),
-                u16::from(question.query_type),
-            );
-            let reply = script.lock().expect("script").get_mut(&key)?.pop_front()?;
+            let qtype = question.query_type;
+            let key = (server, question.name.clone(), u16::from(qtype));
+            queries
+                .lock()
+                .expect("query log")
+                .push((server, question.name.clone(), qtype));
+            // An unscripted query must fail instead of falling through to the
+            // real network: reserved addresses such as 192.0.2.0/24 are routed
+            // to a resolver on some hosts, which would make tests depend on
+            // the environment.
+            let reply = script
+                .lock()
+                .expect("script")
+                .get_mut(&key)
+                .and_then(std::collections::VecDeque::pop_front)
+                .unwrap_or(Err(ResolveError::NoNameservers));
             Some(reply.map(|mut message| {
                 message.metadata.id = query.metadata.id;
                 message.queries = query.queries.clone();
@@ -4026,18 +4049,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn minimisation_guards_short_circuit_without_extra_queries() {
+    async fn minimisation_relaxes_after_a_transport_failure() {
         let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
-        let name = n("www.example.com.");
+        let log = empty_query_log();
+        let resolver =
+            scripted_resolver_with_log(plain_config(server), empty_script(), Arc::clone(&log));
         let ancestors = std::collections::HashSet::new();
-
-        let no_work = IteratorResolver::with_config(plain_config(server), None).expect("resolver");
         let mut servers = vec![server];
-        let mut zone = n("example.com.");
+        let mut zone = Name::root();
+
         assert!(matches!(
-            no_work
+            resolver
                 .minimize(
-                    &name,
+                    &n("www.example.com."),
                     RecordType::A,
                     &mut servers,
                     &mut zone,
@@ -4047,73 +4071,105 @@ mod tests {
             Ok(Minimized::Continue)
         ));
 
+        assert_eq!(zone, Name::root());
+        assert_eq!(servers, vec![server]);
+        assert_eq!(
+            log.lock().expect("query log").as_slice(),
+            &[(server, n("com."), RecordType::NS)]
+        );
+    }
+
+    #[tokio::test]
+    async fn minimisation_follows_answer_section_delegations() {
+        let root: SocketAddr = "192.0.2.53:53".parse().expect("root");
+        let tld: SocketAddr = "192.0.2.10:53".parse().expect("TLD");
+        let child: SocketAddr = "192.0.2.20:53".parse().expect("child");
         let script = empty_script();
-        let empty_name = n("www.example.com.");
+
+        let mut com_delegation = response(ResponseCode::NoError);
+        com_delegation.add_answer(ns("com.", "ns.com."));
+        com_delegation.add_authority(ns("com.", "ns.com."));
+        com_delegation.add_additional(a("ns.com.", [192, 0, 2, 10]));
+        queue(&script, root, "com.", RecordType::NS, com_delegation);
+
+        let mut example_delegation = response(ResponseCode::NoError);
+        example_delegation.add_answer(ns("example.com.", "ns.example.com."));
+        example_delegation.add_authority(ns("example.com.", "ns.example.com."));
+        example_delegation.add_additional(a("ns.example.com.", [192, 0, 2, 20]));
+        queue(
+            &script,
+            tld,
+            "example.com.",
+            RecordType::NS,
+            example_delegation,
+        );
+
+        let log = empty_query_log();
+        let resolver = scripted_resolver_with_log(plain_config(root), script, Arc::clone(&log));
+        let ancestors = std::collections::HashSet::new();
+        let mut servers = vec![root];
+        let mut zone = Name::root();
+
+        assert!(matches!(
+            resolver
+                .minimize(
+                    &n("www.example.com."),
+                    RecordType::A,
+                    &mut servers,
+                    &mut zone,
+                    &context(&ancestors, 0),
+                )
+                .await,
+            Ok(Minimized::Continue)
+        ));
+
+        assert_eq!(zone, n("example.com."));
+        assert_eq!(servers, vec![child]);
+        assert_eq!(
+            log.lock().expect("query log").as_slice(),
+            &[
+                (root, n("com."), RecordType::NS),
+                (tld, n("example.com."), RecordType::NS),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn minimisation_skips_suffixes_covered_by_the_current_zone() {
+        let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
+        let script = empty_script();
         queue(
             &script,
             server,
             "com.",
             RecordType::NS,
-            response(ResponseCode::NXDomain),
+            referral_message(
+                "com.",
+                "ns.com.",
+                "192.0.2.10:53".parse().expect("com nameserver"),
+            ),
         );
-        let strict = IteratorConfig {
-            qname_minimization_strict: true,
-            ..plain_config(server)
-        };
-        let resolver = scripted_resolver(strict, script);
-        let mut servers = vec![server];
-        let mut zone = Name::root();
-        assert!(matches!(
-            resolver
-                .minimize(
-                    &empty_name,
-                    RecordType::A,
-                    &mut servers,
-                    &mut zone,
-                    &context(&ancestors, 0),
-                )
-                .await,
-            Ok(Minimized::Answer(_))
-        ));
-
-        let script = empty_script();
-        let mut authoritative = response(ResponseCode::NoError);
-        authoritative.add_answer(ns("com.", "ns.com."));
-        authoritative.add_authority(ns("com.", "ns.com."));
-        authoritative.add_additional(a("ns.com.", [192, 0, 2, 10]));
-        queue(&script, server, "com.", RecordType::NS, authoritative);
-        let resolver = scripted_resolver(plain_config(server), script);
-        let mut servers = vec![server];
-        let mut zone = Name::root();
-        assert!(matches!(
-            resolver
-                .minimize(
-                    &name,
-                    RecordType::A,
-                    &mut servers,
-                    &mut zone,
-                    &context(&ancestors, 0),
-                )
-                .await,
-            Ok(Minimized::Continue)
-        ));
-        assert_eq!(zone, n("com."));
-
-        let script = empty_script();
-        let mut nodata = response(ResponseCode::NoError);
-        nodata.add_authority(soa("example.com."));
-        queue(&script, server, "www.example.com.", RecordType::NS, nodata);
-        let strict = IteratorConfig {
-            qname_minimization_strict: true,
-            ..plain_config(server)
-        };
-        let resolver = scripted_resolver(strict, script);
+        queue(
+            &script,
+            server,
+            "example.com.",
+            RecordType::NS,
+            referral_message(
+                "example.com.",
+                "ns.example.com.",
+                "192.0.2.20:53".parse().expect("example nameserver"),
+            ),
+        );
+        let log = empty_query_log();
+        let resolver = scripted_resolver_with_log(plain_config(server), script, Arc::clone(&log));
+        let ancestors = std::collections::HashSet::new();
         let mut servers = vec![server];
         let mut zone = n("example.com.");
+
         assert!(matches!(
             resolver
                 .minimize(
-                    &name,
+                    &n("www.example.com."),
                     RecordType::A,
                     &mut servers,
                     &mut zone,
@@ -4122,6 +4178,10 @@ mod tests {
                 .await,
             Ok(Minimized::Continue)
         ));
+
+        assert_eq!(zone, n("example.com."));
+        assert_eq!(servers, vec![server]);
+        assert!(log.lock().expect("query log").is_empty());
     }
 
     #[tokio::test]
@@ -4656,7 +4716,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stub_delegation_guard_ignores_a_shorter_cached_zone() {
+    async fn stub_delegation_queries_the_stub_instead_of_a_shorter_cached_zone() {
         let root: SocketAddr = "192.0.2.53:53".parse().expect("root");
         let stub: SocketAddr = "192.0.2.254:53".parse().expect("stub");
         let cache = Arc::new(RrsetCache::new(64));
@@ -4672,23 +4732,44 @@ mod tests {
             vec![a("ns.com.", [192, 0, 2, 10])],
             Duration::from_secs(300),
         );
-        let resolver = scripted_resolver(plain_config(root), empty_script())
+
+        let script = empty_script();
+        let mut stub_answer = response(ResponseCode::NoError);
+        stub_answer.add_answer(a("www.example.com.", [198, 51, 100, 7]));
+        queue(
+            &script,
+            stub,
+            "www.example.com.",
+            RecordType::A,
+            stub_answer,
+        );
+
+        let log = empty_query_log();
+        let resolver = scripted_resolver_with_log(plain_config(root), script, Arc::clone(&log))
             .with_caches(cache, Arc::new(InfraCache::new(16)));
         let start = Some((n("example.com."), vec![ForwardServer::from(stub)]));
         let ancestors = std::collections::HashSet::new();
 
-        assert!(matches!(
-            resolver
-                .iterate(
-                    n("www.example.com."),
-                    RecordType::A,
-                    context(&ancestors, 0),
-                    start,
-                    false,
-                )
-                .await,
-            Err(ResolveError::NoNameservers)
-        ));
+        let answer = resolver
+            .iterate(
+                n("www.example.com."),
+                RecordType::A,
+                context(&ancestors, 0),
+                start,
+                false,
+            )
+            .await
+            .expect("stub answer");
+
+        assert_eq!(answer.message.answers.len(), 1);
+        assert_eq!(
+            answer.message.answers[0].data,
+            RData::A(Ipv4Addr::new(198, 51, 100, 7).into())
+        );
+        assert_eq!(
+            log.lock().expect("query log").as_slice(),
+            &[(stub, n("www.example.com."), RecordType::A)]
+        );
     }
 
     #[tokio::test]
