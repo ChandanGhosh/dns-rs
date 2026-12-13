@@ -52,9 +52,27 @@ impl RegistryCounters {
     }
 }
 
+/// How one leader's upstream resolution ended, as observed by its followers.
+///
+/// Distinguishing the cases matters: an abandoned leader (its client went
+/// away before/during resolution) leaves followers who still want the answer,
+/// so one of them should take over and retry. A failed leader already spent
+/// the upstream effort and failed; followers must not each retry it, so they
+/// fail fast instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaderOutcome {
+    /// The leader published the canonical response wire.
+    Ready(Arc<Vec<u8>>),
+    /// The leader left without a result (client disconnect, dropped future),
+    /// so a follower may re-register and take over.
+    Abandoned,
+    /// The leader's resolution failed upstream; followers should fail too.
+    Failed,
+}
+
 #[derive(Clone)]
 struct InFlight {
-    tx: watch::Sender<Option<Arc<Vec<u8>>>>,
+    tx: watch::Sender<Option<LeaderOutcome>>,
 }
 
 /// Coalesces identical concurrent queries so only one upstream resolution runs.
@@ -93,7 +111,10 @@ impl QueryRegistry {
     ///
     /// The returned [`RegistryEntry::Follower`] channel always observes the
     /// current state, so a follower that arrives just after the leader finishes
-    /// still receives the result instead of waiting forever.
+    /// still receives the result instead of waiting forever. When the leader
+    /// is abandoned the channel reports [`LeaderOutcome::Abandoned`]; the
+    /// follower-side caller is expected to call this again, at which point it
+    /// either leads the retry or follows the new leader.
     ///
     /// The per-key mutex is synchronous: the critical section only inspects and
     /// updates the entry, so it never awaits and cannot stall the shard guard
@@ -121,7 +142,7 @@ impl QueryRegistry {
             key,
             registry: self.clone(),
             tx,
-            completed: false,
+            settled: false,
         })
     }
 
@@ -141,18 +162,21 @@ impl Default for QueryRegistry {
 pub enum RegistryEntry {
     Leader(LeaderGuard),
     Follower {
-        rx: watch::Receiver<Option<Arc<Vec<u8>>>>,
+        rx: watch::Receiver<Option<LeaderOutcome>>,
     },
 }
 
-/// Owns leadership for one query. Dropping without [`LeaderGuard::complete`]
-/// releases waiters with an error result instead of leaving them stuck.
+/// Owns leadership for one query. Settle it explicitly with
+/// [`LeaderGuard::complete`], [`LeaderGuard::abandon`], or
+/// [`LeaderGuard::fail`]; dropping it unsettled counts as abandoned and
+/// notifies followers with [`LeaderOutcome::Abandoned`] so one of them can
+/// take over instead of every waiter failing.
 #[derive(Debug)]
 pub struct LeaderGuard {
     key: QueryKey,
     registry: QueryRegistry,
-    tx: watch::Sender<Option<Arc<Vec<u8>>>>,
-    completed: bool,
+    tx: watch::Sender<Option<LeaderOutcome>>,
+    settled: bool,
 }
 
 impl LeaderGuard {
@@ -162,21 +186,47 @@ impl LeaderGuard {
         // but a follower may subscribe between this publish and the entry's
         // removal below. `send_replace` always stores, so such a follower
         // reads the result instead of a closed channel.
-        self.tx.send_replace(Some(response));
-        self.completed = true;
+        self.tx.send_replace(Some(LeaderOutcome::Ready(response)));
+        self.settled = true;
         self.registry.remove(&self.key);
+    }
+
+    /// Release followers because this leader's client is gone, without an
+    /// upstream failure. Followers observe [`LeaderOutcome::Abandoned`] and
+    /// may re-register; one becomes the new leader.
+    pub fn abandon(mut self) {
+        self.settled = true;
+        self.registry
+            .counters
+            .abandoned
+            .fetch_add(1, Ordering::Relaxed);
+        self.settle_without_result(LeaderOutcome::Abandoned);
+    }
+
+    /// Release followers because the upstream resolution failed. Followers
+    /// observe [`LeaderOutcome::Failed`] and fail instead of retrying.
+    pub fn fail(mut self) {
+        self.settled = true;
+        self.settle_without_result(LeaderOutcome::Failed);
+    }
+
+    /// Remove the entry before publishing, so a caller arriving after this
+    /// leader settles starts (or joins) a fresh flight instead of subscribing
+    /// to this already-decided channel and spinning on its stored value.
+    fn settle_without_result(&self, outcome: LeaderOutcome) {
+        self.registry.remove(&self.key);
+        self.tx.send_replace(Some(outcome));
     }
 }
 
 impl Drop for LeaderGuard {
     fn drop(&mut self) {
-        if !self.completed {
-            // Closing the sender releases followers with an error.
+        if !self.settled {
             self.registry
                 .counters
                 .abandoned
                 .fetch_add(1, Ordering::Relaxed);
-            self.registry.remove(&self.key);
+            self.settle_without_result(LeaderOutcome::Abandoned);
         }
     }
 }
@@ -189,7 +239,7 @@ mod tests {
     use dns_proto::Name;
     use tokio::sync::watch;
 
-    use super::{LeaderGuard, QueryKey, QueryRegistry, RegistryEntry};
+    use super::{LeaderGuard, LeaderOutcome, QueryKey, QueryRegistry, RegistryEntry};
 
     fn as_leader(entry: RegistryEntry) -> Option<LeaderGuard> {
         match entry {
@@ -198,7 +248,7 @@ mod tests {
         }
     }
 
-    fn as_follower(entry: RegistryEntry) -> Option<watch::Receiver<Option<Arc<Vec<u8>>>>> {
+    fn as_follower(entry: RegistryEntry) -> Option<watch::Receiver<Option<LeaderOutcome>>> {
         match entry {
             RegistryEntry::Leader(_) => None,
             RegistryEntry::Follower { rx } => Some(rx),
@@ -254,7 +304,10 @@ mod tests {
             .wait_for(|value| value.is_some())
             .await
             .expect("result arrives");
-        assert_eq!(value.as_deref(), Some(&vec![1, 2, 3]));
+        assert_eq!(
+            value.as_ref().expect("ready"),
+            &LeaderOutcome::Ready(Arc::new(vec![1, 2, 3]))
+        );
     }
 
     #[tokio::test]
@@ -272,21 +325,118 @@ mod tests {
             .await
             .expect("does not hang")
             .expect("result arrives");
-        assert_eq!(value.as_deref(), Some(&vec![9]));
+        assert_eq!(
+            value.as_ref().expect("ready"),
+            &LeaderOutcome::Ready(Arc::new(vec![9]))
+        );
     }
 
     #[tokio::test]
-    async fn leader_drop_releases_followers() {
+    async fn leader_drop_releases_followers_as_abandoned() {
         let registry = QueryRegistry::new();
         let leader =
             as_leader(registry.wait_or_register(key()).await).expect("first caller must lead");
         let mut rx =
             as_follower(registry.wait_or_register(key()).await).expect("second caller must follow");
         drop(leader);
-        let result = tokio::time::timeout(Duration::from_secs(1), rx.wait_for(|v| v.is_some()))
+        let outcome = tokio::time::timeout(Duration::from_secs(1), rx.wait_for(|v| v.is_some()))
             .await
-            .expect("does not hang");
-        assert!(result.is_err(), "closed channel signals failure");
+            .expect("does not hang")
+            .expect("outcome arrives");
+        assert_eq!(
+            outcome.as_ref().expect("settled"),
+            &LeaderOutcome::Abandoned,
+            "a dropped leader is abandoned, so a follower may take over"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_abandon_counts_and_releases_followers() {
+        let registry = QueryRegistry::new();
+        let leader =
+            as_leader(registry.wait_or_register(key()).await).expect("first caller must lead");
+        let mut rx =
+            as_follower(registry.wait_or_register(key()).await).expect("second caller must follow");
+
+        leader.abandon();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(1), rx.wait_for(|v| v.is_some()))
+            .await
+            .expect("does not hang")
+            .expect("outcome arrives");
+        assert_eq!(
+            outcome.as_ref().expect("settled"),
+            &LeaderOutcome::Abandoned
+        );
+        assert_eq!(registry.stats().abandoned, 1);
+        assert_eq!(registry.inflight.len(), 0, "abandon releases the entry");
+    }
+
+    #[tokio::test]
+    async fn failed_leader_releases_followers_without_takeover_or_abandoned_count() {
+        let registry = QueryRegistry::new();
+        let leader =
+            as_leader(registry.wait_or_register(key()).await).expect("first caller must lead");
+        let mut rx =
+            as_follower(registry.wait_or_register(key()).await).expect("second caller must follow");
+
+        leader.fail();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(1), rx.wait_for(|v| v.is_some()))
+            .await
+            .expect("does not hang")
+            .expect("outcome arrives");
+        assert_eq!(outcome.as_ref().expect("settled"), &LeaderOutcome::Failed);
+        assert_eq!(
+            registry.stats().abandoned,
+            0,
+            "an upstream failure is not an abandonment"
+        );
+
+        // A caller arriving after the failure leads a fresh flight.
+        let fresh = as_leader(registry.wait_or_register(key()).await)
+            .expect("entry was released, so the caller leads");
+        fresh.complete(Arc::new(vec![1]));
+    }
+
+    #[tokio::test]
+    async fn follower_takes_over_after_leader_abandons() {
+        let registry = QueryRegistry::new();
+        let leader =
+            as_leader(registry.wait_or_register(key()).await).expect("first caller must lead");
+        let mut rx =
+            as_follower(registry.wait_or_register(key()).await).expect("second caller follows");
+
+        leader.abandon();
+        let outcome = rx
+            .wait_for(|v| v.is_some())
+            .await
+            .expect("abandon outcome arrives");
+        assert_eq!(
+            outcome.as_ref().expect("settled"),
+            &LeaderOutcome::Abandoned
+        );
+        drop(outcome);
+        drop(rx);
+
+        // The follower-side retry becomes the new leader and can publish.
+        let takeover =
+            as_leader(registry.wait_or_register(key()).await).expect("follower takes over");
+        let mut rx2 = as_follower(registry.wait_or_register(key()).await)
+            .expect("a later caller follows the takeover leader");
+        takeover.complete(Arc::new(vec![5]));
+        let value = rx2
+            .wait_for(|v| v.is_some())
+            .await
+            .expect("takeover result arrives");
+        assert_eq!(
+            value.as_ref().expect("ready"),
+            &LeaderOutcome::Ready(Arc::new(vec![5]))
+        );
+        let stats = registry.stats();
+        assert_eq!(stats.leaders, 2);
+        assert_eq!(stats.followers, 2);
+        assert_eq!(stats.abandoned, 1);
     }
 
     #[tokio::test]
@@ -377,6 +527,9 @@ mod tests {
                 .await
                 .expect("does not hang")
                 .expect("completed leader stays observable");
-        assert_eq!(value.as_deref(), Some(&vec![7]));
+        assert_eq!(
+            value.as_ref().expect("ready"),
+            &LeaderOutcome::Ready(Arc::new(vec![7]))
+        );
     }
 }

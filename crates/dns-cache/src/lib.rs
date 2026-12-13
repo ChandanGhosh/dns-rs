@@ -10,7 +10,9 @@ pub use message::{
     CacheHit, CacheHitMeta, CacheStats, DEFAULT_STALE_TTL, MessageCache, WireRequest,
     patch_question, patch_wire, response_ttl, wire_has_opt,
 };
-pub use registry::{CoalesceStats, LeaderGuard, QueryKey, QueryRegistry, RegistryEntry};
+pub use registry::{
+    CoalesceStats, LeaderGuard, LeaderOutcome, QueryKey, QueryRegistry, RegistryEntry,
+};
 pub use rrset::{CachedRrset, RrsetCache};
 
 use std::hash::Hash;

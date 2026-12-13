@@ -133,13 +133,23 @@ impl SigningKey {
 }
 
 fn sign_rrset(rrset: &[Record], key: &SigningKey, signer: &str, now: u32) -> Record {
+    sign_rrset_with_expiration(rrset, key, signer, now, now + 3600)
+}
+
+fn sign_rrset_with_expiration(
+    rrset: &[Record],
+    key: &SigningKey,
+    signer: &str,
+    now: u32,
+    expiration: u32,
+) -> Record {
     let owner = rrset[0].name.clone();
     let input = SigInput {
         type_covered: rrset[0].record_type(),
         algorithm: Algorithm::ED25519,
         num_labels: owner.num_labels(),
         original_ttl: rrset[0].ttl,
-        sig_expiration: SerialNumber::from(now + 3600),
+        sig_expiration: SerialNumber::from(expiration),
         sig_inception: SerialNumber::from(now.saturating_sub(60)),
         key_tag: key.tag(),
         signer_name: n(signer),
@@ -322,6 +332,77 @@ async fn secure_positive_answer_validates_and_sets_ad() {
             .iter()
             .any(|record| record.record_type() == RecordType::RRSIG),
         "DO clients must receive signatures"
+    );
+}
+
+#[tokio::test]
+async fn secure_answer_ttls_are_capped_to_the_signature() {
+    let (root, com, example, now) = build_hierarchy();
+    let server = {
+        let root_dnskey = signed(vec![root.record(".")], &root, ".", now);
+        let com_dnskey = signed(vec![com.record("com.")], &com, "com.", now);
+        let example_dnskey = signed(
+            vec![example.record("example.com.")],
+            &example,
+            "example.com.",
+            now,
+        );
+        let root_ds_com = ds_record(&com, "com.", &root, now);
+        let com_ds_example = ds_record(&example, "example.com.", &com, now);
+        let mut www = {
+            let answer = vec![Record::from_rdata(
+                n("www.example.com."),
+                300,
+                RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+            )];
+            let mut records = answer.clone();
+            records.push(sign_rrset_with_expiration(
+                &answer,
+                &example,
+                "example.com.",
+                now,
+                now + 60,
+            ));
+            records
+        };
+        // The TTL is not covered by the signature, so a replayer can raise it.
+        for record in &mut www {
+            record.ttl = 86_400;
+        }
+
+        MockAuth::start(move |query| {
+            let question = query.queries.first()?;
+            let qname = question.name.to_ascii().to_ascii_lowercase();
+            let response = match (qname.as_str(), question.query_type) {
+                (".", RecordType::DNSKEY) => answer(query, root_dnskey.clone()),
+                ("com.", RecordType::DNSKEY) => answer(query, com_dnskey.clone()),
+                ("com.", RecordType::DS) => answer(query, root_ds_com.clone()),
+                ("com.", RecordType::NS) => referral(query, "com.", "ns.com."),
+                ("example.com.", RecordType::DNSKEY) => answer(query, example_dnskey.clone()),
+                ("example.com.", RecordType::DS) => answer(query, com_ds_example.clone()),
+                ("example.com.", RecordType::NS) => {
+                    referral(query, "example.com.", "ns.example.com.")
+                }
+                ("www.example.com.", RecordType::A) => answer(query, www.clone()),
+                _ => reply(query, ResponseCode::ServFail),
+            };
+            Some(response)
+        })
+        .await
+    };
+
+    let resolver = IteratorResolver::with_config(signed_zone_config(server.addr, &root), None)
+        .expect("resolver");
+    let resolved = resolver
+        .resolve_with_options("www.example.com.", RecordType::A, ResolveOptions::default())
+        .await
+        .expect("resolution succeeds");
+
+    assert_eq!(resolved.security, Security::Secure);
+    let ttl = resolved.message.answers[0].ttl;
+    assert!(
+        ttl > 0 && ttl <= 60,
+        "authenticated TTL {ttl} must stay inside the 60-second signature window"
     );
 }
 

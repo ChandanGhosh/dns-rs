@@ -456,7 +456,13 @@ impl AutoTrustAnchor {
                     }
                 }
                 KeyState::Valid => {
-                    key.record = candidate.clone();
+                    // An unauthenticated revocation must not overwrite the
+                    // live key record, or the trusted form would disappear
+                    // while the key could still be used as an anchor.
+                    if revoked || !dnskey_of(candidate).is_some_and(|candidate| candidate.revoke())
+                    {
+                        key.record = candidate.clone();
+                    }
                     if revoked {
                         key.state = KeyState::Revoked;
                         key.revoked_at = Some(now);
@@ -468,10 +474,13 @@ impl AutoTrustAnchor {
         }
 
         for (matched, record) in candidates.iter().enumerate() {
-            if !seen[matched] {
-                self.keys
-                    .push(AutoKey::new(record.clone(), KeyState::AddPend, now, now));
+            // A key first seen with the REVOKE bit set is already retired and
+            // must never enter the add hold-down (RFC 5011 section 2.1).
+            if seen[matched] || dnskey_of(record).is_some_and(|key| key.revoke()) {
+                continue;
             }
+            self.keys
+                .push(AutoKey::new(record.clone(), KeyState::AddPend, now, now));
         }
 
         // Promote keys that have completed the add hold-down.
@@ -741,6 +750,38 @@ mod tests {
 
         tracker.update(&[revoked], ADD_HOLD_DOWN + 100 + REMOVE_HOLD_DOWN);
         assert!(tracker.keys.is_empty());
+    }
+
+    #[test]
+    fn new_revoke_key_is_not_added_as_a_candidate() {
+        let mut tracker = tracker();
+
+        tracker.update_with_revocations(
+            &[key(1, 257), key(2, 257 | 0x0080)],
+            &[],
+            ADD_HOLD_DOWN + 10,
+        );
+        assert_eq!(
+            tracker.keys.len(),
+            1,
+            "a revoked key must not enter AddPend"
+        );
+    }
+
+    #[test]
+    fn unverified_revocation_keeps_the_trusted_record() {
+        let mut tracker = tracker();
+        let revoked = key(1, 257 | 0x0080);
+
+        tracker.update_with_revocations(std::slice::from_ref(&revoked), &[], ADD_HOLD_DOWN + 100);
+        assert_eq!(tracker.keys[0].state, KeyState::Valid);
+        assert!(
+            !crate::dnskey_of(&tracker.keys[0].record)
+                .expect("DNSKEY record")
+                .revoke(),
+            "the original non-revoked record must be preserved"
+        );
+        assert_eq!(tracker.trusted_keys().len(), 1);
     }
 
     #[test]

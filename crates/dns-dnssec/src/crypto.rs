@@ -217,6 +217,14 @@ fn key_matches_signature(key_record: &Record, key: &DNSKEY, signature: &RRSIG) -
         && key.calculate_key_tag().ok() == Some(signature.input().key_tag)
 }
 
+/// Whether a key may verify an RRset of `rrset_type` under RFC 5011 section 2.1.
+///
+/// A key with the REVOKE bit set may only validate the DNSKEY RRset that
+/// carries its own revocation, never ordinary data such as an A or DS RRset.
+fn key_may_verify(key: &DNSKEY, rrset_type: RecordType) -> bool {
+    !key.revoke() || rrset_type == RecordType::DNSKEY
+}
+
 /// Verify one RRSIG over an RRset using a DNSKEY record.
 ///
 /// `rrset` must contain only records with the same owner name, type and class.
@@ -237,6 +245,9 @@ pub fn verify_rrsig(
         return Err(DnssecError::Malformed);
     }
     if !key.zone_key() {
+        return Err(DnssecError::InvalidKey);
+    }
+    if !key_may_verify(key, rrsig.input().type_covered) {
         return Err(DnssecError::InvalidKey);
     }
     if !key_matches_signature(dnskey_record, key, rrsig) {
@@ -297,7 +308,7 @@ pub fn verify_rrset_with_budget(
             let Some(key) = dnskey_of(key_record) else {
                 continue;
             };
-            if !key_matches_signature(key_record, key, signature) {
+            if !key_may_verify(key, qtype) || !key_matches_signature(key_record, key, signature) {
                 continue;
             }
             candidates[candidate_count] = Some(key);
@@ -938,6 +949,33 @@ mod tests {
         let rrset = vec![a_record("www.example.com.", [192, 0, 2, 1])];
         let signature = key.sign(&rrset, NOW);
         (rrset, key, signature)
+    }
+
+    #[test]
+    fn revoked_key_only_verifies_a_dnskey_rrset() {
+        let key = TestKey::new("example.com.", 257 | 0x0080);
+        let now = u64::from(NOW);
+
+        let rrset = vec![a_record("www.example.com.", [192, 0, 2, 1])];
+        let signature = key.sign(&rrset, NOW);
+        assert_eq!(
+            verify_rrsig(&rrset, &signature, &key.record, now),
+            Err(DnssecError::InvalidKey)
+        );
+        assert_eq!(
+            verify_rrset(
+                &rrset,
+                std::slice::from_ref(&signature),
+                std::slice::from_ref(&key.record),
+                now,
+            ),
+            Err(DnssecError::MissingKey)
+        );
+
+        let dnskey_rrset = vec![key.record.clone()];
+        let self_signature = key.sign(&dnskey_rrset, NOW);
+        verify_rrsig(&dnskey_rrset, &self_signature, &key.record, now)
+            .expect("a revoked key may sign its own DNSKEY RRset");
     }
 
     #[test]

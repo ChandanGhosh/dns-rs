@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use dns_cache::{InfraCache, RrsetCache};
 use dns_client::{HttpsClient, TcpClient, TlsClient, UdpClient};
-use dns_dnssec::{CryptoBudget, MAX_NSEC3_ITERATIONS, Security, TrustStore};
+use dns_dnssec::{CryptoBudget, MAX_NSEC3_ITERATIONS, Security, TrustStore, unix_now};
 use dns_proto::{
     Edns, Message, MessageType, Name, OpCode, Query, RData, Record, RecordType, ResponseCode,
 };
@@ -591,6 +591,11 @@ impl IteratorResolver {
             Security::Insecure
         };
 
+        if security == Security::Secure {
+            // RFC 4035 section 5.3.3: authenticated data must not outlive the
+            // signature that proves it, regardless of the TTL on the wire.
+            cap_authenticated_ttls(&mut message, unix_now() as u32);
+        }
         if self.config.val_clean_additional && self.config.dnssec_validation {
             message.additionals.clear();
         }
@@ -2350,6 +2355,88 @@ fn strip_dnssec_records(message: &mut Message, qtype: RecordType) {
     message.additionals.retain(keep);
 }
 
+/// Cap every authenticated RRset to its signature validity window.
+///
+/// The wire TTL is not covered by the signature, so an attacker can replay a
+/// valid RRset with an inflated TTL. RFC 4035 section 5.3.3 requires the TTL
+/// of an authenticated RRset and its RRSIG to be no greater than the minimum
+/// of the received TTL, the RRSIG's Original TTL, and the time until the
+/// signature expires.
+fn cap_authenticated_ttls(message: &mut Message, now: u32) {
+    cap_section_ttls(&mut message.answers, now);
+    cap_section_ttls(&mut message.authorities, now);
+    cap_section_ttls(&mut message.additionals, now);
+    cap_negative_soa_ttl(message);
+}
+
+/// Apply [`cap_authenticated_ttls`] within one message section.
+fn cap_section_ttls(records: &mut [Record], now: u32) {
+    let mut caps: HashMap<(Name, u16), u32> = HashMap::new();
+    for record in records.iter() {
+        let Some(signature) = dns_dnssec::rrsig_of(record) else {
+            continue;
+        };
+        // Several signatures can cover the same RRset (key rollover or
+        // algorithm diversity). The earliest-expiring one is the safe bound
+        // because validation may have accepted any of them.
+        let cap = record
+            .ttl
+            .min(signature.input().original_ttl)
+            .min(signature.input().sig_expiration.get().saturating_sub(now));
+        caps.entry((
+            record.name.clone(),
+            u16::from(signature.input().type_covered),
+        ))
+        .and_modify(|current| *current = (*current).min(cap))
+        .or_insert(cap);
+    }
+    if caps.is_empty() {
+        return;
+    }
+
+    for record in records.iter_mut() {
+        let covered = if record.record_type() == RecordType::RRSIG {
+            dns_dnssec::rrsig_of(record).map(|signature| signature.input().type_covered)
+        } else {
+            Some(record.record_type())
+        };
+        if let Some(covered) = covered
+            && let Some(cap) = caps.get(&(record.name.clone(), u16::from(covered)))
+        {
+            record.ttl = record.ttl.min(*cap);
+        }
+    }
+}
+
+/// Bound a negative answer's SOA TTL by its denial proof.
+///
+/// RFC 4035 section 5.4: the negative TTL is also limited by the NSEC or NSEC3
+/// records that prove the denial. Without this, a signed SOA with a long TTL
+/// would keep an NXDOMAIN or NODATA answer cached after the denial expired.
+fn cap_negative_soa_ttl(message: &mut Message) {
+    let Some(denial_ttl) = message
+        .authorities
+        .iter()
+        .filter(|record| matches!(record.record_type(), RecordType::NSEC | RecordType::NSEC3))
+        .map(|record| record.ttl)
+        .min()
+    else {
+        return;
+    };
+
+    for record in &mut message.authorities {
+        let is_soa = match record.record_type() {
+            RecordType::SOA => true,
+            RecordType::RRSIG => dns_dnssec::rrsig_of(record)
+                .is_some_and(|signature| signature.input().type_covered == RecordType::SOA),
+            _ => false,
+        };
+        if is_soa {
+            record.ttl = record.ttl.min(denial_ttl);
+        }
+    }
+}
+
 fn remaining(deadline: Instant, default: Duration) -> Duration {
     deadline
         .saturating_duration_since(Instant::now())
@@ -2414,17 +2501,17 @@ mod tests {
     use dns_dnssec::{TrustAnchor, TrustStore};
     use dns_proto::{
         Algorithm, CNAME, DNSKEY, DNSSECRData, Edns, EdnsCode, EdnsOption, Message, MessageType,
-        NS, Name, OpCode, PublicKeyBuf, Query, RData, RRSIG, Record, RecordType, ResponseCode, SOA,
-        SerialNumber, SigInput, TBS,
+        NS, NSEC, Name, OpCode, PublicKeyBuf, Query, RData, RRSIG, Record, RecordType,
+        ResponseCode, SOA, SerialNumber, SigInput, TBS,
     };
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
     use super::{
         Budget, ForwardServer, ForwardTransport, ForwardZone, IteratorConfig, IteratorResolver,
-        MAX_CNAME_CHAIN, MAX_DEPTH, Minimized, ResponseChecks, StubZone, WalkContext, group_rrsets,
-        is_local_name, is_reachability_error, note_origins, randomize_case, select_rrset,
-        strip_dnssec_records,
+        MAX_CNAME_CHAIN, MAX_DEPTH, Minimized, ResponseChecks, StubZone, WalkContext,
+        cap_authenticated_ttls, group_rrsets, is_local_name, is_reachability_error, note_origins,
+        randomize_case, select_rrset, strip_dnssec_records,
     };
     use crate::scrub::Referral;
     use crate::{ResolveError, ResolveOptions, Security};
@@ -2497,6 +2584,124 @@ mod tests {
         let grouped = group_rrsets(&records);
         assert_eq!(grouped.len(), 1);
         assert_eq!(grouped[0].2.len(), 2);
+    }
+
+    #[test]
+    fn authenticated_ttls_are_capped_to_the_signature() {
+        let now = 1_000_000;
+        let mut message = response(ResponseCode::NoError);
+        message.add_answer(Record::from_rdata(
+            n("www.example.com."),
+            3600,
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        ));
+        message.add_answer(rrsig(
+            "www.example.com.",
+            RecordType::A,
+            3600,
+            300,
+            now + 60,
+        ));
+        message.add_authority(ns("example.com.", "ns.example.com."));
+
+        cap_authenticated_ttls(&mut message, now);
+
+        assert_eq!(message.answers[0].ttl, 60, "expiry is the tightest bound");
+        assert_eq!(message.answers[1].ttl, 60, "the RRSIG TTL is capped too");
+        assert_eq!(
+            message.authorities[0].ttl, 300,
+            "unsigned records keep their wire TTL"
+        );
+    }
+
+    #[test]
+    fn authenticated_ttl_uses_the_tightest_signature_field() {
+        let now = 1_000_000;
+        let owner = "www.example.com.";
+        let cases = [
+            (3600, 120, now + 600, 120), // Original TTL
+            (30, 300, now + 600, 30),    // RRSIG TTL
+            (3600, 300, now + 60, 60),   // Remaining signature validity
+        ];
+
+        for (rrsig_ttl, original_ttl, expiration, expected) in cases {
+            let mut message = response(ResponseCode::NoError);
+            message.add_answer(Record::from_rdata(
+                n(owner),
+                3600,
+                RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+            ));
+            message.add_answer(rrsig(
+                owner,
+                RecordType::A,
+                rrsig_ttl,
+                original_ttl,
+                expiration,
+            ));
+
+            cap_authenticated_ttls(&mut message, now);
+
+            assert_eq!(message.answers[0].ttl, expected);
+            assert_eq!(message.answers[1].ttl, expected);
+        }
+    }
+
+    #[test]
+    fn earliest_expiring_signature_bounds_the_rrset() {
+        let now = 1_000_000;
+        let owner = "www.example.com.";
+        let mut message = response(ResponseCode::NoError);
+        message.add_answer(Record::from_rdata(
+            n(owner),
+            3600,
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        ));
+        message.add_answer(rrsig(owner, RecordType::A, 3600, 300, now + 600));
+        message.add_answer(rrsig(owner, RecordType::A, 3600, 300, now + 60));
+
+        cap_authenticated_ttls(&mut message, now);
+
+        assert_eq!(message.answers[0].ttl, 60);
+        assert_eq!(message.answers[1].ttl, 60);
+        assert_eq!(message.answers[2].ttl, 60);
+    }
+
+    #[test]
+    fn negative_soa_ttl_is_bounded_by_the_denial() {
+        let now = 1_000_000;
+        let mut message = response(ResponseCode::NXDomain);
+        message.add_authority(soa("example.com."));
+        message.add_authority(rrsig(
+            "example.com.",
+            RecordType::SOA,
+            3600,
+            3600,
+            now + 100_000,
+        ));
+        message.add_authority(Record::from_rdata(
+            n("example.com."),
+            3600,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                n("zzz.example.com."),
+                vec![RecordType::SOA],
+            ))),
+        ));
+        message.add_authority(rrsig(
+            "example.com.",
+            RecordType::NSEC,
+            3600,
+            60,
+            now + 100_000,
+        ));
+
+        cap_authenticated_ttls(&mut message, now);
+
+        // The NSEC is capped to its 60-second Original TTL; the SOA and its
+        // signature must not outlive the proof that the name does not exist.
+        assert_eq!(message.authorities[0].ttl, 60);
+        assert_eq!(message.authorities[1].ttl, 60);
+        assert_eq!(message.authorities[2].ttl, 60);
+        assert_eq!(message.authorities[3].ttl, 60);
     }
 
     #[test]
@@ -2640,6 +2845,33 @@ mod tests {
                 input,
                 signature.as_ref().to_vec(),
             ))),
+        )
+    }
+
+    /// Build an RRSIG record with explicit TTL metadata; the signature bytes
+    /// are irrelevant to the TTL-capping tests.
+    fn rrsig(
+        owner: &str,
+        covered: RecordType,
+        ttl: u32,
+        original_ttl: u32,
+        expiration: u32,
+    ) -> Record {
+        let owner = n(owner);
+        let input = SigInput {
+            type_covered: covered,
+            algorithm: Algorithm::ED25519,
+            num_labels: owner.num_labels(),
+            original_ttl,
+            sig_expiration: SerialNumber::from(expiration),
+            sig_inception: SerialNumber::from(expiration.saturating_sub(3600)),
+            key_tag: 1,
+            signer_name: owner.clone(),
+        };
+        Record::from_rdata(
+            owner,
+            ttl,
+            RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, Vec::new()))),
         )
     }
 

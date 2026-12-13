@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use dns_cache::{
-    CacheHitMeta, CacheStats, CoalesceStats, DEFAULT_STALE_TTL, InfraCache, MessageCache, QueryKey,
-    QueryRegistry, RegistryEntry, RrsetCache, WireRequest,
+    CacheHitMeta, CacheStats, CoalesceStats, DEFAULT_STALE_TTL, InfraCache, LeaderOutcome,
+    MessageCache, QueryKey, QueryRegistry, RegistryEntry, RrsetCache, WireRequest,
 };
 use dns_config::{Config, ForwardTarget};
 use dns_control::{TransportCounts, UpstreamStats};
@@ -1276,8 +1276,8 @@ impl QueryPipeline {
         })
     }
 
-    /// Return a cached wire response, adding EDNS/cookies or truncating only
-    /// when the client requires it.
+    /// Return a cached wire response, patching this client's question case
+    /// and adding EDNS/cookies or truncating only when the client requires it.
     ///
     /// `wire` is the response buffer (typically filled by [`MessageCache::get_into`])
     /// and may be returned directly or mutated in place so callers can recycle it.
@@ -1296,7 +1296,17 @@ impl QueryPipeline {
             Transport::Tcp | Transport::Tls | Transport::Https => usize::MAX,
         };
 
-        if request.edns.is_none() && wire.len() <= limit {
+        // Echo this client's exact question casing (0x20): the stored wire
+        // carries the first client's case, and a 0x20 downstream resolver
+        // rejects a mismatched question as a possible spoof. When the wire
+        // does not carry exactly this question, fall through to the decode
+        // path, which rebuilds the message with the client's question.
+        let patchable = request
+            .queries
+            .first()
+            .is_some_and(|question| dns_cache::patch_question(&mut wire, question));
+
+        if patchable && request.edns.is_none() && wire.len() <= limit {
             self.counters.reply(&wire, false);
             return Some(wire);
         }
@@ -1304,7 +1314,8 @@ impl QueryPipeline {
         // Common EDNS(0) case: the cached wire has no OPT record, the client
         // sent no cookie, and the response fits. Append our OPT record instead
         // of decoding and re-encoding the whole message.
-        if request.edns.is_some()
+        if patchable
+            && request.edns.is_some()
             && !meta.has_edns
             && edns::requested_cookie(request).is_none()
             && wire
@@ -1382,107 +1393,154 @@ impl QueryPipeline {
         let key = Self::coalesce_key(query, do_bit, checking_disabled);
 
         let coalesce = PhaseTimer::start(Phase::Coalesce);
-        match self.registry.wait_or_register(key).await {
-            RegistryEntry::Leader(leader) => {
-                coalesce.end();
-                let upstream = PhaseTimer::start(Phase::Upstream);
-                let resolution = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        // Dropping the leader releases followers; they will
-                        // either become a new leader or report failure.
-                        drop(leader);
+        // One overall deadline for every follower stint, takeover included,
+        // so a chain of departing leaders cannot keep this query waiting past
+        // FOLLOWER_TIMEOUT. Each takeover also consumes one departed client,
+        // so the loop is bounded by the waiting participants as well.
+        let follower_deadline = Instant::now() + FOLLOWER_TIMEOUT;
+        loop {
+            match self.registry.wait_or_register(key.clone()).await {
+                RegistryEntry::Leader(leader) => {
+                    coalesce.end();
+                    let upstream = PhaseTimer::start(Phase::Upstream);
+                    let resolution = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            upstream.end();
+                            // This client is gone, but followers may still be
+                            // waiting. Notify them as abandoned so one takes
+                            // over instead of every follower failing.
+                            leader.abandon();
+                            return None;
+                        }
+                        result = self.resolve_uncached(query, do_bit, checking_disabled) => result,
+                    };
+                    upstream.end();
+                    return match resolution {
+                        Ok(resolved) => {
+                            let finalize = PhaseTimer::start(Phase::Finalize);
+                            let security = resolved.security.clone();
+                            let cacheable = cacheable_resolution(checking_disabled, &security);
+                            self.counters.dnssec(&security);
+                            let (mut message, ede) =
+                                self.prepare_response(resolved, &query.name, checking_disabled);
+                            // Answer with the client's exact question bytes:
+                            // patching a reply from this wire then matches a full
+                            // re-encode byte for byte, including name-compression
+                            // decisions, which hickory makes case-sensitively.
+                            message.queries = vec![query.clone()];
+                            // Encode once: the cache entry, the follower
+                            // broadcast, and this client's reply all patch these
+                            // bytes instead of each re-encoding the message.
+                            let has_opt = message.edns.is_some();
+                            let wire = dns_proto::encode(&message).ok().map(Arc::new);
+                            if let Some(wire) = &wire {
+                                if cacheable {
+                                    // RFC 4035 section 5.3.3: a validated TTL may
+                                    // be shorter than `cache-min-ttl`. Never floor
+                                    // secure data back up past its signature.
+                                    let min_ttl = if security == Security::Secure {
+                                        0
+                                    } else {
+                                        self.config.server.cache_min_ttl
+                                    };
+                                    let ttl = dns_cache::response_ttl(
+                                        &message,
+                                        min_ttl,
+                                        self.config.server.cache_max_ttl,
+                                        self.config.server.cache_max_negative_ttl,
+                                    );
+                                    if ttl > Duration::ZERO {
+                                        self.messages.insert_encoded(
+                                            &query.name,
+                                            query.query_type,
+                                            do_bit,
+                                            Arc::clone(wire),
+                                            ttl,
+                                        );
+                                    }
+                                }
+                                leader.complete(Arc::clone(wire));
+                            } else {
+                                // The answer cannot be encoded, so followers
+                                // cannot take over a usable result; fail them
+                                // instead of letting each retry the same encode.
+                                leader.fail();
+                            }
+                            if let Security::Bogus(reason) = &security
+                                && (checking_disabled || self.config.server.val_permissive_mode)
+                            {
+                                debug!(
+                                    qname = %query.name,
+                                    ?reason,
+                                    "returning bogus data because validation is disabled or permissive"
+                                );
+                            }
+                            finalize.end();
+                            Some(Resolution {
+                                message: Some(message),
+                                wire,
+                                has_opt,
+                                ede,
+                            })
+                        }
+                        Err(error) => {
+                            warn!(qname = %query.name, qtype = ?query.query_type, %error, "resolution failed");
+                            // Upstream already failed once; followers must
+                            // fail too, not each retry the same resolution.
+                            leader.fail();
+                            None
+                        }
+                    };
+                }
+                RegistryEntry::Follower { mut rx } => {
+                    let remaining = follower_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        coalesce.end();
                         return None;
                     }
-                    result = self.resolve_uncached(query, do_bit, checking_disabled) => result,
-                };
-                upstream.end();
-                match resolution {
-                    Ok(resolved) => {
-                        let finalize = PhaseTimer::start(Phase::Finalize);
-                        let security = resolved.security.clone();
-                        let cacheable = cacheable_resolution(checking_disabled, &security);
-                        self.counters.dnssec(&security);
-                        let (mut message, ede) =
-                            self.prepare_response(resolved, &query.name, checking_disabled);
-                        // Answer with the client's exact question bytes:
-                        // patching a reply from this wire then matches a full
-                        // re-encode byte for byte, including name-compression
-                        // decisions, which hickory makes case-sensitively.
-                        message.queries = vec![query.clone()];
-                        // Encode once: the cache entry, the follower
-                        // broadcast, and this client's reply all patch these
-                        // bytes instead of each re-encoding the message.
-                        let has_opt = message.edns.is_some();
-                        let wire = dns_proto::encode(&message).ok().map(Arc::new);
-                        if let Some(wire) = &wire {
-                            if cacheable {
-                                let ttl = dns_cache::response_ttl(
-                                    &message,
-                                    self.config.server.cache_min_ttl,
-                                    self.config.server.cache_max_ttl,
-                                    self.config.server.cache_max_negative_ttl,
-                                );
-                                if ttl > Duration::ZERO {
-                                    self.messages.insert_encoded(
-                                        &query.name,
-                                        query.query_type,
-                                        do_bit,
-                                        Arc::clone(wire),
-                                        ttl,
-                                    );
-                                }
-                            }
-                            leader.complete(Arc::clone(wire));
+                    let wait =
+                        tokio::time::timeout(remaining, rx.wait_for(|value| value.is_some()));
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            coalesce.end();
+                            return None;
                         }
-                        if let Security::Bogus(reason) = &security
-                            && (checking_disabled || self.config.server.val_permissive_mode)
-                        {
-                            debug!(
-                                qname = %query.name,
-                                ?reason,
-                                "returning bogus data because validation is disabled or permissive"
-                            );
-                        }
-                        finalize.end();
-                        Some(Resolution {
-                            message: Some(message),
-                            wire,
-                            has_opt,
-                            ede,
-                        })
-                    }
-                    Err(error) => {
-                        warn!(qname = %query.name, qtype = ?query.query_type, %error, "resolution failed");
-                        drop(leader);
-                        None
-                    }
-                }
-            }
-            RegistryEntry::Follower { mut rx } => {
-                let wait =
-                    tokio::time::timeout(FOLLOWER_TIMEOUT, rx.wait_for(|value| value.is_some()));
-                let result = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return None,
-                    result = wait => result,
-                };
-                coalesce.end();
+                        result = wait => result,
+                    };
 
-                match result {
-                    Ok(Ok(value)) => {
-                        let finalize = PhaseTimer::start(Phase::Finalize);
-                        let wire = value.as_ref()?.clone();
-                        let has_opt = dns_cache::wire_has_opt(&wire);
-                        finalize.end();
-                        Some(Resolution {
-                            message: None,
-                            wire: Some(wire),
-                            has_opt,
-                            ede: None,
-                        })
+                    match result {
+                        Ok(Ok(value)) => match value.as_ref() {
+                            Some(LeaderOutcome::Ready(wire)) => {
+                                coalesce.end();
+                                let finalize = PhaseTimer::start(Phase::Finalize);
+                                let wire = Arc::clone(wire);
+                                let has_opt = dns_cache::wire_has_opt(&wire);
+                                finalize.end();
+                                return Some(Resolution {
+                                    message: None,
+                                    wire: Some(wire),
+                                    has_opt,
+                                    ede: None,
+                                });
+                            }
+                            // The leader's client left, not the upstream.
+                            // Loop and re-register: this caller either leads
+                            // the retry or follows the new leader. The
+                            // coalesce timer keeps running across takeover.
+                            Some(LeaderOutcome::Abandoned) => continue,
+                            Some(LeaderOutcome::Failed) | None => {
+                                coalesce.end();
+                                return None;
+                            }
+                        },
+                        // Timeout or a closed channel with no outcome.
+                        _ => {
+                            coalesce.end();
+                            return None;
+                        }
                     }
-                    _ => None,
                 }
             }
         }
@@ -4524,6 +4582,52 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cached_replies_echo_the_clients_question_case() {
+        let meta = CacheHitMeta {
+            remaining: Duration::from_secs(60),
+            original_ttl: Duration::from_secs(60),
+            stale: false,
+            has_edns: false,
+        };
+        let pipeline = pipeline();
+        // Stored wire carries the first client's (lowercase) question.
+        let wire = cached_answer("cached.example.", Duration::from_secs(60))
+            .to_vec()
+            .expect("encode cached wire");
+
+        // Plain no-EDNS fast path.
+        let request = recursive_query("CaChEd.ExAmPlE.", RecordType::A);
+        let reply = pipeline
+            .serve_hit_wire(meta, wire.clone(), &request, client(), Transport::Udp)
+            .expect("plain cached reply");
+        let decoded = Message::from_vec(&reply).expect("decode plain cached reply");
+        assert_eq!(
+            decoded.queries[0].name.to_ascii(),
+            "CaChEd.ExAmPlE.",
+            "the reply must echo this client's 0x20 casing, not the stored case"
+        );
+
+        // EDNS append-an-empty-OPT fast path.
+        let mut edns_request = recursive_query("CaChEd.ExAmPlE.", RecordType::A);
+        edns_request.edns = Some(Edns::new());
+        let reply = pipeline
+            .serve_hit_wire(meta, wire.clone(), &edns_request, client(), Transport::Udp)
+            .expect("EDNS cached reply");
+        let decoded = Message::from_vec(&reply).expect("decode EDNS cached reply");
+        assert_eq!(decoded.queries[0].name.to_ascii(), "CaChEd.ExAmPlE.");
+        assert!(decoded.edns.is_some(), "the appended OPT survives patching");
+
+        // A wire that does not carry this question falls back to a rebuild
+        // with the client's question instead of returning the stored one.
+        let other = recursive_query("other.example.", RecordType::A);
+        let reply = pipeline
+            .serve_hit_wire(meta, wire, &other, client(), Transport::Udp)
+            .expect("rebuilt cached reply");
+        let decoded = Message::from_vec(&reply).expect("decode rebuilt cached reply");
+        assert_eq!(decoded.queries[0].name.to_ascii(), "other.example.");
     }
 
     #[test]

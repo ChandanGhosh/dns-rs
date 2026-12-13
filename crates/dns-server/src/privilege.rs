@@ -11,10 +11,11 @@
 //! keeps running as the user that started it.
 
 use std::ffi::CString;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
+use nix::fcntl::{AT_FDCWD, AtFlags};
 use nix::unistd::{Gid, Uid, User};
 
 /// A failure while resolving, chowning for, or switching to the target user.
@@ -81,6 +82,14 @@ pub(crate) enum PrivilegeError {
         /// Underlying system error.
         #[source]
         source: Errno,
+    },
+    /// A path that would be handed to the target user has an unsafe type.
+    #[error("refusing to change ownership of {path}: {reason}")]
+    UnsafePath {
+        /// Path that was rejected.
+        path: PathBuf,
+        /// Why the path was rejected.
+        reason: &'static str,
     },
 }
 
@@ -161,26 +170,49 @@ impl TargetUser {
     /// Change `path` to be owned by the target user and group.
     ///
     /// Already-owned paths are left alone, so this also works when the daemon
-    /// starts as the target user without root.
+    /// starts as the target user without root. Symbolic links are rejected and
+    /// the ownership call itself does not follow links: an unprivileged user
+    /// who can replace the anchor file must not be able to direct a root
+    /// `chown` at another file such as `/etc/shadow`.
     ///
     /// # Errors
     ///
-    /// Returns [`PrivilegeError::Inspect`] when the metadata cannot be read and
-    /// [`PrivilegeError::Chown`] when the ownership change fails.
+    /// Returns [`PrivilegeError::Inspect`] when the metadata cannot be read,
+    /// [`PrivilegeError::UnsafePath`] for a symlink or an unexpected file type,
+    /// and [`PrivilegeError::Chown`] when the ownership change fails.
     pub(crate) fn ensure_owner(&self, path: &Path) -> Result<(), PrivilegeError> {
-        let metadata = std::fs::metadata(path).map_err(|source| PrivilegeError::Inspect {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let metadata =
+            std::fs::symlink_metadata(path).map_err(|source| PrivilegeError::Inspect {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return Err(PrivilegeError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "is a symbolic link",
+            });
+        }
+        if !file_type.is_file() && !file_type.is_socket() {
+            return Err(PrivilegeError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "is not a regular file or socket",
+            });
+        }
         if metadata.uid() == self.uid.as_raw() && metadata.gid() == self.gid.as_raw() {
             return Ok(());
         }
-        nix::unistd::chown(path, Some(self.uid), Some(self.gid)).map_err(|source| {
-            PrivilegeError::Chown {
-                path: path.to_path_buf(),
-                user: self.display.clone(),
-                source,
-            }
+        nix::unistd::fchownat(
+            AT_FDCWD,
+            path,
+            Some(self.uid),
+            Some(self.gid),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .map_err(|source| PrivilegeError::Chown {
+            path: path.to_path_buf(),
+            user: self.display.clone(),
+            source,
         })
     }
 
@@ -324,6 +356,43 @@ mod tests {
     }
 
     #[test]
+    fn ensure_owner_rejects_symlinks() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let target_path = directory.path().join("target");
+        fs::write(&target_path, b"state").expect("write target");
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&target_path, &link).expect("symlink");
+        let metadata = fs::metadata(&target_path).expect("metadata");
+        let target = target_user("self", metadata.uid(), metadata.gid());
+
+        let error = target
+            .ensure_owner(&link)
+            .expect_err("symlink must be rejected");
+
+        assert!(matches!(&error, PrivilegeError::UnsafePath { .. }));
+        assert!(error.to_string().contains("symbolic link"));
+        assert_eq!(
+            fs::metadata(&target_path).expect("metadata").uid(),
+            metadata.uid(),
+            "the symlink target must not be touched"
+        );
+    }
+
+    #[test]
+    fn ensure_owner_rejects_directories() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let metadata = fs::metadata(directory.path()).expect("metadata");
+        let target = target_user("self", metadata.uid(), metadata.gid());
+
+        let error = target
+            .ensure_owner(directory.path())
+            .expect_err("directories must be rejected");
+
+        assert!(matches!(&error, PrivilegeError::UnsafePath { .. }));
+        assert!(error.to_string().contains("not a regular file or socket"));
+    }
+
+    #[test]
     fn ensure_owner_reports_chown_failure_without_root() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("state");
@@ -379,6 +448,13 @@ mod tests {
                     source,
                 },
                 "cannot inspect",
+            ),
+            (
+                PrivilegeError::UnsafePath {
+                    path: Path::new("/tmp/state").to_path_buf(),
+                    reason: "is a symbolic link",
+                },
+                "refusing to change ownership",
             ),
             (
                 PrivilegeError::Chown {
