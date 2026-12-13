@@ -233,8 +233,8 @@ fn recycle_answers(pool: &mut Vec<Vec<u8>>, answers: &mut Vec<(Vec<u8>, SocketAd
 #[cfg(target_os = "linux")]
 fn recycle_prefix(pool: &mut Vec<Vec<u8>>, answers: &mut Vec<(Vec<u8>, SocketAddr)>, sent: usize) {
     let keep = answers.split_off(sent.min(answers.len()));
-    let done = std::mem::replace(answers, keep);
-    recycle_answers(pool, done);
+    let mut done = std::mem::replace(answers, keep);
+    recycle_answers(pool, &mut done);
 }
 
 /// Portable receive path: one `recvfrom(2)` syscall per datagram.
@@ -421,7 +421,7 @@ mod tests {
         let mut pool = Vec::new();
         recycle_answers(
             &mut pool,
-            vec![(b"one".to_vec(), address), (b"two".to_vec(), address)],
+            &mut vec![(b"one".to_vec(), address), (b"two".to_vec(), address)],
         );
 
         assert_eq!(pool.len(), 2);
