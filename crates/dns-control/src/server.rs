@@ -281,7 +281,10 @@ fn validate_path(path: &Path) -> Result<(), ControlError> {
 }
 
 /// The process's effective UID, used to authorize peers.
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "geteuid takes no arguments and cannot fail; see SAFETY comment"
+)]
 fn effective_uid() -> u32 {
     // SAFETY: `geteuid` takes no arguments, cannot fail, and only reads the
     // process credential.

@@ -116,19 +116,28 @@ fn initgroups(name: &CString, gid: Gid) -> Result<(), Errno> {
         nix::unistd::initgroups(name, gid)
     }
     #[cfg(target_vendor = "apple")]
-    #[allow(unsafe_code)]
     {
-        // Darwin takes an `int` base group, so reject a GID that does not fit
-        // rather than silently wrapping it to a negative value.
-        let group = libc::c_int::try_from(gid.as_raw()).map_err(|_| Errno::EINVAL)?;
-        // SAFETY: `name` is a valid NUL-terminated C string and `group` is a
-        // plain integer with no pointer provenance.
-        let result = unsafe { libc::initgroups(name.as_ptr(), group) };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(Errno::last())
-        }
+        initgroups_apple(name, gid)
+    }
+}
+
+/// Apple-platform `initgroups` with the `c_int` group argument nix omits.
+#[cfg(target_vendor = "apple")]
+#[expect(
+    unsafe_code,
+    reason = "single libc initgroups call on a valid CString; see SAFETY comment"
+)]
+fn initgroups_apple(name: &CString, gid: Gid) -> Result<(), Errno> {
+    // Darwin takes an `int` base group, so reject a GID that does not fit
+    // rather than silently wrapping it to a negative value.
+    let group = libc::c_int::try_from(gid.as_raw()).map_err(|_| Errno::EINVAL)?;
+    // SAFETY: `name` is a valid NUL-terminated C string and `group` is a
+    // plain integer with no pointer provenance.
+    let result = unsafe { libc::initgroups(name.as_ptr(), group) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(Errno::last())
     }
 }
 

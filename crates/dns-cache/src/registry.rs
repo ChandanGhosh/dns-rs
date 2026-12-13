@@ -60,6 +60,7 @@ impl RegistryCounters {
 /// the upstream effort and failed; followers must not each retry it, so they
 /// fail fast instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LeaderOutcome {
     /// The leader published the canonical response wire.
     Ready(Arc<Vec<u8>>),
@@ -157,8 +158,17 @@ impl Default for QueryRegistry {
     }
 }
 
+// The registry is shared across query tasks; pin Send + Sync at compile time
+// so a refactor cannot silently make it single-threaded-only.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<QueryRegistry>();
+    assert_send_sync::<LeaderGuard>();
+};
+
 /// Whether a caller became the leader for a query or joined an existing one.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RegistryEntry {
     Leader(LeaderGuard),
     Follower {

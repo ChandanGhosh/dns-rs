@@ -1534,6 +1534,12 @@ impl QueryPipeline {
                                 coalesce.end();
                                 return None;
                             }
+                            // Future outcomes are not followable yet; fail
+                            // this follower rather than guessing.
+                            _ => {
+                                coalesce.end();
+                                return None;
+                            }
                         },
                         // Timeout or a closed channel with no outcome.
                         _ => {
@@ -1541,6 +1547,11 @@ impl QueryPipeline {
                             return None;
                         }
                     }
+                }
+                // Future entry kinds are not followable yet; fail safe.
+                _ => {
+                    coalesce.end();
+                    return None;
                 }
             }
         }

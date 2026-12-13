@@ -31,7 +31,10 @@ const EVICTION_TICK: u64 = 64;
 /// shard locks. Visiting stops early as soon as `visit` returns `false`.
 ///
 /// Returns the number of entries examined.
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "per-shard raw iteration is safe under the shard read guard; see SAFETY comments"
+)]
 fn for_rotating_entries<K, V, S, F>(
     map: &DashMap<K, V, S>,
     cursor: usize,

@@ -38,7 +38,10 @@ fn report_line(count: u64) -> String {
 // hands the caller's raw pointer and layout straight to the inner allocator,
 // preserving exactly the contract the trait prescribes with no additional
 // invariants of its own.
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "GlobalAlloc wrapper necessarily unsafe; see SAFETY comment above"
+)]
 unsafe impl GlobalAlloc for CountingMiMalloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);

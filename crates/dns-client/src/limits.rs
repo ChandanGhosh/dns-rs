@@ -67,7 +67,10 @@ fn capacity_from_limit(soft_limit: u64) -> usize {
         .min(MAX_CAPACITY)
 }
 
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "single getrlimit query into a local struct; see SAFETY comment"
+)]
 fn soft_no_file_limit() -> Option<u64> {
     // SAFETY: `getrlimit` writes only to the local `rlimit` struct and does not
     // retain the pointer. `RLIMIT_NOFILE` is a read-only query with no side
