@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::pipeline::{PipelineHandle, Transport};
+use crate::ratelimit::ConnectionLimiter;
 use crate::tcp;
 use dns_proto::buffer_pool::BufferPool;
 
@@ -21,6 +22,7 @@ pub async fn run(
     pipeline: PipelineHandle,
     shutdown: CancellationToken,
     connections: Arc<Semaphore>,
+    per_ip: Arc<ConnectionLimiter>,
 ) -> std::io::Result<()> {
     run_with_handshake_timeout(
         listener,
@@ -28,6 +30,7 @@ pub async fn run(
         pipeline,
         shutdown,
         connections,
+        per_ip,
         HANDSHAKE_TIMEOUT,
     )
     .await
@@ -39,6 +42,7 @@ async fn run_with_handshake_timeout(
     pipeline: PipelineHandle,
     shutdown: CancellationToken,
     connections: Arc<Semaphore>,
+    per_ip: Arc<ConnectionLimiter>,
     handshake_timeout: Duration,
 ) -> std::io::Result<()> {
     let pool = BufferPool::default();
@@ -53,6 +57,10 @@ async fn run_with_handshake_timeout(
                         if let Err(err) = stream.set_nodelay(true) {
                             warn!(%err, "failed to set TCP_NODELAY");
                         }
+                        let Some(per_ip_permit) = per_ip.try_acquire(client.ip()) else {
+                            debug!(%client, "per-IP connection limit reached");
+                            continue;
+                        };
                         let permit = tokio::select! {
                             _ = shutdown.cancelled() => break,
                             permit = Arc::clone(&connections).acquire_owned() => {
@@ -67,6 +75,7 @@ async fn run_with_handshake_timeout(
                         let pool = pool.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
+                            let _per_ip_permit = per_ip_permit;
                             let stream = match tokio::time::timeout(
                                 handshake_timeout,
                                 acceptor.accept(stream),
@@ -130,6 +139,7 @@ mod tests {
                 pipeline,
                 server_shutdown,
                 Arc::new(Semaphore::new(4)),
+                Arc::new(crate::ratelimit::ConnectionLimiter::new(4)),
                 Duration::from_millis(80),
             )
             .await

@@ -270,6 +270,74 @@ pub struct Permit {
     _global: OwnedSemaphorePermit,
 }
 
+/// Simultaneous TCP/DoT/DoH connections allowed from one client IP.
+///
+/// The global connection semaphore bounds total file descriptors; this
+/// per-IP cap stops a single address from consuming the whole pool while
+/// other clients wait. It is deliberately generous: legitimate resolvers
+/// behind one NAT address rarely hold this many connections at once.
+pub(crate) const MAX_CONNECTIONS_PER_IP: usize = 256;
+
+/// Bounds concurrent connection-oriented connections per client IP.
+#[derive(Clone)]
+pub struct ConnectionLimiter {
+    max_per_ip: usize,
+    counts: Arc<DashMap<IpAddr, Arc<AtomicUsize>>>,
+}
+
+/// One per-IP connection slot, released on drop.
+pub struct ConnectionPermit {
+    limiter: ConnectionLimiter,
+    ip: IpAddr,
+    counter: Arc<AtomicUsize>,
+}
+
+impl ConnectionLimiter {
+    /// Create a limiter allowing at most `max_per_ip` connections per IP.
+    pub fn new(max_per_ip: usize) -> Self {
+        Self {
+            max_per_ip,
+            counts: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// Claim one connection slot for `ip`, or return `None` when the IP is
+    /// already at its cap.
+    pub fn try_acquire(&self, ip: IpAddr) -> Option<ConnectionPermit> {
+        let counter = {
+            let entry = self.counts.entry(ip).or_default();
+            Arc::clone(&entry)
+        };
+        loop {
+            let current = counter.load(Ordering::Relaxed);
+            if current >= self.max_per_ip {
+                return None;
+            }
+            if counter
+                .compare_exchange(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(ConnectionPermit {
+                    limiter: self.clone(),
+                    ip,
+                    counter,
+                });
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let counter = Arc::clone(&self.counter);
+            self.limiter
+                .counts
+                .remove_if(&self.ip, |_, value| Arc::ptr_eq(value, &counter));
+        }
+    }
+}
+
 impl ClientConcurrency {
     /// Create a limiter with the given per-client and global concurrency caps.
     pub fn new(max_per_client: usize, max_global: usize) -> Self {
@@ -384,7 +452,8 @@ mod tests {
     use dashmap::DashMap;
 
     use super::{
-        ClientConcurrency, EVICTION_BATCH, RateDecision, RateLimiter, for_rotating_entries,
+        ClientConcurrency, ConnectionLimiter, EVICTION_BATCH, RateDecision, RateLimiter,
+        for_rotating_entries,
     };
 
     /// The maintained entry count must match the map, otherwise the hot-path
@@ -755,5 +824,36 @@ mod tests {
             cc.tracked.load(Ordering::Relaxed),
             client_count - EVICTION_BATCH
         );
+    }
+
+    #[test]
+    fn connection_limiter_caps_one_ip_without_affecting_others() {
+        let limiter = ConnectionLimiter::new(2);
+        let first = limiter.try_acquire(ip(1)).expect("first connection");
+        let second = limiter.try_acquire(ip(1)).expect("second connection");
+        assert!(
+            limiter.try_acquire(ip(1)).is_none(),
+            "third connection from the same IP exceeds the cap"
+        );
+        let _other = limiter
+            .try_acquire(ip(2))
+            .expect("a different IP is unaffected");
+
+        drop(first);
+        let third = limiter
+            .try_acquire(ip(1))
+            .expect("releasing a slot frees it again");
+        drop((second, third, _other));
+        assert_eq!(
+            limiter.counts.len(),
+            0,
+            "counters are removed when the last slot is released"
+        );
+    }
+
+    #[test]
+    fn connection_limiter_zero_cap_rejects_everything() {
+        let limiter = ConnectionLimiter::new(0);
+        assert!(limiter.try_acquire(ip(1)).is_none());
     }
 }

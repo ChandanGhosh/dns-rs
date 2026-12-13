@@ -165,6 +165,11 @@ async fn serve_inner(
         warn!("incoming-num-tcp is 0; TCP, DoT, and DoH listeners are disabled");
     }
     let connections = tcp_capacity.map(|capacity| Arc::new(Semaphore::new(capacity)));
+    // Per-IP fairness on top of the global pool: one address must not be
+    // able to consume every connection slot.
+    let per_ip_connections = Arc::new(ratelimit::ConnectionLimiter::new(
+        ratelimit::MAX_CONNECTIONS_PER_IP,
+    ));
 
     let mut listeners = Vec::new();
     for iface in &config.server.interfaces {
@@ -213,6 +218,7 @@ async fn serve_inner(
                 let shutdown = shutdown.clone();
                 let acceptor = acceptor.clone();
                 let connections = Arc::clone(connections);
+                let per_ip_connections = Arc::clone(&per_ip_connections);
                 tokio::spawn(async move {
                     #[cfg(test)]
                     if take_listener_failure(TEST_LISTENER_DOT) {
@@ -220,8 +226,15 @@ async fn serve_inner(
                         error!(%addr, %error, "DoT listener failed");
                         return;
                     }
-                    if let Err(err) =
-                        dot::run(listener, acceptor, pipeline, shutdown, connections).await
+                    if let Err(err) = dot::run(
+                        listener,
+                        acceptor,
+                        pipeline,
+                        shutdown,
+                        connections,
+                        per_ip_connections,
+                    )
+                    .await
                     {
                         error!(%addr, %err, "DoT listener failed");
                     }
@@ -271,6 +284,7 @@ async fn serve_inner(
                 let acceptor = acceptor.clone();
                 let endpoint = config.server.http_endpoint.clone();
                 let connections = Arc::clone(connections);
+                let per_ip_connections = Arc::clone(&per_ip_connections);
                 tokio::spawn(async move {
                     #[cfg(test)]
                     if take_listener_failure(TEST_LISTENER_DOH) {
@@ -285,6 +299,7 @@ async fn serve_inner(
                         pipeline,
                         shutdown,
                         connections,
+                        per_ip_connections,
                     )
                     .await
                     {
@@ -364,6 +379,7 @@ async fn serve_inner(
                 let pipeline = pipeline.clone();
                 let shutdown = shutdown.clone();
                 let connections = Arc::clone(connections);
+                let per_ip_connections = Arc::clone(&per_ip_connections);
                 tokio::spawn(async move {
                     #[cfg(test)]
                     if take_listener_failure(TEST_LISTENER_TCP) {
@@ -371,7 +387,15 @@ async fn serve_inner(
                         error!(%addr, %error, "TCP listener failed");
                         return;
                     }
-                    if let Err(err) = tcp::run(listener, pipeline, shutdown, connections).await {
+                    if let Err(err) = tcp::run(
+                        listener,
+                        pipeline,
+                        shutdown,
+                        connections,
+                        per_ip_connections,
+                    )
+                    .await
+                    {
                         error!(%addr, %err, "TCP listener failed");
                     }
                 });
