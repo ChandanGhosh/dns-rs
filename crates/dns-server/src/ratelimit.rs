@@ -1,7 +1,7 @@
 //! Response-rate limiting and per-client concurrency limits.
 
 use std::hash::{BuildHasher, Hash};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -10,6 +10,26 @@ use dashmap::DashMap;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_TRACKED_CLIENTS: usize = 65_536;
+
+/// Normalize a client address for limiter keying.
+///
+/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`, produced by dual-stack
+/// listeners for IPv4 clients) collapse to plain IPv4. IPv6 addresses are
+/// aggregated to their /56 network: per-address (/128) limits are useless
+/// when a client can rotate through a /64 of privacy addresses at will,
+/// while a /56 still separates distinct subscriber networks.
+#[must_use]
+pub fn client_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        canonical @ IpAddr::V4(_) => canonical,
+        IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            let mut network = [0u8; 16];
+            network[..8].copy_from_slice(&octets[..8]);
+            IpAddr::V6(Ipv6Addr::from(network))
+        }
+    }
+}
 
 /// Maximum entries examined per eviction pass once a table is over its cap.
 const EVICTION_BATCH: usize = 512;
@@ -155,6 +175,7 @@ impl RateLimiter {
 
     /// Classify `client`'s next query and consume a token when it is allowed.
     pub fn check(&self, client: IpAddr) -> RateDecision {
+        let client = client_key(client);
         let Some(inner) = &self.inner else {
             return RateDecision::Allow;
         };
@@ -304,6 +325,7 @@ impl ConnectionLimiter {
     /// Claim one connection slot for `ip`, or return `None` when the IP is
     /// already at its cap.
     pub fn try_acquire(&self, ip: IpAddr) -> Option<ConnectionPermit> {
+        let ip = client_key(ip);
         let counter = {
             let entry = self.counts.entry(ip).or_default();
             Arc::clone(&entry)
@@ -364,6 +386,7 @@ impl ClientConcurrency {
     /// Try to reserve a slot. Returns `None` when the client or the server as
     /// a whole is already at its limit.
     pub fn try_acquire(&self, client: IpAddr) -> Option<Permit> {
+        let client = client_key(client);
         if self.tracked.load(Ordering::Relaxed) > self.max_clients {
             self.evict_idle();
         }
@@ -855,5 +878,54 @@ mod tests {
     fn connection_limiter_zero_cap_rejects_everything() {
         let limiter = ConnectionLimiter::new(0);
         assert!(limiter.try_acquire(ip(1)).is_none());
+    }
+
+    #[test]
+    fn client_key_collapses_mapped_v4_and_aggregates_v6_to_56() {
+        use std::net::Ipv6Addr;
+
+        let mapped = IpAddr::V6(Ipv6Addr::from([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1,
+        ]));
+        assert_eq!(super::client_key(mapped), ip(1));
+
+        let a = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6));
+        let same_network = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0xff00, 9, 9, 9));
+        let other_network = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 3, 3, 4, 5, 6));
+        assert_eq!(
+            super::client_key(a),
+            super::client_key(same_network),
+            "hosts inside one /56 share a bucket"
+        );
+        assert_ne!(
+            super::client_key(a),
+            super::client_key(other_network),
+            "different /56 networks stay separate"
+        );
+    }
+
+    #[test]
+    fn rate_limiter_shares_buckets_across_a_v6_56_and_mapped_v4() {
+        use std::net::Ipv6Addr;
+
+        let limiter = RateLimiter::with_max_clients(1, 0, 16);
+        let host_a = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6));
+        let host_b = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 7, 8, 9, 10));
+        assert_eq!(limiter.check(host_a), RateDecision::Allow);
+        assert_eq!(
+            limiter.check(host_b),
+            RateDecision::Drop,
+            "rotating privacy addresses inside one /56 share the bucket"
+        );
+
+        let mapped = IpAddr::V6(Ipv6Addr::from([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 7,
+        ]));
+        assert_eq!(limiter.check(ip(7)), RateDecision::Allow);
+        assert_eq!(
+            limiter.check(mapped),
+            RateDecision::Drop,
+            "an IPv4-mapped twin shares the plain IPv4 bucket"
+        );
     }
 }

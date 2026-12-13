@@ -77,10 +77,12 @@ pub async fn run(
                         };
                         let pipeline = pipeline.clone();
                         let pool = pool.clone();
+                        let conn_shutdown = shutdown.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             let _per_ip_permit = per_ip_permit;
-                            serve_connection(stream, client, pipeline, Transport::Tcp, pool).await;
+                            serve_connection(stream, client, pipeline, Transport::Tcp, pool, conn_shutdown)
+                                .await;
                         });
                     }
                     Err(err) => {
@@ -162,6 +164,7 @@ pub async fn serve_connection<S>(
     pipeline: PipelineHandle,
     transport: Transport,
     pool: BufferPool,
+    shutdown: CancellationToken,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -175,6 +178,7 @@ pub async fn serve_connection<S>(
         WRITE_TIMEOUT,
         MAX_TCP_MESSAGE,
         MAX_QUERIES_PER_CONNECTION,
+        shutdown,
     )
     .await
 }
@@ -431,6 +435,7 @@ async fn serve_connection_with_timeouts<S>(
     write_timeout: Duration,
     max_message: usize,
     max_queries_per_connection: usize,
+    shutdown: CancellationToken,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -497,6 +502,10 @@ async fn serve_connection_with_timeouts<S>(
                 }
                 tokio::select! {
                     biased;
+                    _ = shutdown.cancelled() => {
+                        conn_cancel.cancel();
+                        break None;
+                    }
                     result = &mut query_fut => break Some(result),
                     outcome = std::future::poll_fn(|cx| frame_reader.poll_next(&mut stream, cx)) => {
                         let frame_arrived = matches!(outcome, ReadOutcome::Frame(_));
@@ -544,6 +553,10 @@ async fn serve_connection_with_timeouts<S>(
         // No frame in hand: wait for the next frame or a completion.
         tokio::select! {
             biased;
+            _ = shutdown.cancelled(), if !read_done => {
+                conn_cancel.cancel();
+                read_done = true;
+            }
             joined = in_flight.join_next(), if !in_flight.is_empty() => {
                 match joined {
                     Some(Ok(Some((payload, close_after)))) => {
@@ -705,6 +718,7 @@ mod tests {
                 Duration::from_millis(200),
                 MAX_TCP_MESSAGE,
                 usize::MAX,
+                CancellationToken::new(),
             ),
         )
         .await
@@ -1087,6 +1101,7 @@ mod tests {
                 Duration::from_millis(200),
                 1_000,
                 usize::MAX,
+                CancellationToken::new(),
             ),
         )
         .await
@@ -1116,6 +1131,7 @@ mod tests {
                 Duration::from_millis(20),
                 MAX_TCP_MESSAGE,
                 usize::MAX,
+                CancellationToken::new(),
             ),
         )
         .await
@@ -1138,6 +1154,7 @@ mod tests {
                 Duration::from_millis(20),
                 1_000,
                 usize::MAX,
+                CancellationToken::new(),
             ),
         )
         .await
@@ -1206,6 +1223,7 @@ mod tests {
                 Duration::from_millis(20),
                 MAX_TCP_MESSAGE,
                 usize::MAX,
+                CancellationToken::new(),
             ),
         )
         .await
@@ -1233,6 +1251,7 @@ mod tests {
                 Duration::from_millis(20),
                 1_000,
                 usize::MAX,
+                CancellationToken::new(),
             ),
         )
         .await
@@ -1295,6 +1314,7 @@ mod tests {
                 Duration::from_millis(200),
                 MAX_TCP_MESSAGE,
                 2,
+                CancellationToken::new(),
             ),
         )
         .await

@@ -174,8 +174,9 @@ impl AutoTrustAnchor {
         // must be consumed rather than applied to the previous kept key.
         let mut skip_state_line = false;
 
-        for (index, raw_line) in text.lines().enumerate() {
-            let line = raw_line.trim();
+        for (line_number, joined) in crate::trust::logical_lines(text) {
+            let index = line_number - 1;
+            let line = joined.trim();
             if line.is_empty() {
                 continue;
             }

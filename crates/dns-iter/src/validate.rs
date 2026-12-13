@@ -452,12 +452,63 @@ impl IteratorResolver {
             rrset.push(record.clone());
         }
 
+        // Synthesised CNAMEs (RFC 6672) carry no signature of their own;
+        // their trust comes from the DNAME that produced them. Map each
+        // such CNAME RRset key to its DNAME RRset key so it can inherit
+        // that verdict.
+        let mut synthesised: HashMap<(&Name, u16), (&Name, u16)> = HashMap::new();
+        for (key, rrset) in &rrsets {
+            if key.1 != u16::from(RecordType::CNAME) {
+                continue;
+            }
+            for record in rrset {
+                let RData::CNAME(target) = &record.data else {
+                    continue;
+                };
+                for (dname_key, dname_rrset) in &rrsets {
+                    if dname_key.1 != u16::from(RecordType::DNAME) {
+                        continue;
+                    }
+                    for dname_record in dname_rrset {
+                        let Some(dname_target) = crate::scrub::dname_target_of(dname_record) else {
+                            continue;
+                        };
+                        if crate::scrub::dname_substitute(&dname_record.name, &dname_target, key.0)
+                            == Some(target.0.clone())
+                        {
+                            synthesised.insert(*key, *dname_key);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut outcomes: HashMap<(&Name, u16), Security> = HashMap::new();
+        let mut deferred: Vec<(&Name, u16)> = Vec::new();
         for key in order {
             let rrset = rrsets.get(&key).map_or_default(Vec::as_slice);
             let signatures = signatures.get(&key).map_or_default(Vec::as_slice);
+            if signatures.is_empty() && synthesised.contains_key(&key) {
+                deferred.push(key);
+                continue;
+            }
             let outcome = self
                 .validate_rrset(rrset, signatures, key.0, &answer, context.clone(), now)
                 .await;
+            outcomes.insert(key, outcome.clone());
+            result = combine(result, outcome);
+            validated = true;
+        }
+        for key in deferred {
+            let outcome = match synthesised.get(&key).and_then(|dk| outcomes.get(dk)) {
+                Some(Security::Secure) => Security::Secure,
+                Some(other) => other.clone(),
+                None => {
+                    let rrset = rrsets.get(&key).map_or_default(Vec::as_slice);
+                    self.validate_rrset(rrset, &[], key.0, &answer, context.clone(), now)
+                        .await
+                }
+            };
             result = combine(result, outcome);
             validated = true;
         }
@@ -823,18 +874,21 @@ impl IteratorResolver {
                     .iter()
                     .find_map(|record| rrsig_of(record).map(|sig| sig.input().signer_name.clone()))
                 else {
-                    return ZoneStatus::bogus(BogusReason::MissingSignature);
+                    return self.cached_bogus(&zone, BogusReason::MissingSignature);
                 };
                 // A DS RRset is signed by the parent zone. Following a signer
                 // at or below this zone would recurse without making progress.
                 if parent_name == zone || !parent_name.zone_of(&zone) {
-                    return ZoneStatus::bogus(BogusReason::Malformed);
+                    return self.cached_bogus(&zone, BogusReason::Malformed);
                 }
                 let parent = self
                     .zone_status(parent_name, context.clone(), depth + 1)
                     .await;
                 if parent.security != Security::Secure {
-                    return parent;
+                    return match &parent.security {
+                        Security::Bogus(reason) => self.cached_bogus(&zone, reason.clone()),
+                        _ => parent,
+                    };
                 }
                 if let Err(error) = verify_rrset_with_budget(
                     &ds_records,
@@ -843,7 +897,7 @@ impl IteratorResolver {
                     unix_now(),
                     context.budget.crypto(),
                 ) {
-                    return ZoneStatus::bogus(error.into());
+                    return self.cached_bogus(&zone, error.into());
                 }
 
                 let key_response = match self
@@ -856,7 +910,7 @@ impl IteratorResolver {
                 let keys = records_of(&key_response.answers, &zone, RecordType::DNSKEY);
                 let key_signatures = sigs_for(&key_response.answers, &zone, RecordType::DNSKEY);
                 if keys.is_empty() {
-                    return ZoneStatus::bogus(BogusReason::MissingKey);
+                    return self.cached_bogus(&zone, BogusReason::MissingKey);
                 }
                 match verify_dnskey_with_ds_with_budget(
                     &zone,
@@ -871,7 +925,7 @@ impl IteratorResolver {
                         self.cache_zone(&zone, &status);
                         status
                     }
-                    Err(error) => ZoneStatus::bogus(error.into()),
+                    Err(error) => self.cached_bogus(&zone, error.into()),
                 }
             } else {
                 // No DS: the parent must prove the delegation is unsigned, and
@@ -982,6 +1036,18 @@ impl IteratorResolver {
         self.resolve_inner(name.clone(), qtype, sub_context)
             .await
             .map(|answer| answer.message)
+    }
+
+    /// Cache a bogus verdict briefly so repeated queries for a bogus zone
+    /// do not refetch its DS and DNSKEY RRsets every time. Fetch failures
+    /// are deliberately not cached (see the call sites), so recovery after
+    /// an outage is immediate.
+    fn cached_bogus(&self, zone: &Name, reason: BogusReason) -> ZoneStatus {
+        let status = ZoneStatus::bogus(reason);
+        if let Ok(mut cache) = self.zones.lock() {
+            cache.insert(zone, status.clone(), MIN_ZONE_STATUS_TTL);
+        }
+        status
     }
 
     fn cache_zone(&self, zone: &Name, status: &ZoneStatus) {
@@ -1170,7 +1236,7 @@ fn nsec_proof(
             .iter()
             .find(|(record, nsec)| record.name == *qname && nsec_proves_nodata(nsec, qtype))
         else {
-            return Err(DnssecError::DenialOfExistence);
+            return nsec_wildcard_nodata_proof(nsecs, qname, qtype, zone);
         };
         // A DS NODATA whose NSEC has NS but no DS is an unsigned delegation.
         if qtype == RecordType::DS {
@@ -1220,6 +1286,47 @@ fn nsec_proof(
     }
 }
 
+/// Wildcard NODATA proof (RFC 4035 section 3.1.3.4): the name matches a
+/// wildcard that exists but has no data of `qtype`. Requires the closest
+/// encloser, a covering NSEC for the next closer name, and an exact NSEC
+/// at the wildcard owner whose bitmap lacks `qtype`.
+fn nsec_wildcard_nodata_proof(
+    nsecs: &[(&Record, &dns_proto::NSEC)],
+    qname: &Name,
+    qtype: RecordType,
+    zone: &Name,
+) -> Result<Proof, DnssecError> {
+    let Some(closest) = nsec_closest_encloser(qname, nsecs) else {
+        return Err(DnssecError::DenialOfExistence);
+    };
+    if nsecs.iter().any(|(record, nsec)| {
+        record.name == closest
+            && (nsec_is_ancestor_delegation(record, nsec, zone) || nsec_has_dname(nsec))
+    }) {
+        return Err(DnssecError::DenialOfExistence);
+    }
+    let Some(next_closer) = next_closer(qname, &closest) else {
+        return Err(DnssecError::DenialOfExistence);
+    };
+    let next_covered = nsecs.iter().any(|(record, nsec)| {
+        nsec_covers(&record.name, nsec.next_domain_name(), &next_closer)
+            && !nsec_denies_subdomain(record, nsec, &next_closer, zone)
+    });
+    if !next_covered {
+        return Err(DnssecError::DenialOfExistence);
+    }
+    let Some(wildcard) = wildcard_name(&closest) else {
+        return Err(DnssecError::DenialOfExistence);
+    };
+    let Some((_, wildcard_nsec)) = nsecs.iter().find(|(record, _)| record.name == wildcard) else {
+        return Err(DnssecError::DenialOfExistence);
+    };
+    if !nsec_proves_nodata(wildcard_nsec, qtype) {
+        return Err(DnssecError::DenialOfExistence);
+    }
+    Ok(Proof::Secure)
+}
+
 /// Whether an NSEC is barred from denying `name` because `name` is at or
 /// below a delegation point or DNAME owner (RFC 6840 section 4.1).
 fn nsec_denies_subdomain(
@@ -1242,7 +1349,74 @@ fn nsec_is_ancestor_delegation(record: &Record, nsec: &dns_proto::NSEC, zone: &N
     nsec_is_delegation(nsec) && record.name != *zone
 }
 
+/// Result of a closest-encloser proof (RFC 5155 sections 7.2.4 and 8.6).
+struct ClosestEncloserProof {
+    /// Longest ancestor of the query name with an exact NSEC3 match.
+    closest: Name,
+    /// Whether the NSEC3 covering the next closer name has Opt-Out set.
+    covering_opt_out: bool,
+}
+
+/// Prove the closest encloser of `qname` and that the next closer name does
+/// not exist, per RFC 5155 section 8.3.
+fn nsec3_closest_encloser_proof(
+    nsec3s: &[(&Record, &dns_proto::NSEC3)],
+    qname: &Name,
+    iterations: u16,
+    salt: &[u8],
+    max_iterations: u16,
+) -> Result<ClosestEncloserProof, DnssecError> {
+    let mut closest = None;
+    for ancestor in ancestors(qname).into_iter().skip(1) {
+        let ancestor_hash = nsec3_hash(&ancestor, iterations, salt, max_iterations)?;
+        if let Some((_, nsec3)) = nsec3s.iter().find(|(record, _)| {
+            nsec3_owner_hash(record).as_deref() == Some(ancestor_hash.as_slice())
+        }) {
+            // RFC 5155 section 8.3: the matching NSEC3 must come from the
+            // proper zone. A DNAME bit, or NS without SOA, means the name is
+            // a redirection point or a zone cut whose descendants this record
+            // cannot deny.
+            if nsec3_is_delegation(nsec3) || nsec3_has_dname(nsec3) {
+                return Err(DnssecError::DenialOfExistence);
+            }
+            closest = Some(ancestor);
+            break;
+        }
+    }
+    let closest = closest.ok_or(DnssecError::DenialOfExistence)?;
+
+    let next_closer = next_closer(qname, &closest).ok_or(DnssecError::DenialOfExistence)?;
+    let next_hash = nsec3_hash(&next_closer, iterations, salt, max_iterations)?;
+    let Some((_, next_record)) = nsec3s.iter().find(|(record, nsec3)| {
+        let owner = nsec3_owner_hash(record).unwrap_or_default();
+        nsec3_covers(&owner, nsec3.next_hashed_owner_name(), &next_hash) && !nsec3_has_dname(nsec3)
+    }) else {
+        return Err(DnssecError::DenialOfExistence);
+    };
+
+    Ok(ClosestEncloserProof {
+        closest,
+        covering_opt_out: next_record.opt_out(),
+    })
+}
+
 fn nsec3_proof(
+    nsec3s: &[(&Record, &dns_proto::NSEC3)],
+    qname: &Name,
+    qtype: RecordType,
+    rcode: ResponseCode,
+    max_iterations: u16,
+) -> Result<Proof, DnssecError> {
+    // RFC 9276 section 3.2: a denial proof whose NSEC3 iteration count
+    // exceeds the validator limit is treated as insecure, not bogus. The
+    // limit still bounds the hashing work performed.
+    match nsec3_proof_inner(nsec3s, qname, qtype, rcode, max_iterations) {
+        Err(DnssecError::IterationLimit) => Ok(Proof::Insecure),
+        other => other,
+    }
+}
+
+fn nsec3_proof_inner(
     nsec3s: &[(&Record, &dns_proto::NSEC3)],
     qname: &Name,
     qtype: RecordType,
@@ -1273,63 +1447,45 @@ fn nsec3_proof(
             }
             return Ok(Proof::Secure);
         }
-        // An opt-out NSEC3 span covering an existing delegation proves that
-        // the delegation is unsigned (RFC 5155 section 7.2.4). A DNAME bit
-        // bars the record from denying names below its original owner.
-        if qtype == RecordType::DS
-            && nsec3s.iter().any(|(record, nsec3)| {
-                nsec3.opt_out()
-                    && !nsec3_has_dname(nsec3)
-                    && nsec3_covers(
-                        &nsec3_owner_hash(record).unwrap_or_default(),
-                        nsec3.next_hashed_owner_name(),
-                        &hash,
-                    )
-            })
-        {
-            return Ok(Proof::Insecure);
+
+        if qtype == RecordType::DS {
+            // Opt-out span covering the delegation (RFC 5155 sections 7.2.4
+            // and 8.6): insecure only with a closest provable encloser proof
+            // whose next closer name falls in an opt-out span. A covering
+            // record alone could be forged to evade validation for a signed
+            // delegation inside the span.
+            let proof =
+                nsec3_closest_encloser_proof(nsec3s, qname, iterations, salt, max_iterations)?;
+            return if proof.covering_opt_out {
+                Ok(Proof::Insecure)
+            } else {
+                Err(DnssecError::DenialOfExistence)
+            };
         }
-        return Err(DnssecError::DenialOfExistence);
+
+        // Wildcard NODATA (RFC 5155 section 7.2.5): the name matches a
+        // wildcard that exists but has no data of `qtype`.
+        let proof = nsec3_closest_encloser_proof(nsec3s, qname, iterations, salt, max_iterations)?;
+        let wildcard = wildcard_name(&proof.closest).ok_or(DnssecError::DenialOfExistence)?;
+        let wildcard_hash = nsec3_hash(&wildcard, iterations, salt, max_iterations)?;
+        let Some((_, wildcard_nsec3)) = nsec3s.iter().find(|(record, _)| {
+            nsec3_owner_hash(record).as_deref() == Some(wildcard_hash.as_slice())
+        }) else {
+            return Err(DnssecError::DenialOfExistence);
+        };
+        if !nsec3_proves_nodata(wildcard_nsec3, qtype) || nsec3_has_dname(wildcard_nsec3) {
+            return Err(DnssecError::DenialOfExistence);
+        }
+        return Ok(if proof.covering_opt_out {
+            Proof::Insecure
+        } else {
+            Proof::Secure
+        });
     }
 
-    // The closest encloser is the first ancestor with a matching NSEC3 owner.
-    // Hash each ancestor with the same checked helper so the iteration limit
-    // applies to every hash in the proof.
-    let mut closest = None;
-    for ancestor in ancestors(qname).into_iter().skip(1) {
-        let ancestor_hash = nsec3_hash(&ancestor, iterations, salt, max_iterations)?;
-        if let Some((_, nsec3)) = nsec3s.iter().find(|(record, _)| {
-            nsec3_owner_hash(record).as_deref() == Some(ancestor_hash.as_slice())
-        }) {
-            // RFC 5155 section 8.3: the matching NSEC3 must come from the
-            // proper zone. A DNAME bit, or NS without SOA, means the name is
-            // a redirection point or a zone cut whose descendants this record
-            // cannot deny.
-            if nsec3_is_delegation(nsec3) || nsec3_has_dname(nsec3) {
-                return Err(DnssecError::DenialOfExistence);
-            }
-            closest = Some(ancestor);
-            break;
-        }
-    }
-    let Some(closest) = closest else {
-        return Err(DnssecError::DenialOfExistence);
-    };
+    let proof = nsec3_closest_encloser_proof(nsec3s, qname, iterations, salt, max_iterations)?;
 
-    let Some(next_closer) = next_closer(qname, &closest) else {
-        return Err(DnssecError::DenialOfExistence);
-    };
-    let next_hash = nsec3_hash(&next_closer, iterations, salt, max_iterations)?;
-    let Some((_, next_record)) = nsec3s.iter().find(|(record, nsec3)| {
-        let owner = nsec3_owner_hash(record).unwrap_or_default();
-        nsec3_covers(&owner, nsec3.next_hashed_owner_name(), &next_hash) && !nsec3_has_dname(nsec3)
-    }) else {
-        return Err(DnssecError::DenialOfExistence);
-    };
-
-    let Some(wildcard) = wildcard_name(&closest) else {
-        return Err(DnssecError::DenialOfExistence);
-    };
+    let wildcard = wildcard_name(&proof.closest).ok_or(DnssecError::DenialOfExistence)?;
     let wildcard_hash = nsec3_hash(&wildcard, iterations, salt, max_iterations)?;
     let wildcard_covered = nsec3s.iter().any(|(record, nsec3)| {
         let owner = nsec3_owner_hash(record).unwrap_or_default();
@@ -1340,7 +1496,7 @@ fn nsec3_proof(
         return Err(DnssecError::DenialOfExistence);
     }
 
-    if next_record.opt_out() {
+    if proof.covering_opt_out {
         Ok(Proof::Insecure)
     } else {
         Ok(Proof::Secure)
@@ -2301,7 +2457,7 @@ mod tests {
             Ok(Proof::Secure)
         );
 
-        let opt_out = nsec3(Nsec3Spec {
+        let mut opt_out = nsec3(Nsec3Spec {
             zone: &zone,
             owner_hash: &[0; 20],
             next_hash: &[0xff; 20],
@@ -2312,6 +2468,26 @@ mod tests {
             signer: &key,
             now: now(),
         });
+        // RFC 5155 section 8.6: the opt-out span alone is not proof; the
+        // closest provable encloser (here the zone apex) must match too.
+        let apex_hash =
+            dns_dnssec::nsec3_hash(&zone, 0, &[], MAX_NSEC3_ITERATIONS).expect("apex hash");
+        opt_out.extend(nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &apex_hash,
+            next_hash: &[0xff; 20],
+            types: &[
+                RecordType::SOA,
+                RecordType::NS,
+                RecordType::RRSIG,
+                RecordType::NSEC3,
+            ],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        }));
         let opt_out_records: Vec<_> = opt_out
             .iter()
             .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
@@ -2350,7 +2526,7 @@ mod tests {
                 ResponseCode::NoError,
                 MAX_NSEC3_ITERATIONS
             ),
-            Err(DnssecError::IterationLimit)
+            Ok(Proof::Insecure)
         );
     }
 
@@ -2432,6 +2608,150 @@ mod tests {
                 MAX_NSEC3_ITERATIONS
             ),
             Ok(Proof::Insecure)
+        );
+    }
+
+    #[test]
+    fn nsec_wildcard_nodata_proves_secure() {
+        let zone = n("example.com.");
+        let make = |wildcard_types: Vec<RecordType>| {
+            let records = [
+                Record::from_rdata(
+                    n("example.com."),
+                    300,
+                    RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                        n("*.example.com."),
+                        vec![
+                            RecordType::SOA,
+                            RecordType::NS,
+                            RecordType::RRSIG,
+                            RecordType::NSEC,
+                        ],
+                    ))),
+                ),
+                Record::from_rdata(
+                    n("*.example.com."),
+                    300,
+                    RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                        n("a.example.com."),
+                        wildcard_types,
+                    ))),
+                ),
+                Record::from_rdata(
+                    n("a.example.com."),
+                    300,
+                    RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                        n("zzz.example.com."),
+                        vec![RecordType::A, RecordType::RRSIG, RecordType::NSEC],
+                    ))),
+                ),
+            ];
+            let nsecs: Vec<_> = records
+                .iter()
+                .filter_map(|record| dns_dnssec::nsec_of(record).map(|data| (record, data)))
+                .collect();
+            nsec_proof(
+                &nsecs,
+                &n("www.example.com."),
+                RecordType::AAAA,
+                ResponseCode::NoError,
+                &zone,
+            )
+        };
+
+        assert_eq!(
+            make(vec![RecordType::A, RecordType::RRSIG, RecordType::NSEC]),
+            Ok(Proof::Secure),
+            "wildcard exists but has no AAAA"
+        );
+        assert_eq!(
+            make(vec![
+                RecordType::A,
+                RecordType::AAAA,
+                RecordType::RRSIG,
+                RecordType::NSEC,
+            ]),
+            Err(DnssecError::DenialOfExistence),
+            "wildcard with AAAA cannot prove AAAA NODATA"
+        );
+    }
+
+    #[test]
+    fn nsec3_wildcard_nodata_proves_secure() {
+        let key = TestKey::new("example.com.", 257);
+        let zone = n("example.com.");
+        let closest_hash =
+            dns_dnssec::nsec3_hash(&zone, 0, &[], MAX_NSEC3_ITERATIONS).expect("closest hash");
+        let wildcard_hash =
+            dns_dnssec::nsec3_hash(&n("*.example.com."), 0, &[], MAX_NSEC3_ITERATIONS)
+                .expect("wildcard hash");
+
+        let make = |wildcard_types: &'static [RecordType]| {
+            let mut records = nsec3(Nsec3Spec {
+                zone: &zone,
+                owner_hash: &closest_hash,
+                next_hash: &closest_hash,
+                types: &[
+                    RecordType::SOA,
+                    RecordType::NS,
+                    RecordType::RRSIG,
+                    RecordType::NSEC3,
+                ],
+                opt_out: false,
+                iterations: 0,
+                salt: &[],
+                signer: &key,
+                now: now(),
+            });
+            records.extend(nsec3(Nsec3Spec {
+                zone: &zone,
+                owner_hash: &wildcard_hash,
+                next_hash: &wildcard_hash,
+                types: wildcard_types,
+                opt_out: false,
+                iterations: 0,
+                salt: &[],
+                signer: &key,
+                now: now(),
+            }));
+            records.extend(nsec3(Nsec3Spec {
+                zone: &zone,
+                owner_hash: &[0; 20],
+                next_hash: &[0xff; 20],
+                types: &[RecordType::NS],
+                opt_out: false,
+                iterations: 0,
+                salt: &[],
+                signer: &key,
+                now: now(),
+            }));
+            let nsec3s: Vec<_> = records
+                .iter()
+                .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+                .collect();
+            nsec3_proof(
+                &nsec3s,
+                &n("www.example.com."),
+                RecordType::AAAA,
+                ResponseCode::NoError,
+                MAX_NSEC3_ITERATIONS,
+            )
+        };
+
+        assert_eq!(
+            make(&[RecordType::A, RecordType::RRSIG, RecordType::NSEC3]),
+            Ok(Proof::Secure),
+            "wildcard exists but has no AAAA"
+        );
+        assert_eq!(
+            make(&[
+                RecordType::A,
+                RecordType::AAAA,
+                RecordType::RRSIG,
+                RecordType::NSEC3,
+            ]),
+            Err(DnssecError::DenialOfExistence),
+            "wildcard with AAAA cannot prove AAAA NODATA"
         );
     }
 

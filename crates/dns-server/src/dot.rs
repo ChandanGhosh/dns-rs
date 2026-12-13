@@ -73,6 +73,7 @@ async fn run_with_handshake_timeout(
                         let acceptor = acceptor.clone();
                         let pipeline = pipeline.clone();
                         let pool = pool.clone();
+                        let conn_shutdown = shutdown.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             let _per_ip_permit = per_ip_permit;
@@ -92,8 +93,15 @@ async fn run_with_handshake_timeout(
                                     return;
                                 }
                             };
-                            tcp::serve_connection(stream, client, pipeline, Transport::Tls, pool)
-                                .await;
+                            tcp::serve_connection(
+                                stream,
+                                client,
+                                pipeline,
+                                Transport::Tls,
+                                pool,
+                                conn_shutdown,
+                            )
+                            .await;
                         });
                     }
                     Err(error) => {

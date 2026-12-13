@@ -15,7 +15,7 @@ use std::fmt;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::time::timeout;
+use tokio::time::timeout_at;
 
 /// An upstream DNS transport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,16 +76,19 @@ pub(crate) async fn exchange<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // One deadline for the whole exchange: write, length read, and body read
+    // share it instead of each getting a full timeout of their own.
+    let deadline = tokio::time::Instant::now() + dur;
     let mut out = Vec::with_capacity(query.len() + 2);
     out.push((query.len() >> 8) as u8);
     out.push(query.len() as u8);
     out.extend_from_slice(query);
-    timeout(dur, stream.write_all(&out))
+    timeout_at(deadline, stream.write_all(&out))
         .await
         .map_err(|_| ClientError::Timeout)??;
 
     let mut lenbuf = [0u8; 2];
-    timeout(dur, stream.read_exact(&mut lenbuf))
+    timeout_at(deadline, stream.read_exact(&mut lenbuf))
         .await
         .map_err(|_| ClientError::Timeout)??;
     let len = usize::from(u16::from_be_bytes(lenbuf));
@@ -93,7 +96,7 @@ where
         return Err(ClientError::Truncated);
     }
     let mut response = vec![0u8; len];
-    timeout(dur, stream.read_exact(&mut response))
+    timeout_at(deadline, stream.read_exact(&mut response))
         .await
         .map_err(|_| ClientError::Timeout)??;
     Ok(response)

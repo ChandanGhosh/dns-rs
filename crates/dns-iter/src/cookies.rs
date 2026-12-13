@@ -96,10 +96,12 @@ impl CookieJar {
         let Some(EdnsOption::Unknown(_, data)) = edns.option(EDNS_COOKIE) else {
             return !expects_cookie;
         };
-        if data.len() < 8 || data.len() > 40 {
+        // RFC 7873: the option is the 8-byte client cookie alone, or plus a
+        // server cookie of 8 to 32 bytes. Anything between is malformed.
+        if !(data.len() == 8 || (16..=40).contains(&data.len())) {
             return false;
         }
-        if data[..8] != self.client_cookie(server) {
+        if !constant_time_eq(&data[..8], &self.client_cookie(server)) {
             return false;
         }
         if data.len() > 8
@@ -116,6 +118,17 @@ impl CookieJar {
             cookies.insert(server, data[8..].to_vec());
         }
         true
+    }
+
+    /// Forget any stored server cookie for `server`.
+    ///
+    /// Used after a BADCOOKIE reply that carried no usable cookie: the next
+    /// query goes out with the client cookie only, prompting the server to
+    /// issue a fresh one (RFC 7873 section 5.3).
+    pub fn forget_server_cookie(&self, server: SocketAddr) {
+        if let Ok(mut cookies) = self.server_cookies.lock() {
+            cookies.remove(&server);
+        }
     }
 
     /// Produce a stateless server cookie for a downstream client.
@@ -145,8 +158,22 @@ impl CookieJar {
         let mut input = Self::ip_bytes(client);
         input.extend_from_slice(client_cookie);
         let mac = self.mac(&input);
-        data[8..] == mac[..SERVER_COOKIE_LEN]
+        constant_time_eq(&data[8..], &mac[..SERVER_COOKIE_LEN])
     }
+}
+
+/// Constant-time slice equality for cookie comparisons.
+///
+/// Length mismatch still returns early; cookie lengths are not secret.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 #[cfg(test)]
@@ -214,6 +241,26 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_a_server_cookie_drops_its_server_part() {
+        let jar = CookieJar::new(b"test-secret");
+        let mut data = jar.client_cookie(server()).to_vec();
+        data.extend_from_slice(&[7u8; 8]);
+        let mut edns = Edns::new();
+        edns.options_mut().insert(EdnsOption::Unknown(10, data));
+        assert!(jar.validate_response(server(), Some(&edns)));
+        let EdnsOption::Unknown(_, sent) = jar.option_for(server()) else {
+            panic!("cookie option expected");
+        };
+        assert_eq!(sent.len(), 16);
+
+        jar.forget_server_cookie(server());
+        let EdnsOption::Unknown(_, sent) = jar.option_for(server()) else {
+            panic!("cookie option expected");
+        };
+        assert_eq!(sent.len(), 8, "only the client cookie remains");
+    }
+
+    #[test]
     fn downstream_cookie_round_trips() {
         let jar = CookieJar::new(b"test-secret");
         let client = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
@@ -272,7 +319,7 @@ mod tests {
         let jar = CookieJar::new(b"test-secret");
         let client = jar.client_cookie(server());
 
-        for length in [7, 41] {
+        for length in [7, 9, 15, 41] {
             let mut data = client.to_vec();
             data.resize(length, 7);
             let mut edns = Edns::new();

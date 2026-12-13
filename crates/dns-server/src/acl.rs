@@ -51,7 +51,9 @@ impl From<AccessAction> for Decision {
 /// The scan is linear because configurations contain a handful of rules; it
 /// allocates nothing and runs once per query.
 pub fn check(config: &Config, addr: &SocketAddr) -> Decision {
-    let ip = addr.ip();
+    // Dual-stack listeners report IPv4 clients as IPv4-mapped IPv6; fold
+    // them back so IPv4 rules match.
+    let ip = addr.ip().to_canonical();
     let mut best: Option<(u8, Decision)> = None;
     for rule in &config.server.access_control {
         if !rule.network.contains(&ip) {
@@ -130,6 +132,24 @@ mod tests {
         assert_eq!(
             check(&config, &client([192, 0, 2, 5])),
             Decision::AllowSetrd
+        );
+    }
+
+    #[test]
+    fn ipv4_mapped_addresses_match_ipv4_rules() {
+        use std::net::Ipv6Addr;
+
+        let config = with_rules(&["192.168.1.0/24 deny"]);
+        let mapped = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::from([
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 10,
+            ])),
+            1234,
+        );
+        assert_eq!(
+            check(&config, &mapped),
+            Decision::Deny,
+            "dual-stack listeners report IPv4 clients as mapped IPv6"
         );
     }
 

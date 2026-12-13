@@ -401,6 +401,16 @@ pub fn verify_dnskey_with_ds_with_budget(
     now: u64,
     budget: &CryptoBudget,
 ) -> Result<(), DnssecError> {
+    // RFC 4509 section 3: when a SHA-256 DS exists for a key, SHA-1 DS
+    // records for the same key must be ignored (SHA-1 collision attacks on
+    // the weaker digest must not bypass the stronger one).
+    let sha256_keys: Vec<(u16, Algorithm)> = ds_records
+        .iter()
+        .filter_map(|record| ds_of(record))
+        .filter(|ds| ds.digest_type() == DigestType::SHA256)
+        .map(|ds| (ds.key_tag(), ds.algorithm()))
+        .collect();
+
     let mut saw_ds = false;
     let mut last_error = DnssecError::MissingKey;
     let mut examined = 0usize;
@@ -409,6 +419,11 @@ pub fn verify_dnskey_with_ds_with_budget(
             continue;
         };
         saw_ds = true;
+        if ds.digest_type() == DigestType::SHA1
+            && sha256_keys.contains(&(ds.key_tag(), ds.algorithm()))
+        {
+            continue;
+        }
         for key_record in keys {
             if examined >= MAX_DS_KEY_PAIRS {
                 return Err(DnssecError::WorkBudget);
@@ -665,7 +680,7 @@ pub fn digest_supported(digest: DigestType) -> bool {
 #[cfg(test)]
 mod tests {
     use dns_proto::{
-        Algorithm, DNSKEY, DNSSECRData, DigestType, NSEC, NSEC3, Name, Nsec3HashAlgorithm,
+        Algorithm, DNSKEY, DNSSECRData, DS, DigestType, NSEC, NSEC3, Name, Nsec3HashAlgorithm,
         PublicKey, PublicKeyBuf, RData, RRSIG, Record, RecordType, SerialNumber, SigInput, TBS,
     };
     use ring::rand::SystemRandom;
@@ -1508,6 +1523,56 @@ mod tests {
         verify_rrset_with_budget(&rrset, signatures, keys, now, &one)
             .expect("one verification fits the budget");
         assert_eq!(one.remaining(), 0);
+    }
+
+    #[test]
+    fn sha1_ds_is_ignored_when_sha256_ds_exists_for_the_same_key() {
+        let key = TestKey::new("example.com.", 257);
+        let zone = name("example.com.");
+        let keys = vec![key.record.clone()];
+        let signature = key.sign(&keys, NOW);
+        let good_sha1 = ds_record(&zone, &key.dnskey, DigestType::SHA1);
+
+        // Correct SHA-1 alone validates.
+        verify_dnskey_with_ds_with_budget(
+            &zone,
+            &keys,
+            std::slice::from_ref(&signature),
+            std::slice::from_ref(&good_sha1),
+            u64::from(NOW),
+            &CryptoBudget::unlimited(),
+        )
+        .expect("SHA-1 DS alone validates");
+
+        // A wrong SHA-256 DS for the same key presence disables the SHA-1
+        // DS (RFC 4509 section 3), so validation must fail.
+        let mut wrong_digest = key
+            .dnskey
+            .to_digest(&zone, DigestType::SHA256)
+            .expect("digest")
+            .as_ref()
+            .to_vec();
+        wrong_digest[0] ^= 1;
+        let wrong_sha256 = Record::from_rdata(
+            zone.clone(),
+            3600,
+            RData::DNSSEC(DNSSECRData::DS(DS::new(
+                key.dnskey.calculate_key_tag().expect("key tag"),
+                key.dnskey.public_key().algorithm(),
+                DigestType::SHA256,
+                wrong_digest,
+            ))),
+        );
+        let err = verify_dnskey_with_ds_with_budget(
+            &zone,
+            &keys,
+            std::slice::from_ref(&signature),
+            &[good_sha1, wrong_sha256],
+            u64::from(NOW),
+            &CryptoBudget::unlimited(),
+        )
+        .expect_err("SHA-1 must not rescue a failed SHA-256 DS");
+        assert_eq!(err, DnssecError::MissingKey);
     }
 
     #[test]

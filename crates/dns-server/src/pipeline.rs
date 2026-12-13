@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use dns_cache::{
-    CacheHitMeta, CacheStats, CoalesceStats, DEFAULT_STALE_TTL, InfraCache, LeaderOutcome,
-    MessageCache, QueryKey, QueryRegistry, RegistryEntry, RrsetCache, WireRequest,
+    CacheHitMeta, CacheStats, CoalesceStats, InfraCache, LeaderOutcome, MessageCache, QueryKey,
+    QueryRegistry, RegistryEntry, RrsetCache, WireRequest,
 };
 use dns_config::{Config, ForwardTarget};
 use dns_control::{TransportCounts, UpstreamStats};
@@ -787,12 +787,13 @@ impl QueryPipeline {
     /// Build a pipeline from `config`.
     pub fn new(config: Arc<Config>) -> Self {
         let stale_for = if config.server.serve_expired {
-            let seconds = if config.server.serve_expired_ttl == 0 {
-                DEFAULT_STALE_TTL.as_secs()
+            // Unbound semantics: serve-expired-ttl 0 means no time limit on
+            // serving stale entries while refreshes keep failing.
+            if config.server.serve_expired_ttl == 0 {
+                Duration::from_secs(60 * 60 * 24 * 365 * 10)
             } else {
-                u64::from(config.server.serve_expired_ttl)
-            };
-            Duration::from_secs(seconds)
+                Duration::from_secs(u64::from(config.server.serve_expired_ttl))
+            }
         } else {
             Duration::ZERO
         };
@@ -1130,8 +1131,24 @@ impl QueryPipeline {
         if query.query_class != DNSClass::IN {
             return Prepared::Answer(self.error(&request, ResponseCode::NotImp, client, transport));
         }
-        if matches!(query.query_type, RecordType::AXFR | RecordType::IXFR) {
+        // Zone transfers and meta-qtypes are not valid questions here.
+        if matches!(
+            query.query_type,
+            RecordType::AXFR | RecordType::IXFR | RecordType::OPT | RecordType::TSIG
+        ) {
             return Prepared::Answer(self.error(&request, ResponseCode::NotImp, client, transport));
+        }
+        if query.query_type == RecordType::ANY {
+            // RFC 8482 minimal ANY response: one synthesised HINFO RR with
+            // empty strings, TTL 0 so it is never cached.
+            let mut message = Message::new(0, MessageType::Response, OpCode::Query);
+            message.metadata.recursion_available = true;
+            message.add_answer(dns_proto::Record::from_rdata(
+                query.name.clone(),
+                0,
+                RData::HINFO(dns_proto::HINFO::new(String::new(), String::new())),
+            ));
+            return Prepared::Answer(self.finalize(message, &request, client, transport));
         }
         if edns::version(&request).is_some_and(|version| version != 0) {
             return Prepared::Answer(self.error(
@@ -1156,10 +1173,11 @@ impl QueryPipeline {
             id: request.metadata.id,
             recursion_desired: request.metadata.recursion_desired,
             checking_disabled,
+            authentic_data: do_bit || request.metadata.authentic_data,
         };
         // Local zones are answered before the cache, like Unbound. They are
         // never stored in the message cache because they are policy, not data.
-        match self.local.answer(client.ip(), query) {
+        match self.local.answer(client.ip().to_canonical(), query) {
             local::LocalAction::Answer(message) => {
                 return Prepared::Answer(self.finalize(*message, &request, client, transport));
             }
@@ -1254,7 +1272,7 @@ impl QueryPipeline {
             local::LocalAction::NotHandled => {}
         }
 
-        if !self.local.covers(client.ip(), &query.name)
+        if !self.local.covers(client.ip().to_canonical(), &query.name)
             && !self.auth_downstream.covers(&query.name)
             && let Some(local) = local::maybe_respond(query)
         {
@@ -1776,6 +1794,7 @@ impl QueryPipeline {
                 id: request.metadata.id,
                 recursion_desired: request.metadata.recursion_desired,
                 checking_disabled: request.metadata.checking_disabled,
+                authentic_data: edns::dnssec_ok(request) || request.metadata.authentic_data,
             },
         );
         if !dns_cache::patch_question(&mut reply, request.queries.first()?) {
@@ -1801,7 +1820,10 @@ impl QueryPipeline {
         message.metadata.recursion_desired = request.metadata.recursion_desired;
         message.metadata.recursion_available = true;
         message.metadata.checking_disabled = request.metadata.checking_disabled;
-        if request.metadata.checking_disabled {
+        // RFC 6840 section 5.8: AD is set only when the client sent DO or AD.
+        if request.metadata.checking_disabled
+            || !(edns::dnssec_ok(request) || request.metadata.authentic_data)
+        {
             message.metadata.authentic_data = false;
         }
         message.queries = request.queries.clone();
@@ -1815,7 +1837,9 @@ impl QueryPipeline {
             response_edns.set_max_payload(self.config.server.max_udp_size.max(512));
             response_edns.set_dnssec_ok(edns::dnssec_ok(request));
             if let Some(cookie) = edns::requested_cookie(request)
-                && let Some(answer) = self.cookies.answer_cookie(client.ip(), &cookie)
+                && let Some(answer) = self
+                    .cookies
+                    .answer_cookie(client.ip().to_canonical(), &cookie)
             {
                 response_edns
                     .options_mut()
@@ -2286,7 +2310,18 @@ fn spawn_autotrust(
                 Ok(probed) => {
                     tracker.update_with_revocations(&probed.keys, &probed.revoked, now);
                     tracker.record_success(now);
-                    store.replace(tracker.trust_anchor());
+                    // Never replace the live anchors with an empty set: a
+                    // probe that revokes everything would otherwise take
+                    // validation for the zone down until a later probe
+                    // happens to restore a key. Keep the last good anchors.
+                    if tracker.trusted_keys().is_empty() {
+                        warn!(
+                            zone = %tracker.zone,
+                            "RFC 5011 probe left no valid keys; keeping previous trust anchors"
+                        );
+                    } else {
+                        store.replace(tracker.trust_anchor());
+                    }
                     if let Err(error) = tracker.save(&path) {
                         warn!(
                             %error,
@@ -2318,14 +2353,18 @@ fn ede_payload(info_code: u16, text: &str) -> Vec<u8> {
 
 /// Shrink a response until it fits the client's UDP payload.
 ///
-/// The TC bit is always set; records are dropped in order of increasing
-/// importance (additional, authority, answer, OPT) so clients retry over TCP.
+/// Records are dropped in order of increasing importance (additional,
+/// authority, answer, OPT) so clients retry over TCP. The TC bit is set
+/// only when answer or authority data had to be dropped (RFC 2181
+/// section 9); shedding additional-section records alone does not truncate
+/// the answer the client asked for.
 ///
 /// Returns `None` when even a question-only message cannot be encoded, so the
 /// caller drops the query instead of sending a zero-length datagram.
 fn truncate(mut message: Message, limit: usize) -> Option<Vec<u8>> {
-    message.metadata.truncation = true;
+    let mut truncated = message.metadata.truncation;
     loop {
+        message.metadata.truncation = truncated;
         if let Ok(wire) = dns_proto::encode(&message)
             && wire.len() <= limit
         {
@@ -2337,10 +2376,12 @@ fn truncate(mut message: Message, limit: usize) -> Option<Vec<u8>> {
             continue;
         }
         if !message.authorities.is_empty() {
+            truncated = true;
             message.authorities.clear();
             continue;
         }
         if !message.answers.is_empty() {
+            truncated = true;
             message.answers.clear();
             continue;
         }
@@ -2349,9 +2390,11 @@ fn truncate(mut message: Message, limit: usize) -> Option<Vec<u8>> {
             continue;
         }
         if !message.queries.is_empty() {
+            truncated = true;
             message.queries.clear();
             continue;
         }
+        message.metadata.truncation = truncated;
         return dns_proto::encode(&message).ok();
     }
 }
@@ -2621,7 +2664,7 @@ mod tests {
         let name = Name::from_ascii("cached.example.").expect("name");
         let mut cached = Message::new(0, MessageType::Response, OpCode::Query);
         cached.add_query(Query::query(name.clone(), RecordType::A));
-        cached.add_answer(Record::from_rdata(
+        cached.add_answer(dns_proto::Record::from_rdata(
             name.clone(),
             60,
             RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
@@ -2779,7 +2822,7 @@ mod tests {
         let mut message = Message::new(1, MessageType::Response, OpCode::Query);
         message.add_query(Query::query(owner.clone(), RecordType::A));
         for last_octet in 0..20 {
-            message.add_answer(Record::from_rdata(
+            message.add_answer(dns_proto::Record::from_rdata(
                 owner.clone(),
                 300,
                 RData::A(Ipv4Addr::new(192, 0, 2, last_octet).into()),
@@ -2796,7 +2839,7 @@ mod tests {
     }
 
     fn answer(owner: &str, data: RData) -> Record {
-        Record::from_rdata(Name::from_ascii(owner).expect("name"), 60, data)
+        dns_proto::Record::from_rdata(Name::from_ascii(owner).expect("name"), 60, data)
     }
 
     fn resolved_with(answers: Vec<Record>) -> dns_iter::Resolved {
@@ -2977,7 +3020,7 @@ mod tests {
             Name::from_ascii("WwW.Example.Com.").expect("name"),
             RecordType::A,
         ));
-        message.add_answer(Record::from_rdata(
+        message.add_answer(dns_proto::Record::from_rdata(
             owner,
             60,
             RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
@@ -3061,7 +3104,10 @@ mod tests {
         assert_eq!(response.metadata.id, 0x4242);
         assert!(response.metadata.recursion_desired);
         assert!(response.metadata.recursion_available);
-        assert!(response.metadata.authentic_data);
+        assert!(
+            !response.metadata.authentic_data,
+            "AD requires DO or AD in the query (RFC 6840 section 5.8)"
+        );
         assert!(response.edns.is_none());
     }
 
@@ -3081,6 +3127,7 @@ mod tests {
         assert_eq!(response_edns.max_payload(), 1232);
         assert_eq!(response_edns.version(), 0);
         assert!(response_edns.flags().dnssec_ok);
+        assert!(response.metadata.authentic_data, "DO set: AD may be set");
     }
 
     #[test]
@@ -3226,7 +3273,7 @@ mod tests {
         message.metadata.recursion_available = true;
         message.add_query(Query::query(owner.clone(), RecordType::A));
         for octet in 0..40 {
-            message.add_answer(Record::from_rdata(
+            message.add_answer(dns_proto::Record::from_rdata(
                 owner.clone(),
                 60,
                 RData::A(Ipv4Addr::new(192, 0, 2, octet).into()),
@@ -3432,7 +3479,7 @@ mod tests {
         let mut message = Message::new(0, MessageType::Response, OpCode::Query);
         message.metadata.recursion_available = true;
         message.add_query(Query::query(name.clone(), RecordType::A));
-        message.add_answer(Record::from_rdata(
+        message.add_answer(dns_proto::Record::from_rdata(
             name,
             ttl.as_secs().try_into().expect("ttl"),
             RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
@@ -3501,7 +3548,12 @@ mod tests {
 
     #[tokio::test]
     async fn zone_transfer_queries_are_not_implemented() {
-        for qtype in [RecordType::AXFR, RecordType::IXFR] {
+        for qtype in [
+            RecordType::AXFR,
+            RecordType::IXFR,
+            RecordType::OPT,
+            RecordType::TSIG,
+        ] {
             let bytes = recursive_query("example.test.", qtype)
                 .to_vec()
                 .expect("encode");
@@ -3512,6 +3564,22 @@ mod tests {
             let message = Message::from_vec(&response).expect("decode");
             assert_eq!(message.metadata.response_code, ResponseCode::NotImp);
         }
+    }
+
+    #[tokio::test]
+    async fn any_query_gets_a_minimal_hinfo_response() {
+        let bytes = recursive_query("example.test.", RecordType::ANY)
+            .to_vec()
+            .expect("encode");
+        let response = pipeline()
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("response");
+        let message = Message::from_vec(&response).expect("decode");
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(message.answers.len(), 1, "RFC 8482 minimal response");
+        assert!(matches!(message.answers[0].data, RData::HINFO(_)));
+        assert_eq!(message.answers[0].ttl, 0);
     }
 
     #[tokio::test]
@@ -4393,7 +4461,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn serve_expired_uses_the_default_stale_window() {
+    async fn serve_expired_zero_ttl_means_no_stale_limit() {
         let config = Config {
             server: ServerConfig {
                 serve_expired: true,
@@ -4652,7 +4720,7 @@ mod tests {
         big.metadata.recursion_available = true;
         big.add_query(Query::query(owner.clone(), RecordType::A));
         for octet in 0..40 {
-            big.add_answer(Record::from_rdata(
+            big.add_answer(dns_proto::Record::from_rdata(
                 owner.clone(),
                 60,
                 RData::A(Ipv4Addr::new(192, 0, 2, octet).into()),

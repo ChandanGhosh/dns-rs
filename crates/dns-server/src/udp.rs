@@ -154,7 +154,7 @@ async fn receive_loop(
                                 query,
                                 client,
                                 Transport::Udp,
-                                CancellationToken::new(),
+                                shutdown.child_token(),
                                 &mut reply_pool,
                             );
                             match prepared {
@@ -256,7 +256,14 @@ async fn receive_loop(
                     Ok((len, client)) => {
                         let queue = PhaseTimer::start(Phase::Queue);
                         queue.end();
-                        dispatch(socket, pipeline, &query[..len], client, &deferred_sends);
+                        dispatch(
+                            socket,
+                            pipeline,
+                            &query[..len],
+                            client,
+                            &deferred_sends,
+                            &shutdown,
+                        );
                     }
                     Err(err) => {
                         debug!(%err, "UDP recv error");
@@ -281,13 +288,15 @@ fn dispatch(
     query: &[u8],
     client: SocketAddr,
     deferred_sends: &Arc<Semaphore>,
+    shutdown: &CancellationToken,
 ) {
     let mut reply_pool = Vec::new();
     let prepared = pipeline.prepare(
         query,
         client,
         Transport::Udp,
-        CancellationToken::new(),
+        // Linked to listener shutdown so spawned resolutions stop with it.
+        shutdown.child_token(),
         &mut reply_pool,
     );
     match prepared {

@@ -13,8 +13,8 @@ use dns_dnssec::{AutoTrustAnchor, Security, TrustAnchor, TrustStore};
 use dns_iter::{ForwardZone, IteratorConfig, IteratorResolver, ResolveOptions};
 use dns_proto::{
     Algorithm, CNAME, DNSClass, DNSKEY, DNSSECRData, DS, DigestType, Message, MessageType, NS,
-    NSEC, NSEC3, Name, Nsec3HashAlgorithm, OpCode, PublicKeyBuf, RData, RRSIG, Record, RecordType,
-    ResponseCode, SOA, SerialNumber, SigInput, TBS, decode, encode,
+    NSEC, NSEC3, NULL, Name, Nsec3HashAlgorithm, OpCode, PublicKeyBuf, RData, RRSIG, Record,
+    RecordType, ResponseCode, SOA, SerialNumber, SigInput, TBS, decode, encode,
 };
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -735,6 +735,105 @@ async fn unsigned_cname_to_signed_nxdomain_is_bogus() {
         resolved.security
     );
     assert!(!resolved.message.metadata.authentic_data);
+}
+
+/// A signed DNAME redirects the whole subtree (RFC 6672). The server here
+/// returns only the DNAME; the resolver synthesises the CNAME itself, and
+/// validation must trust it through the signed DNAME, not demand a
+/// signature on the synthesis.
+#[tokio::test]
+async fn signed_dname_redirect_validates_through_the_dname() {
+    let (root, com, example, now) = build_hierarchy();
+    let server = {
+        let root_dnskey = signed(vec![root.record(".")], &root, ".", now);
+        let com_dnskey = signed(vec![com.record("com.")], &com, "com.", now);
+        let example_dnskey = signed(
+            vec![example.record("example.com.")],
+            &example,
+            "example.com.",
+            now,
+        );
+        let root_ds_com = ds_record(&com, "com.", &root, now);
+        let com_ds_example = ds_record(&example, "example.com.", &com, now);
+
+        let mut target_wire = Vec::new();
+        for label in n("alias.example.com.").iter() {
+            target_wire.push(label.len() as u8);
+            target_wire.extend_from_slice(label);
+        }
+        target_wire.push(0);
+        let dname = Record::from_rdata(
+            n("sub.example.com."),
+            60,
+            RData::Unknown {
+                code: RecordType::DNAME,
+                rdata: NULL::with(target_wire),
+            },
+        );
+        let dname_records = signed(vec![dname], &example, "example.com.", now);
+        let alias_records = signed(
+            vec![Record::from_rdata(
+                n("www.alias.example.com."),
+                300,
+                RData::A(Ipv4Addr::new(192, 0, 2, 55).into()),
+            )],
+            &example,
+            "example.com.",
+            now,
+        );
+
+        MockAuth::start(move |query| {
+            let question = query.queries.first()?;
+            let qname = question.name.to_ascii().to_ascii_lowercase();
+            let response = match (qname.as_str(), question.query_type) {
+                (".", RecordType::DNSKEY) => answer(query, root_dnskey.clone()),
+                ("com.", RecordType::DNSKEY) => answer(query, com_dnskey.clone()),
+                ("com.", RecordType::DS) => answer(query, root_ds_com.clone()),
+                ("com.", RecordType::NS) => referral(query, "com.", "ns.com."),
+                ("example.com.", RecordType::DNSKEY) => answer(query, example_dnskey.clone()),
+                ("example.com.", RecordType::DS) => answer(query, com_ds_example.clone()),
+                ("example.com.", RecordType::NS) => {
+                    referral(query, "example.com.", "ns.example.com.")
+                }
+                ("www.sub.example.com.", RecordType::A) => answer(query, dname_records.clone()),
+                ("www.alias.example.com.", RecordType::A) => answer(query, alias_records.clone()),
+                _ => reply(query, ResponseCode::ServFail),
+            };
+            Some(response)
+        })
+        .await
+    };
+
+    let resolver = IteratorResolver::with_config(signed_zone_config(server.addr, &root), None)
+        .expect("resolver");
+    let resolved = resolver
+        .resolve_with_options(
+            "www.sub.example.com.",
+            RecordType::A,
+            ResolveOptions::default(),
+        )
+        .await
+        .expect("resolution completes");
+
+    assert_eq!(resolved.security, Security::Secure);
+    assert!(resolved.message.metadata.authentic_data);
+    assert!(
+        resolved
+            .message
+            .answers
+            .iter()
+            .any(|record| record.record_type() == RecordType::CNAME),
+        "the synthesised CNAME is present: {:?}",
+        resolved.message.answers
+    );
+    assert!(
+        resolved
+            .message
+            .answers
+            .iter()
+            .any(|record| matches!(record.data, RData::A(address) if address.0 == Ipv4Addr::new(192, 0, 2, 55))),
+        "the redirected target answer is present"
+    );
 }
 
 #[tokio::test]
@@ -1508,6 +1607,33 @@ async fn nsec3_opt_out_delegation_apex_is_insecure() {
         );
         let unsigned_ds_denial = signed(vec![covering], &com, "com.", now);
 
+        // RFC 5155 section 8.6: an opt-out DS denial must also carry the
+        // closest provable encloser proof — here an exact-match NSEC3 for
+        // the zone apex "com." itself.
+        let com_hash = dns_dnssec::nsec3_hash(&n("com."), 0, &[], dns_dnssec::MAX_NSEC3_ITERATIONS)
+            .expect("com hash");
+        let apex_nsec3 = Record::from_rdata(
+            n(&format!(
+                "{}.com.",
+                data_encoding::BASE32HEX_NOPAD.encode(&com_hash)
+            )),
+            60,
+            RData::DNSSEC(DNSSECRData::NSEC3(NSEC3::new(
+                Nsec3HashAlgorithm::SHA1,
+                false,
+                0,
+                Vec::new(),
+                vec![0xff; 20],
+                [
+                    RecordType::SOA,
+                    RecordType::NS,
+                    RecordType::RRSIG,
+                    RecordType::NSEC3,
+                ],
+            ))),
+        );
+        let apex_proof = signed(vec![apex_nsec3], &com, "com.", now);
+
         MockAuth::start(move |query| {
             let question = query.queries.first()?;
             let qname = question.name.to_ascii().to_ascii_lowercase();
@@ -1523,6 +1649,9 @@ async fn nsec3_opt_out_delegation_apex_is_insecure() {
                     let mut message = reply(query, ResponseCode::NoError);
                     message.add_authority(soa("com."));
                     for record in unsigned_ds_denial.clone() {
+                        message.add_authority(record);
+                    }
+                    for record in apex_proof.clone() {
                         message.add_authority(record);
                     }
                     message
@@ -1554,11 +1683,11 @@ async fn nsec3_opt_out_delegation_apex_is_insecure() {
     assert_eq!(resolved.message.answers.len(), 1);
 }
 
-/// An NSEC3 proof claiming more iterations than the configured limit must be
-/// rejected as bogus before any hashing, so a hostile zone cannot spin the
-/// validator's CPU (RFC 9276 section 3.2).
+/// An NSEC3 proof claiming more iterations than the configured limit
+/// degrades to insecure (RFC 9276 section 3.2) and is rejected before any
+/// hashing, so a hostile zone cannot spin the validator's CPU.
 #[tokio::test]
-async fn nsec3_proof_with_excessive_iterations_is_bogus() {
+async fn nsec3_proof_with_excessive_iterations_is_insecure() {
     let (root, com, _example, now) = build_hierarchy();
     let server = {
         let root_dnskey = signed(vec![root.record(".")], &root, ".", now);
@@ -1633,10 +1762,9 @@ async fn nsec3_proof_with_excessive_iterations_is_bogus() {
         .await
         .expect("resolution completes");
 
-    assert!(matches!(
-        resolved.security,
-        Security::Bogus(dns_dnssec::BogusReason::IterationLimit)
-    ));
+    // RFC 9276 section 3.2: excessive iterations degrade the proof to
+    // insecure instead of bogus (the hashing still never happens).
+    assert_eq!(resolved.security, Security::Insecure);
     assert!(!resolved.message.metadata.authentic_data);
 }
 

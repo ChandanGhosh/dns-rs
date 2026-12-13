@@ -510,7 +510,8 @@ pub struct ServerConfig {
     pub serve_expired: bool,
     /// Seconds an expired entry stays available for serve-expired.
     ///
-    /// Zero selects the built-in 30 second window.
+    /// Zero means no time limit (Unbound semantics): entries stay servable
+    /// while refreshes keep failing.
     pub serve_expired_ttl: u32,
     /// TTL attached to a serve-expired reply.
     pub serve_expired_reply_ttl: u32,

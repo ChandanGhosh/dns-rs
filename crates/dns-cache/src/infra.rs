@@ -3,18 +3,18 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use dns_proto::Name;
+use moka::ops::compute::Op;
 use moka::sync::Cache;
 
-/// Per-upstream infrastructure state: smoothed RTT, failure counters,
-/// lameness, backoff, and capability flags.
+/// Per-upstream infrastructure state that is a property of the server
+/// address itself: smoothed RTT and 0x20 capability. Lameness and backoff
+/// deliberately live in [`ZoneState`], keyed per (address, zone), so one
+/// zone's failures on a shared authoritative server cannot back that
+/// server off for every other zone it serves.
 #[derive(Clone, Debug)]
 pub struct InfraEntry {
     pub rtt: Duration,
-    pub timeouts: u32,
-    pub failures: u32,
-    pub lame: bool,
-    /// Earliest time at which this server should be tried again.
-    pub retry_at: Option<Instant>,
     /// Whether the server preserves QNAME case (DNS 0x20).
     pub caps_ok: bool,
     /// Recent responses that failed the QNAME-case comparison.
@@ -28,16 +28,22 @@ impl Default for InfraEntry {
     fn default() -> Self {
         Self {
             rtt: Duration::from_millis(376),
-            timeouts: 0,
-            failures: 0,
-            lame: false,
-            retry_at: None,
             caps_ok: true,
             caps_failures: 0,
             caps_failed_at: None,
             last_update: Instant::now(),
         }
     }
+}
+
+/// Lameness and retry state for one (server address, zone) pair.
+#[derive(Clone, Debug, Default)]
+struct ZoneState {
+    timeouts: u32,
+    failures: u32,
+    lame: bool,
+    /// Earliest time at which this server should be tried again for the zone.
+    retry_at: Option<Instant>,
 }
 
 /// Point-in-time state of one tracked upstream, for reporting.
@@ -74,9 +80,9 @@ fn backoff_delay(attempts: u32) -> Duration {
     BACKOFF_BASE.saturating_mul(1u32 << shift).min(BACKOFF_MAX)
 }
 
-fn schedule_backoff(entry: &mut InfraEntry) {
-    let attempts = entry.timeouts.saturating_add(entry.failures).max(1);
-    entry.retry_at = Some(Instant::now() + backoff_delay(attempts));
+fn schedule_backoff(state: &mut ZoneState) {
+    let attempts = state.timeouts.saturating_add(state.failures).max(1);
+    state.retry_at = Some(Instant::now() + backoff_delay(attempts));
 }
 
 /// Tracks per-upstream infrastructure state for server selection and reporting.
@@ -85,6 +91,7 @@ pub struct InfraCache {
     // `SocketAddr` is `Hash + Eq`, so keying by it directly avoids the
     // per-lookup `String` allocation that formatting the address caused.
     cache: Cache<SocketAddr, InfraEntry>,
+    zones: Cache<(SocketAddr, Name), ZoneState>,
     min_rtt: Duration,
 }
 
@@ -109,6 +116,10 @@ impl InfraCache {
                 .max_capacity(max_capacity)
                 .time_to_live(ttl)
                 .build(),
+            zones: Cache::builder()
+                .max_capacity(max_capacity)
+                .time_to_live(ttl)
+                .build(),
             min_rtt,
         }
     }
@@ -119,80 +130,114 @@ impl InfraCache {
         self.cache.get(addr)
     }
 
+    #[cfg(test)]
     fn entry(&self, addr: &SocketAddr) -> InfraEntry {
         self.cache.get(addr).unwrap_or_default()
     }
 
+    #[cfg(test)]
     fn store(&self, addr: &SocketAddr, mut entry: InfraEntry) {
         entry.last_update = Instant::now();
         self.cache.insert(*addr, entry);
     }
 
+    /// Atomically mutate one address entry. The compute closure runs under
+    /// moka's per-key lock, so concurrent updates cannot lose each other's
+    /// increments the way a get-modify-insert sequence could.
+    fn mutate_base(&self, addr: &SocketAddr, mutate: impl FnOnce(&mut InfraEntry)) {
+        self.cache.entry(*addr).and_compute_with(|existing| {
+            let mut entry = existing.map_or_else(InfraEntry::default, |e| e.into_value());
+            mutate(&mut entry);
+            entry.last_update = Instant::now();
+            Op::Put(entry)
+        });
+    }
+
+    /// Atomically mutate one (address, zone) lameness entry.
+    fn mutate_zone(&self, addr: &SocketAddr, zone: &Name, mutate: impl FnOnce(&mut ZoneState)) {
+        self.zones
+            .entry((*addr, zone.clone()))
+            .and_compute_with(|existing| {
+                let mut state = existing.map_or_else(ZoneState::default, |e| e.into_value());
+                mutate(&mut state);
+                Op::Put(state)
+            });
+    }
+
+    fn zone_state(&self, addr: &SocketAddr, zone: &Name) -> Option<ZoneState> {
+        self.zones.get(&(*addr, zone.clone()))
+    }
+
     /// Fold a new round-trip sample into `addr`'s smoothed RTT and clear its
-    /// failure state.
-    pub fn update_rtt(&self, addr: &SocketAddr, rtt: Duration) {
-        let mut entry = self.entry(addr);
-        // Exponential moving average.
-        entry.rtt =
-            Duration::from_micros((entry.rtt.as_micros() as u64 * 7 + rtt.as_micros() as u64) / 8);
-        if entry.rtt < self.min_rtt {
-            entry.rtt = self.min_rtt;
-        }
-        entry.timeouts = 0;
-        entry.failures = 0;
-        entry.lame = false;
-        entry.retry_at = None;
-        self.store(addr, entry);
+    /// failure state for `zone`.
+    pub fn update_rtt(&self, addr: &SocketAddr, zone: &Name, rtt: Duration) {
+        let min_rtt = self.min_rtt;
+        self.mutate_base(addr, |entry| {
+            // Exponential moving average.
+            entry.rtt = Duration::from_micros(
+                (entry.rtt.as_micros() as u64 * 7 + rtt.as_micros() as u64) / 8,
+            );
+            if entry.rtt < min_rtt {
+                entry.rtt = min_rtt;
+            }
+        });
+        self.mutate_zone(addr, zone, |state| {
+            state.timeouts = 0;
+            state.failures = 0;
+            state.lame = false;
+            state.retry_at = None;
+        });
     }
 
-    /// Record a timeout for `addr`, mark it lame after repeated timeouts, and
-    /// schedule a retry backoff.
-    pub fn record_timeout(&self, addr: &SocketAddr) {
-        let mut entry = self.entry(addr);
-        entry.timeouts = entry.timeouts.saturating_add(1);
-        if entry.timeouts >= 3 {
-            entry.lame = true;
-        }
-        schedule_backoff(&mut entry);
-        self.store(addr, entry);
+    /// Record a timeout for `addr` serving `zone`, mark it lame for that
+    /// zone after repeated timeouts, and schedule a retry backoff.
+    pub fn record_timeout(&self, addr: &SocketAddr, zone: &Name) {
+        self.mutate_zone(addr, zone, |state| {
+            state.timeouts = state.timeouts.saturating_add(1);
+            if state.timeouts >= 3 {
+                state.lame = true;
+            }
+            schedule_backoff(state);
+        });
     }
 
-    /// Record a SERVFAIL/REFUSED-style failure. A single transient error does
-    /// not make a server lame; repeated failures do.
-    pub fn record_failure(&self, addr: &SocketAddr) {
-        let mut entry = self.entry(addr);
-        entry.failures = entry.failures.saturating_add(1);
-        if entry.failures >= 5 {
-            entry.lame = true;
-        }
-        schedule_backoff(&mut entry);
-        self.store(addr, entry);
+    /// Record a SERVFAIL/REFUSED-style failure for `addr` serving `zone`. A
+    /// single transient error does not make a server lame for the zone;
+    /// repeated failures do.
+    pub fn record_failure(&self, addr: &SocketAddr, zone: &Name) {
+        self.mutate_zone(addr, zone, |state| {
+            state.failures = state.failures.saturating_add(1);
+            if state.failures >= 5 {
+                state.lame = true;
+            }
+            schedule_backoff(state);
+        });
     }
 
-    /// Mark `addr` lame and back it off for the maximum retry delay.
-    pub fn mark_lame(&self, addr: &SocketAddr) {
-        let mut entry = self.entry(addr);
-        entry.lame = true;
-        entry.retry_at = Some(Instant::now() + BACKOFF_MAX);
-        self.store(addr, entry);
+    /// Mark `addr` lame for `zone` and back it off for the maximum retry delay.
+    pub fn mark_lame(&self, addr: &SocketAddr, zone: &Name) {
+        self.mutate_zone(addr, zone, |state| {
+            state.lame = true;
+            state.retry_at = Some(Instant::now() + BACKOFF_MAX);
+        });
     }
 
-    /// Return whether `addr` has been marked lame.
+    /// Return whether `addr` has been marked lame for `zone`.
     #[must_use]
-    pub fn is_lame(&self, addr: &SocketAddr) -> bool {
-        self.get(addr).is_some_and(|entry| entry.lame)
+    pub fn is_lame(&self, addr: &SocketAddr, zone: &Name) -> bool {
+        self.zone_state(addr, zone).is_some_and(|state| state.lame)
     }
 
-    /// True while the server is inside its retry backoff window.
+    /// True while the server is inside its retry backoff window for `zone`.
     #[must_use]
-    pub fn is_backed_off(&self, addr: &SocketAddr) -> bool {
-        self.backoff_remaining(addr).is_some()
+    pub fn is_backed_off(&self, addr: &SocketAddr, zone: &Name) -> bool {
+        self.backoff_remaining(addr, zone).is_some()
     }
 
-    /// Time left in the current backoff window, if any.
+    /// Time left in the current backoff window for `zone`, if any.
     #[must_use]
-    pub fn backoff_remaining(&self, addr: &SocketAddr) -> Option<Duration> {
-        let retry_at = self.get(addr)?.retry_at?;
+    pub fn backoff_remaining(&self, addr: &SocketAddr, zone: &Name) -> Option<Duration> {
+        let retry_at = self.zone_state(addr, zone)?.retry_at?;
         let remaining = retry_at.saturating_duration_since(Instant::now());
         (!remaining.is_zero()).then_some(remaining)
     }
@@ -200,29 +245,66 @@ impl InfraCache {
     /// Report the most recently used upstreams, newest first.
     ///
     /// `limit` bounds the result so a large cache cannot overflow the control
-    /// socket's response. The second value counts entries left out.
+    /// socket's response. The second value counts entries left out. Lameness
+    /// and backoff in a snapshot aggregate every zone the address serves:
+    /// `lame`/`backed_off` are true when any zone is, and the counters sum
+    /// across zones.
     #[must_use]
     pub fn snapshot(&self, limit: usize) -> (Vec<InfraSnapshot>, usize) {
         let now = Instant::now();
+        let mut by_address: std::collections::HashMap<SocketAddr, (u32, u32, bool, bool)> =
+            std::collections::HashMap::new();
+        for (key, state) in self.zones.iter() {
+            let slot = by_address.entry(key.0).or_default();
+            slot.0 = slot.0.saturating_add(state.timeouts);
+            slot.1 = slot.1.saturating_add(state.failures);
+            slot.2 |= state.lame;
+            slot.3 |= state.retry_at.is_some_and(|retry| retry > now);
+        }
+
         let mut entries = self
             .cache
             .iter()
             .map(|(address, entry)| {
+                let (timeouts, failures, lame, backed_off) =
+                    by_address.get(&*address).copied().unwrap_or_default();
                 (
                     entry.last_update,
                     *address,
                     InfraSnapshot {
                         address: *address,
                         rtt: entry.rtt,
-                        timeouts: entry.timeouts,
-                        failures: entry.failures,
-                        lame: entry.lame,
-                        backed_off: entry.retry_at.is_some_and(|retry| retry > now),
+                        timeouts,
+                        failures,
+                        lame,
+                        backed_off,
                         caps_ok: entry.caps_ok,
                     },
                 )
             })
             .collect::<Vec<_>>();
+        // Addresses with zone state but no base entry yet (only failures so
+        // far) still belong in the report.
+        let known: std::collections::HashSet<SocketAddr> =
+            entries.iter().map(|(_, address, _)| *address).collect();
+        for (address, (timeouts, failures, lame, backed_off)) in by_address {
+            if !known.contains(&address) {
+                entries.push((
+                    Instant::now(),
+                    address,
+                    InfraSnapshot {
+                        address,
+                        rtt: InfraEntry::default().rtt,
+                        timeouts,
+                        failures,
+                        lame,
+                        backed_off,
+                        caps_ok: true,
+                    },
+                ));
+            }
+        }
+
         let omitted = entries.len().saturating_sub(limit);
         entries.sort_by(|(left_time, left_addr, _), (right_time, right_addr, _)| {
             right_time
@@ -247,9 +329,9 @@ impl InfraCache {
 
     /// Record that `addr` does not preserve QNAME case.
     pub fn mark_caps_unsupported(&self, addr: &SocketAddr) {
-        let mut entry = self.entry(addr);
-        entry.caps_ok = false;
-        self.store(addr, entry);
+        self.mutate_base(addr, |entry| {
+            entry.caps_ok = false;
+        });
     }
 
     /// Record one QNAME-case mismatch.
@@ -260,19 +342,19 @@ impl InfraCache {
     /// a server to lowercase queries.
     pub fn record_caps_mismatch(&self, addr: &SocketAddr) {
         let now = Instant::now();
-        let mut entry = self.entry(addr);
-        if entry
-            .caps_failed_at
-            .is_none_or(|at| now.duration_since(at) > CAPS_FAILURE_WINDOW)
-        {
-            entry.caps_failures = 0;
-        }
-        entry.caps_failures = entry.caps_failures.saturating_add(1);
-        entry.caps_failed_at = Some(now);
-        if entry.caps_failures >= CAPS_FAILURE_THRESHOLD {
-            entry.caps_ok = false;
-        }
-        self.store(addr, entry);
+        self.mutate_base(addr, |entry| {
+            if entry
+                .caps_failed_at
+                .is_none_or(|at| now.duration_since(at) > CAPS_FAILURE_WINDOW)
+            {
+                entry.caps_failures = 0;
+            }
+            entry.caps_failures = entry.caps_failures.saturating_add(1);
+            entry.caps_failed_at = Some(now);
+            if entry.caps_failures >= CAPS_FAILURE_THRESHOLD {
+                entry.caps_ok = false;
+            }
+        });
     }
 }
 
@@ -281,29 +363,47 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::time::{Duration, Instant};
 
+    use dns_proto::Name;
+
     use super::InfraCache;
 
     fn address() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 53)
     }
 
+    fn zone() -> Name {
+        Name::from_ascii("example.com.").expect("zone")
+    }
+
+    fn other_zone() -> Name {
+        Name::from_ascii("other.example.").expect("zone")
+    }
+
     #[test]
     fn tracks_rtt_and_lameness() {
         let cache = InfraCache::new(16);
-        assert!(!cache.is_lame(&address()));
-        cache.mark_lame(&address());
-        assert!(cache.is_lame(&address()));
+        assert!(!cache.is_lame(&address(), &zone()));
+        cache.mark_lame(&address(), &zone());
+        assert!(cache.is_lame(&address(), &zone()));
+        assert!(
+            !cache.is_lame(&address(), &other_zone()),
+            "lameness is per zone, not per address"
+        );
 
-        cache.update_rtt(&address(), Duration::from_millis(50));
+        cache.update_rtt(&address(), &zone(), Duration::from_millis(50));
         let entry = cache.get(&address()).expect("entry");
         assert!(entry.rtt < Duration::from_millis(376));
-        assert_eq!(entry.timeouts, 0);
+        assert!(
+            !cache.is_lame(&address(), &zone()),
+            "success clears lameness"
+        );
+        assert!(!cache.is_backed_off(&address(), &zone()));
     }
 
     #[test]
     fn applies_the_configured_rtt_floor() {
         let cache = InfraCache::with_options(16, Duration::from_secs(60), Duration::from_secs(1));
-        cache.update_rtt(&address(), Duration::from_millis(1));
+        cache.update_rtt(&address(), &zone(), Duration::from_millis(1));
         let entry = cache.get(&address()).expect("entry");
         assert_eq!(entry.rtt, Duration::from_secs(1));
     }
@@ -358,47 +458,58 @@ mod tests {
     #[test]
     fn failures_schedule_a_backoff_and_success_clears_it() {
         let cache = InfraCache::new(16);
-        assert!(!cache.is_backed_off(&address()));
+        assert!(!cache.is_backed_off(&address(), &zone()));
 
-        cache.record_timeout(&address());
-        assert!(cache.is_backed_off(&address()));
-        assert!(cache.backoff_remaining(&address()).is_some());
+        cache.record_timeout(&address(), &zone());
+        assert!(cache.is_backed_off(&address(), &zone()));
+        assert!(cache.backoff_remaining(&address(), &zone()).is_some());
+        assert!(
+            !cache.is_backed_off(&address(), &other_zone()),
+            "backoff for one zone must not apply to another"
+        );
 
-        cache.record_failure(&address());
-        assert!(cache.is_backed_off(&address()));
+        cache.record_failure(&address(), &zone());
+        assert!(cache.is_backed_off(&address(), &zone()));
 
-        cache.update_rtt(&address(), Duration::from_millis(40));
-        assert!(!cache.is_backed_off(&address()));
-        assert!(!cache.is_lame(&address()));
+        cache.update_rtt(&address(), &zone(), Duration::from_millis(40));
+        assert!(!cache.is_backed_off(&address(), &zone()));
+        assert!(!cache.is_lame(&address(), &zone()));
     }
 
     #[test]
-    fn repeated_timeouts_mark_the_server_lame() {
+    fn repeated_timeouts_mark_the_server_lame_for_that_zone_only() {
         let cache = InfraCache::new(16);
         for _ in 0..3 {
-            cache.record_timeout(&address());
+            cache.record_timeout(&address(), &zone());
         }
-        assert!(cache.is_lame(&address()));
+        assert!(cache.is_lame(&address(), &zone()));
+        assert!(!cache.is_lame(&address(), &other_zone()));
     }
 
     #[test]
     fn repeated_failures_mark_the_server_lame() {
         let cache = InfraCache::new(16);
         for _ in 0..5 {
-            cache.record_failure(&address());
+            cache.record_failure(&address(), &zone());
         }
-        let entry = cache.get(&address()).expect("entry");
+        assert!(cache.is_lame(&address(), &zone()));
+        assert!(cache.is_backed_off(&address(), &zone()));
+
+        let (entries, _) = cache.snapshot(10);
+        let entry = entries
+            .iter()
+            .find(|e| e.address == address())
+            .expect("snapshot");
         assert_eq!(entry.failures, 5);
         assert!(entry.lame);
-        assert!(cache.is_backed_off(&address()));
     }
 
     #[test]
     fn snapshot_reports_state_and_respects_the_limit() {
         let cache = InfraCache::new(16);
         let second = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 53);
-        cache.update_rtt(&address(), Duration::from_millis(40));
-        cache.record_timeout(&second);
+        cache.update_rtt(&address(), &zone(), Duration::from_millis(40));
+        cache.record_timeout(&second, &zone());
 
         let (entries, omitted) = cache.snapshot(1);
         assert_eq!(omitted, 1);

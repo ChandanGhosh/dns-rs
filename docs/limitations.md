@@ -1,6 +1,6 @@
 # Limitations
 
-This page describes the current boundary of dns-rs 0.6.0. It is intentionally
+This page describes the current boundary of dns-rs 0.6.11. It is intentionally
 blunt: pre-1.0 software should be adopted with a clear view of what is missing.
 Last reviewed: 2026-11-20.
 
