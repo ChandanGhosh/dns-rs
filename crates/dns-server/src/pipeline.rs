@@ -1159,14 +1159,6 @@ impl QueryPipeline {
             ));
         }
 
-        let permit = match self.concurrency.try_acquire(client.ip()) {
-            Some(permit) => permit,
-            None => {
-                debug!(%client, "per-client concurrency limit reached; dropping query");
-                return Prepared::Answer(None);
-            }
-        };
-
         let do_bit = edns::dnssec_ok(&request);
         let checking_disabled = request.metadata.checking_disabled;
         let wire_request = WireRequest {
@@ -1296,6 +1288,17 @@ impl QueryPipeline {
                 transport,
             ));
         }
+
+        // The concurrency permit is only acquired here, once the query is
+        // known to need upstream resolution: cache hits and local answers
+        // above are synchronous and must not pay for a limiter entry.
+        let permit = match self.concurrency.try_acquire(client.ip()) {
+            Some(permit) => permit,
+            None => {
+                debug!(%client, "per-client concurrency limit reached; dropping query");
+                return Prepared::Answer(None);
+            }
+        };
 
         Prepared::Resolve(ResolutionJob {
             pipeline: self.clone(),

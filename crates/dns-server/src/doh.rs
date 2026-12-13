@@ -199,15 +199,21 @@ where
                     })
                 })
                 .ok_or(StatusCode::BAD_REQUEST)?;
-            let decoded = percent_decode(encoded);
-            let decoded = decoded.trim_suffix(b"=");
+            let mut decoded = percent_decode(encoded);
+            // Base64url padding is optional; strip all trailing '=' (some
+            // clients send the full padded form).
+            while decoded.last() == Some(&b'=') {
+                decoded.pop();
+            }
             BASE64URL_NOPAD
-                .decode(decoded)
+                .decode(&decoded)
                 .map_err(|_| StatusCode::BAD_REQUEST)?
         }
         _ => return Err(StatusCode::METHOD_NOT_ALLOWED),
     };
-    if query.is_empty() {
+    if query.is_empty() || dns_proto::decode(&query).is_err() {
+        // Malformed DNS payloads get 400; FORBIDDEN below is reserved for
+        // well-formed queries the pipeline silently refuses (ACL, limits).
         return Err(StatusCode::BAD_REQUEST);
     }
 

@@ -54,7 +54,7 @@ impl TrustAnchor {
 /// can replace the root anchor while resolutions are reading it.
 #[derive(Clone, Debug, Default)]
 pub struct TrustStore {
-    anchors: Arc<RwLock<Vec<TrustAnchor>>>,
+    anchors: Arc<RwLock<Vec<Arc<TrustAnchor>>>>,
 }
 
 impl TrustStore {
@@ -62,7 +62,7 @@ impl TrustStore {
     #[must_use]
     pub fn builtin() -> Self {
         Self {
-            anchors: Arc::new(RwLock::new(vec![root_trust_anchor().clone()])),
+            anchors: Arc::new(RwLock::new(vec![Arc::new(root_trust_anchor().clone())])),
         }
     }
 
@@ -97,7 +97,7 @@ impl TrustStore {
             }
         }
         Ok(Self {
-            anchors: Arc::new(RwLock::new(anchors)),
+            anchors: Arc::new(RwLock::new(anchors.into_iter().map(Arc::new).collect())),
         })
     }
 
@@ -108,10 +108,13 @@ impl TrustStore {
             .iter_mut()
             .find(|existing| existing.name == anchor.name)
         {
-            existing.keys.extend(anchor.keys);
-            existing.ds.extend(anchor.ds);
+            // Anchors are shared immutably; merging builds a fresh one.
+            let mut merged = (**existing).clone();
+            merged.keys.extend(anchor.keys);
+            merged.ds.extend(anchor.ds);
+            *existing = Arc::new(merged);
         } else {
-            anchors.push(anchor);
+            anchors.push(Arc::new(anchor));
         }
     }
 
@@ -125,26 +128,30 @@ impl TrustStore {
             .iter_mut()
             .find(|existing| existing.name == anchor.name)
         {
-            *existing = anchor;
+            *existing = Arc::new(anchor);
         } else {
-            anchors.push(anchor);
+            anchors.push(Arc::new(anchor));
         }
     }
 
     /// The anchor configured for exactly this zone.
     #[must_use]
-    pub fn anchor_for(&self, zone: &Name) -> Option<TrustAnchor> {
+    pub fn anchor_for(&self, zone: &Name) -> Option<Arc<TrustAnchor>> {
         self.anchors
             .read()
             .iter()
             .find(|anchor| anchor.name == *zone)
-            .cloned()
+            .map(Arc::clone)
     }
 
     /// All configured anchors.
     #[must_use]
     pub fn anchors(&self) -> Vec<TrustAnchor> {
-        self.anchors.read().clone()
+        self.anchors
+            .read()
+            .iter()
+            .map(|anchor| (**anchor).clone())
+            .collect()
     }
 
     /// Whether an anchor at or below `domain` covers `name`.

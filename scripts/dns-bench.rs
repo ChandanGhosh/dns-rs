@@ -37,8 +37,11 @@ fn build_queries(count: usize, zone: &str) -> Vec<Vec<u8>> {
             encode_name(&mut packet, &name);
             packet.extend_from_slice(&QTYPE_A.to_be_bytes());
             packet.extend_from_slice(&CLASS_IN.to_be_bytes());
-            // OPT: root name, type 41, UDP size 1232, TTL 0, empty rdata.
-            packet.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
+            // OPT: root name, type 41, UDP size 1232, TTL with DO bit set
+            // (a validating stub asks for DNSSEC; servers must not set AD
+            // for clients that send neither DO nor AD, RFC 6840 5.8), empty
+            // rdata.
+            packet.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0x80, 0, 0, 0]);
             packet
         })
         .collect()
