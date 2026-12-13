@@ -27,16 +27,69 @@ pub fn nsec_covers(owner: &Name, next: &Name, name: &Name) -> bool {
     }
 }
 
-/// Whether an NSEC proves that `qtype` does not exist at its owner.
-#[must_use]
-pub fn nsec_proves_nodata(nsec: &NSEC, qtype: RecordType) -> bool {
-    let types: Vec<RecordType> = nsec.type_bit_maps().collect();
-    if types.contains(&qtype) {
+/// Whether a type bitmap lists `rtype`.
+fn bitmap_contains(mut types: impl Iterator<Item = RecordType>, rtype: RecordType) -> bool {
+    types.any(|candidate| candidate == rtype)
+}
+
+/// Whether a type bitmap describes a delegation point (NS set, SOA clear).
+fn bitmap_is_delegation(types: impl Iterator<Item = RecordType>) -> bool {
+    let mut ns = false;
+    let mut soa = false;
+    for rtype in types {
+        ns |= rtype == RecordType::NS;
+        soa |= rtype == RecordType::SOA;
+    }
+    ns && !soa
+}
+
+/// Whether a type bitmap proves that `qtype` does not exist at its owner.
+fn bitmap_proves_nodata(types: impl Iterator<Item = RecordType>, qtype: RecordType) -> bool {
+    let mut present = false;
+    let mut cname = false;
+    let mut ns = false;
+    let mut soa = false;
+    for rtype in types {
+        present |= rtype == qtype;
+        cname |= rtype == RecordType::CNAME;
+        ns |= rtype == RecordType::NS;
+        soa |= rtype == RecordType::SOA;
+    }
+    if present {
+        return false;
+    }
+    // A delegation NSEC only proves that the child has no DS RRset. Every
+    // other type at or below the zone cut belongs to the child zone, so a
+    // parent-side NSEC cannot deny it (RFC 6840 section 4.1).
+    if ns && !soa {
+        return qtype == RecordType::DS;
+    }
+    // DS records are served by the parent, so an apex NSEC (SOA set) cannot
+    // prove that a DS RRset is absent.
+    if qtype == RecordType::DS && soa {
         return false;
     }
     // A CNAME at the owner would have been followed instead of returning
-    // NODATA, unless the query was for CNAME itself.
-    qtype == RecordType::CNAME || !types.contains(&RecordType::CNAME)
+    // NODATA, unless the query was for CNAME itself (RFC 6840 section 4.3).
+    qtype == RecordType::CNAME || !cname
+}
+
+/// Whether an NSEC marks a delegation point (NS set, SOA clear).
+#[must_use]
+pub fn nsec_is_delegation(nsec: &NSEC) -> bool {
+    bitmap_is_delegation(nsec.type_bit_maps())
+}
+
+/// Whether an NSEC has the DNAME bit, which bars denying its subdomains.
+#[must_use]
+pub fn nsec_has_dname(nsec: &NSEC) -> bool {
+    bitmap_contains(nsec.type_bit_maps(), RecordType::DNAME)
+}
+
+/// Whether an NSEC proves that `qtype` does not exist at its owner.
+#[must_use]
+pub fn nsec_proves_nodata(nsec: &NSEC, qtype: RecordType) -> bool {
+    bitmap_proves_nodata(nsec.type_bit_maps(), qtype)
 }
 
 /// Compute the NSEC3 hash of a name (RFC 5155 §5).
@@ -87,14 +140,22 @@ pub fn nsec3_covers(owner_hash: &[u8], next_hash: &[u8], hash: &[u8]) -> bool {
     }
 }
 
+/// Whether an NSEC3 marks a delegation point (NS set, SOA clear).
+#[must_use]
+pub fn nsec3_is_delegation(nsec3: &NSEC3) -> bool {
+    bitmap_is_delegation(nsec3.type_bit_maps())
+}
+
+/// Whether an NSEC3 has the DNAME bit, which bars denying its subdomains.
+#[must_use]
+pub fn nsec3_has_dname(nsec3: &NSEC3) -> bool {
+    bitmap_contains(nsec3.type_bit_maps(), RecordType::DNAME)
+}
+
 /// Whether an NSEC3 proves that `qtype` does not exist at its owner.
 #[must_use]
 pub fn nsec3_proves_nodata(nsec3: &NSEC3, qtype: RecordType) -> bool {
-    let types: Vec<RecordType> = nsec3.type_bit_maps().collect();
-    if types.contains(&qtype) {
-        return false;
-    }
-    qtype == RecordType::CNAME || !types.contains(&RecordType::CNAME)
+    bitmap_proves_nodata(nsec3.type_bit_maps(), qtype)
 }
 
 /// Build the wildcard name for a closest encloser.
@@ -125,8 +186,9 @@ mod tests {
     use dns_proto::{NSEC, NSEC3, Name, Record, RecordType};
 
     use super::{
-        MAX_NSEC3_ITERATIONS, nsec_covers, nsec_proves_nodata, nsec3_covers, nsec3_hash,
-        nsec3_owner_hash, nsec3_proves_nodata, wildcard_name,
+        MAX_NSEC3_ITERATIONS, nsec_covers, nsec_has_dname, nsec_is_delegation, nsec_proves_nodata,
+        nsec3_covers, nsec3_has_dname, nsec3_hash, nsec3_is_delegation, nsec3_owner_hash,
+        nsec3_proves_nodata, wildcard_name,
     };
 
     fn name(text: &str) -> Name {
@@ -180,6 +242,23 @@ mod tests {
         assert!(!nsec_proves_nodata(&cname, RecordType::AAAA));
         assert!(!nsec_proves_nodata(&cname, RecordType::A));
         assert!(nsec_proves_nodata(&record, RecordType::CNAME));
+    }
+
+    #[test]
+    fn nsec_nodata_rejects_delegations_and_apex_ds() {
+        let delegation = nsec("child.example.", "z.example.", &[RecordType::NS]);
+        assert!(!nsec_proves_nodata(&delegation, RecordType::A));
+        assert!(nsec_proves_nodata(&delegation, RecordType::DS));
+        assert!(nsec_is_delegation(&delegation));
+
+        let apex = nsec("example.", "z.example.", &[RecordType::NS, RecordType::SOA]);
+        assert!(!nsec_proves_nodata(&apex, RecordType::DS));
+        assert!(nsec_proves_nodata(&apex, RecordType::A));
+        assert!(!nsec_is_delegation(&apex));
+
+        let dname = nsec("alias.example.", "z.example.", &[RecordType::DNAME]);
+        assert!(nsec_has_dname(&dname));
+        assert!(!nsec_has_dname(&apex));
     }
 
     #[test]
@@ -273,6 +352,33 @@ mod tests {
         assert!(nsec3_proves_nodata(&record, RecordType::AAAA));
         assert!(!nsec3_proves_nodata(&record, RecordType::A));
         assert!(nsec3_proves_nodata(&record, RecordType::CNAME));
+    }
+
+    #[test]
+    fn nsec3_nodata_rejects_delegations_and_apex_ds() {
+        let nsec3 = |types: Vec<RecordType>| {
+            NSEC3::new(
+                dns_proto::Nsec3HashAlgorithm::SHA1,
+                false,
+                0,
+                Vec::new(),
+                vec![0x01],
+                types,
+            )
+        };
+        let delegation = nsec3(vec![RecordType::NS]);
+        assert!(!nsec3_proves_nodata(&delegation, RecordType::A));
+        assert!(nsec3_proves_nodata(&delegation, RecordType::DS));
+        assert!(nsec3_is_delegation(&delegation));
+
+        let apex = nsec3(vec![RecordType::NS, RecordType::SOA]);
+        assert!(!nsec3_proves_nodata(&apex, RecordType::DS));
+        assert!(nsec3_proves_nodata(&apex, RecordType::A));
+        assert!(!nsec3_is_delegation(&apex));
+
+        let dname = nsec3(vec![RecordType::DNAME]);
+        assert!(nsec3_has_dname(&dname));
+        assert!(!nsec3_has_dname(&apex));
     }
 
     #[test]

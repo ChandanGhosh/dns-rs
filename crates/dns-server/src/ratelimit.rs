@@ -1,7 +1,7 @@
 //! Response-rate limiting and per-client concurrency limits.
 
 use std::hash::{BuildHasher, Hash};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -10,6 +10,26 @@ use dashmap::DashMap;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_TRACKED_CLIENTS: usize = 65_536;
+
+/// Normalize a client address for limiter keying.
+///
+/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`, produced by dual-stack
+/// listeners for IPv4 clients) collapse to plain IPv4. IPv6 addresses are
+/// aggregated to their /56 network: per-address (/128) limits are useless
+/// when a client can rotate through a /64 of privacy addresses at will,
+/// while a /56 still separates distinct subscriber networks.
+#[must_use]
+pub fn client_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        canonical @ IpAddr::V4(_) => canonical,
+        IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            let mut network = [0u8; 16];
+            network[..8].copy_from_slice(&octets[..8]);
+            IpAddr::V6(Ipv6Addr::from(network))
+        }
+    }
+}
 
 /// Maximum entries examined per eviction pass once a table is over its cap.
 const EVICTION_BATCH: usize = 512;
@@ -20,26 +40,72 @@ const EVICTION_TICK: u64 = 64;
 
 /// Visit entries from a rotating starting point.
 ///
-/// The old fixed-prefix scans always examined the same leading entries. If
-/// those entries stayed fresh or active, stale entries appended later were
-/// never reached and the table grew past its cap. Each pass advances the start
-/// by one batch, so every entry is eventually examined. Visiting stops as soon
-/// as `visit` returns `false`, keeping each pass bounded by the batch cap.
-fn for_rotating_entries<K, V, S, F>(map: &DashMap<K, V, S>, cursor: usize, mut visit: F)
+/// Each pass starts at the next shard and walks entries in that shard before
+/// moving on, so later shards cannot be starved by fresh entries in the first
+/// one. A second rotation moves the starting offset inside each shard once the
+/// shard has been visited; together they eventually reach every entry.
+///
+/// At most `limit` entries are examined per pass. That bound is the important
+/// one: under a flood of fresh spoofed sources nothing is stale, and an
+/// unbounded scan would walk the whole table every few queries while holding
+/// shard locks. Visiting stops early as soon as `visit` returns `false`.
+///
+/// Returns the number of entries examined.
+#[expect(
+    unsafe_code,
+    reason = "per-shard raw iteration is safe under the shard read guard; see SAFETY comments"
+)]
+fn for_rotating_entries<K, V, S, F>(
+    map: &DashMap<K, V, S>,
+    cursor: usize,
+    limit: usize,
+    mut visit: F,
+) -> usize
 where
     K: Copy + Eq + Hash,
     S: BuildHasher + Clone,
     F: FnMut(&K, &V) -> bool,
 {
-    let len = map.len();
-    if len == 0 {
-        return;
+    let shards = map.shards();
+    if shards.is_empty() {
+        return 0;
     }
-    for entry in map.iter().skip(cursor % len) {
-        if !visit(entry.key(), entry.value()) {
-            return;
+    let shard_count = shards.len();
+    let start = cursor % shard_count;
+    let offset_step = cursor / shard_count;
+    let mut examined = 0;
+
+    for step in 0..shard_count {
+        if examined >= limit {
+            break;
+        }
+        let shard = &shards[(start + step) % shard_count];
+        let guard = shard.read();
+        let length = guard.len();
+        if length == 0 {
+            continue;
+        }
+        // Wrap within the shard so the rotating offset reaches every entry
+        // rather than only the tail after it.
+        let offset = offset_step % length;
+        // SAFETY: the shard's read guard prevents concurrent mutation, so the
+        // buckets returned by `RawTable::iter` stay initialized for the loop.
+        let (wrapped, head) = unsafe { (guard.iter(), guard.iter()) };
+        for bucket in wrapped.skip(offset).chain(head.take(offset)) {
+            if examined >= limit {
+                return examined;
+            }
+            examined += 1;
+            // SAFETY: `guard` holds the shard's read lock, so every bucket
+            // stays initialized and immutable for the whole loop. `as_ref`
+            // returns the `(key, SharedValue)` pair stored in that bucket.
+            let (key, value) = unsafe { bucket.as_ref() };
+            if !visit(key, value.get()) {
+                return examined;
+            }
         }
     }
+    examined
 }
 
 /// The action the rate limiter asks the pipeline to take for a query.
@@ -109,6 +175,7 @@ impl RateLimiter {
 
     /// Classify `client`'s next query and consume a token when it is allowed.
     pub fn check(&self, client: IpAddr) -> RateDecision {
+        let client = client_key(client);
         let Some(inner) = &self.inner else {
             return RateDecision::Allow;
         };
@@ -163,21 +230,14 @@ impl RateLimiter {
         if !tick.is_multiple_of(EVICTION_TICK) {
             return 0;
         }
-        self.evict_stale_pass_at(
-            inner,
-            now,
-            ((tick / EVICTION_TICK) as usize).wrapping_mul(EVICTION_BATCH),
-        )
+        self.evict_stale_pass_at(inner, now, (tick / EVICTION_TICK) as usize)
     }
 
     /// One eviction pass starting from a rotating cursor.
     fn evict_stale_pass_at(&self, inner: &Inner, now: Instant, cursor: usize) -> usize {
         // Collect first: the shard read locks must be released before removal.
         let mut stale = Vec::new();
-        for_rotating_entries(&inner.buckets, cursor, |client, bucket| {
-            if stale.len() >= EVICTION_BATCH {
-                return false;
-            }
+        for_rotating_entries(&inner.buckets, cursor, EVICTION_BATCH, |client, bucket| {
             if now.saturating_duration_since(bucket.last).as_secs_f64() * inner.refill_per_second
                 >= inner.capacity
             {
@@ -231,6 +291,75 @@ pub struct Permit {
     _global: OwnedSemaphorePermit,
 }
 
+/// Simultaneous TCP/DoT/DoH connections allowed from one client IP.
+///
+/// The global connection semaphore bounds total file descriptors; this
+/// per-IP cap stops a single address from consuming the whole pool while
+/// other clients wait. It is deliberately generous: legitimate resolvers
+/// behind one NAT address rarely hold this many connections at once.
+pub(crate) const MAX_CONNECTIONS_PER_IP: usize = 256;
+
+/// Bounds concurrent connection-oriented connections per client IP.
+#[derive(Clone)]
+pub struct ConnectionLimiter {
+    max_per_ip: usize,
+    counts: Arc<DashMap<IpAddr, Arc<AtomicUsize>>>,
+}
+
+/// One per-IP connection slot, released on drop.
+pub struct ConnectionPermit {
+    limiter: ConnectionLimiter,
+    ip: IpAddr,
+    counter: Arc<AtomicUsize>,
+}
+
+impl ConnectionLimiter {
+    /// Create a limiter allowing at most `max_per_ip` connections per IP.
+    pub fn new(max_per_ip: usize) -> Self {
+        Self {
+            max_per_ip,
+            counts: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// Claim one connection slot for `ip`, or return `None` when the IP is
+    /// already at its cap.
+    pub fn try_acquire(&self, ip: IpAddr) -> Option<ConnectionPermit> {
+        let ip = client_key(ip);
+        let counter = {
+            let entry = self.counts.entry(ip).or_default();
+            Arc::clone(&entry)
+        };
+        loop {
+            let current = counter.load(Ordering::Relaxed);
+            if current >= self.max_per_ip {
+                return None;
+            }
+            if counter
+                .compare_exchange(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(ConnectionPermit {
+                    limiter: self.clone(),
+                    ip,
+                    counter,
+                });
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let counter = Arc::clone(&self.counter);
+            self.limiter
+                .counts
+                .remove_if(&self.ip, |_, value| Arc::ptr_eq(value, &counter));
+        }
+    }
+}
+
 impl ClientConcurrency {
     /// Create a limiter with the given per-client and global concurrency caps.
     pub fn new(max_per_client: usize, max_global: usize) -> Self {
@@ -257,6 +386,7 @@ impl ClientConcurrency {
     /// Try to reserve a slot. Returns `None` when the client or the server as
     /// a whole is already at its limit.
     pub fn try_acquire(&self, client: IpAddr) -> Option<Permit> {
+        let client = client_key(client);
         if self.tracked.load(Ordering::Relaxed) > self.max_clients {
             self.evict_idle();
         }
@@ -298,22 +428,24 @@ impl ClientConcurrency {
         if !tick.is_multiple_of(EVICTION_TICK) {
             return 0;
         }
-        self.evict_idle_pass_at(((tick / EVICTION_TICK) as usize).wrapping_mul(EVICTION_BATCH))
+        self.evict_idle_pass_at((tick / EVICTION_TICK) as usize)
     }
 
     /// One eviction pass starting from a rotating cursor.
     fn evict_idle_pass_at(&self, cursor: usize) -> usize {
         // Collect first: the shard read locks must be released before removal.
         let mut idle = Vec::new();
-        for_rotating_entries(&self.per_client, cursor, |client, semaphore| {
-            if idle.len() >= EVICTION_BATCH {
-                return false;
-            }
-            if semaphore.available_permits() >= self.max {
-                idle.push(*client);
-            }
-            true
-        });
+        for_rotating_entries(
+            &self.per_client,
+            cursor,
+            EVICTION_BATCH,
+            |client, semaphore| {
+                if semaphore.available_permits() >= self.max {
+                    idle.push(*client);
+                }
+                true
+            },
+        );
         let mut removed = 0;
         for client in idle {
             if self
@@ -343,7 +475,8 @@ mod tests {
     use dashmap::DashMap;
 
     use super::{
-        ClientConcurrency, EVICTION_BATCH, RateDecision, RateLimiter, for_rotating_entries,
+        ClientConcurrency, ConnectionLimiter, EVICTION_BATCH, RateDecision, RateLimiter,
+        for_rotating_entries,
     };
 
     /// The maintained entry count must match the map, otherwise the hot-path
@@ -488,9 +621,18 @@ mod tests {
         }
 
         assert_eq!(
-            limiter.evict_stale_pass_at(&inner, now, EVICTION_BATCH),
-            client_count - EVICTION_BATCH
+            limiter.evict_stale_pass_at(&inner, now, 0),
+            0,
+            "the first pass only sees the fresh prefix"
         );
+        let mut removed = 0;
+        for pass in 1..1_000 {
+            removed += limiter.evict_stale_pass_at(&inner, now, pass);
+            if inner.buckets.len() == EVICTION_BATCH {
+                break;
+            }
+        }
+        assert_eq!(removed, client_count - EVICTION_BATCH);
         assert_eq!(inner.buckets.len(), EVICTION_BATCH);
         assert!(
             fresh
@@ -568,10 +710,14 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            cc.evict_idle_pass_at(EVICTION_BATCH),
-            client_count - EVICTION_BATCH
-        );
+        let mut removed = 0;
+        for pass in 0..1_000 {
+            removed += cc.evict_idle_pass_at(pass);
+            if cc.per_client.len() == EVICTION_BATCH {
+                break;
+            }
+        }
+        assert_eq!(removed, client_count - EVICTION_BATCH);
         assert_eq!(cc.per_client.len(), EVICTION_BATCH);
         assert_eq!(cc.tracked.load(Ordering::Relaxed), EVICTION_BATCH);
         assert!(busy.iter().all(|client| cc.per_client.contains_key(client)));
@@ -582,7 +728,7 @@ mod tests {
     fn rotating_iteration_ignores_an_empty_map() {
         let map: DashMap<IpAddr, u8> = DashMap::new();
         let mut visited = false;
-        for_rotating_entries(&map, 0, |_, _| {
+        for_rotating_entries(&map, 0, EVICTION_BATCH, |_, _| {
             visited = true;
             true
         });
@@ -595,11 +741,23 @@ mod tests {
         map.insert(ip(1), 1);
         map.insert(ip(2), 2);
         let mut visited = 0;
-        for_rotating_entries(&map, 0, |_, _| {
+        for_rotating_entries(&map, 0, EVICTION_BATCH, |_, _| {
             visited += 1;
             false
         });
         assert_eq!(visited, 1);
+    }
+
+    #[test]
+    fn rotating_iteration_examines_at_most_one_batch() {
+        let map: DashMap<IpAddr, u8> = DashMap::new();
+        for index in 0..(EVICTION_BATCH * 3) as u16 {
+            map.insert(ip_index(index), 1);
+        }
+
+        let examined = for_rotating_entries(&map, 0, EVICTION_BATCH, |_, _| true);
+
+        assert_eq!(examined, EVICTION_BATCH);
     }
 
     #[test]
@@ -688,6 +846,86 @@ mod tests {
         assert_eq!(
             cc.tracked.load(Ordering::Relaxed),
             client_count - EVICTION_BATCH
+        );
+    }
+
+    #[test]
+    fn connection_limiter_caps_one_ip_without_affecting_others() {
+        let limiter = ConnectionLimiter::new(2);
+        let first = limiter.try_acquire(ip(1)).expect("first connection");
+        let second = limiter.try_acquire(ip(1)).expect("second connection");
+        assert!(
+            limiter.try_acquire(ip(1)).is_none(),
+            "third connection from the same IP exceeds the cap"
+        );
+        let _other = limiter
+            .try_acquire(ip(2))
+            .expect("a different IP is unaffected");
+
+        drop(first);
+        let third = limiter
+            .try_acquire(ip(1))
+            .expect("releasing a slot frees it again");
+        drop((second, third, _other));
+        assert_eq!(
+            limiter.counts.len(),
+            0,
+            "counters are removed when the last slot is released"
+        );
+    }
+
+    #[test]
+    fn connection_limiter_zero_cap_rejects_everything() {
+        let limiter = ConnectionLimiter::new(0);
+        assert!(limiter.try_acquire(ip(1)).is_none());
+    }
+
+    #[test]
+    fn client_key_collapses_mapped_v4_and_aggregates_v6_to_56() {
+        use std::net::Ipv6Addr;
+
+        let mapped = IpAddr::V6(Ipv6Addr::from([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1,
+        ]));
+        assert_eq!(super::client_key(mapped), ip(1));
+
+        let a = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6));
+        let same_network = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0xff00, 9, 9, 9));
+        let other_network = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 3, 3, 4, 5, 6));
+        assert_eq!(
+            super::client_key(a),
+            super::client_key(same_network),
+            "hosts inside one /56 share a bucket"
+        );
+        assert_ne!(
+            super::client_key(a),
+            super::client_key(other_network),
+            "different /56 networks stay separate"
+        );
+    }
+
+    #[test]
+    fn rate_limiter_shares_buckets_across_a_v6_56_and_mapped_v4() {
+        use std::net::Ipv6Addr;
+
+        let limiter = RateLimiter::with_max_clients(1, 0, 16);
+        let host_a = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6));
+        let host_b = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 7, 8, 9, 10));
+        assert_eq!(limiter.check(host_a), RateDecision::Allow);
+        assert_eq!(
+            limiter.check(host_b),
+            RateDecision::Drop,
+            "rotating privacy addresses inside one /56 share the bucket"
+        );
+
+        let mapped = IpAddr::V6(Ipv6Addr::from([
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 7,
+        ]));
+        assert_eq!(limiter.check(ip(7)), RateDecision::Allow);
+        assert_eq!(
+            limiter.check(mapped),
+            RateDecision::Drop,
+            "an IPv4-mapped twin shares the plain IPv4 bucket"
         );
     }
 }

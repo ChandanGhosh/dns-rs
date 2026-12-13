@@ -54,7 +54,7 @@ impl TrustAnchor {
 /// can replace the root anchor while resolutions are reading it.
 #[derive(Clone, Debug, Default)]
 pub struct TrustStore {
-    anchors: Arc<RwLock<Vec<TrustAnchor>>>,
+    anchors: Arc<RwLock<Vec<Arc<TrustAnchor>>>>,
 }
 
 impl TrustStore {
@@ -62,7 +62,7 @@ impl TrustStore {
     #[must_use]
     pub fn builtin() -> Self {
         Self {
-            anchors: Arc::new(RwLock::new(vec![root_trust_anchor().clone()])),
+            anchors: Arc::new(RwLock::new(vec![Arc::new(root_trust_anchor().clone())])),
         }
     }
 
@@ -97,7 +97,7 @@ impl TrustStore {
             }
         }
         Ok(Self {
-            anchors: Arc::new(RwLock::new(anchors)),
+            anchors: Arc::new(RwLock::new(anchors.into_iter().map(Arc::new).collect())),
         })
     }
 
@@ -108,10 +108,13 @@ impl TrustStore {
             .iter_mut()
             .find(|existing| existing.name == anchor.name)
         {
-            existing.keys.extend(anchor.keys);
-            existing.ds.extend(anchor.ds);
+            // Anchors are shared immutably; merging builds a fresh one.
+            let mut merged = (**existing).clone();
+            merged.keys.extend(anchor.keys);
+            merged.ds.extend(anchor.ds);
+            *existing = Arc::new(merged);
         } else {
-            anchors.push(anchor);
+            anchors.push(Arc::new(anchor));
         }
     }
 
@@ -125,26 +128,30 @@ impl TrustStore {
             .iter_mut()
             .find(|existing| existing.name == anchor.name)
         {
-            *existing = anchor;
+            *existing = Arc::new(anchor);
         } else {
-            anchors.push(anchor);
+            anchors.push(Arc::new(anchor));
         }
     }
 
     /// The anchor configured for exactly this zone.
     #[must_use]
-    pub fn anchor_for(&self, zone: &Name) -> Option<TrustAnchor> {
+    pub fn anchor_for(&self, zone: &Name) -> Option<Arc<TrustAnchor>> {
         self.anchors
             .read()
             .iter()
             .find(|anchor| anchor.name == *zone)
-            .cloned()
+            .map(Arc::clone)
     }
 
     /// All configured anchors.
     #[must_use]
     pub fn anchors(&self) -> Vec<TrustAnchor> {
-        self.anchors.read().clone()
+        self.anchors
+            .read()
+            .iter()
+            .map(|anchor| (**anchor).clone())
+            .collect()
     }
 
     /// Whether an anchor at or below `domain` covers `name`.
@@ -183,19 +190,55 @@ pub enum TrustAnchorError {
     Parse(String),
 }
 
+/// Join parenthesised multi-line records into logical lines.
+///
+/// Zone files may wrap long records in parentheses across lines. Returns
+/// `(first_line_number, joined_line)` pairs with the parenthesis characters
+/// removed; comment stripping is left to the caller.
+pub(crate) fn logical_lines(text: &str) -> Vec<(usize, String)> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    let mut first_line = 0usize;
+    for (index, raw_line) in text.lines().enumerate() {
+        if depth == 0 {
+            first_line = index + 1;
+        }
+        for character in raw_line.chars() {
+            match character {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => current.push(character),
+            }
+        }
+        if depth <= 0 {
+            depth = 0;
+            lines.push((first_line, std::mem::take(&mut current)));
+        } else {
+            current.push(' ');
+        }
+    }
+    if !current.trim().is_empty() {
+        lines.push((first_line, current));
+    }
+    lines
+}
+
 /// Parse one or more trust anchors from zone-file syntax.
 ///
 /// Each non-empty line has the form `name [ttl] [IN] DS ...` or
-/// `name [ttl] [IN] DNSKEY ...`.
+/// `name [ttl] [IN] DNSKEY ...`, optionally wrapped in parentheses across
+/// lines.
 pub fn parse_trust_anchors(text: &str) -> Result<Vec<TrustAnchor>, TrustAnchorError> {
     let mut anchors: Vec<TrustAnchor> = Vec::new();
-    for (index, raw_line) in text.lines().enumerate() {
-        let line = strip_comment(raw_line).trim();
+    for (line_number, joined) in logical_lines(text) {
+        let line = strip_comment(&joined);
+        let line = line.trim();
         if line.is_empty() {
             continue;
         }
         let record = parse_anchor_record(line)
-            .map_err(|message| TrustAnchorError::Parse(format!("line {}: {message}", index + 1)))?;
+            .map_err(|message| TrustAnchorError::Parse(format!("line {line_number}: {message}")))?;
         let name = record.name.clone();
         let mut anchor = match &record.data {
             RData::DNSSEC(DNSSECRData::DS(_)) => TrustAnchor::from_ds(name.clone(), vec![record]),
@@ -271,8 +314,10 @@ pub(crate) fn parse_anchor_record(line: &str) -> Result<Record, String> {
             let digest_type = rdata[2]
                 .parse::<u8>()
                 .map_err(|_| format!("invalid DS digest type {:?}", rdata[2]))?;
+            // Accept either hex case; zone files in the wild use both.
             let digest = HEXLOWER
                 .decode(rdata[3].as_bytes())
+                .or_else(|_| data_encoding::HEXUPPER.decode(rdata[3].as_bytes()))
                 .map_err(|_| "invalid DS digest hex".to_owned())?;
             Ok(Record::from_rdata(
                 name,
@@ -391,6 +436,20 @@ example.org. DNSKEY 257 3 8 AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbz
         let anchors = parse_trust_anchors(text).expect("parse anchors");
         assert_eq!(anchors.len(), 2);
         assert_eq!(anchors[0].name.to_ascii(), "example.com.");
+        assert_eq!(anchors[0].ds.len(), 1);
+        assert_eq!(anchors[1].keys.len(), 1);
+    }
+
+    #[test]
+    fn parses_uppercase_hex_and_parenthesised_multiline_records() {
+        let text = r#"
+example.com. 3600 IN DS 12345 8 2 ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789
+example.org. DNSKEY 257 3 8 (
+    AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbzxeF3
+)
+"#;
+        let anchors = parse_trust_anchors(text).expect("parse anchors");
+        assert_eq!(anchors.len(), 2);
         assert_eq!(anchors[0].ds.len(), 1);
         assert_eq!(anchors[1].keys.len(), 1);
     }

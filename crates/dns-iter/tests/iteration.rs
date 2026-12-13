@@ -431,6 +431,121 @@ async fn cname_chain_in_single_message() {
 }
 
 #[tokio::test]
+async fn cname_to_nxdomain_target_keeps_the_cname() {
+    // RFC 6604: the authoritative server answers the CNAME chain head with
+    // NXDOMAIN for the target. The CNAME must survive into the final
+    // answer alongside the NXDOMAIN rcode.
+    let server = MockAuth::start(|query, _tcp| {
+        let question = query.queries.first()?;
+        let qname = question.name.to_ascii().to_ascii_lowercase();
+        let response = match (qname.as_str(), question.query_type) {
+            ("com.", RecordType::NS) => referral(query, "com.", "ns.com.", [127, 0, 0, 1]),
+            ("example.com.", RecordType::NS) => {
+                referral(query, "example.com.", "ns.example.com.", [127, 0, 0, 1])
+            }
+            ("www.example.com.", RecordType::A) => {
+                let mut message = reply(query, ResponseCode::NXDomain);
+                message.add_answer(cname("www.example.com.", "gone.example.com."));
+                message.add_authority(soa("example.com."));
+                message
+            }
+            ("gone.example.com.", RecordType::A) => {
+                let mut message = reply(query, ResponseCode::NXDomain);
+                message.add_authority(soa("example.com."));
+                message
+            }
+            _ => reply(query, ResponseCode::ServFail),
+        };
+        Some(response)
+    })
+    .await;
+    let resolver = resolver(server.addr);
+
+    let message = resolver
+        .resolve("www.example.com.", RecordType::A)
+        .await
+        .expect("resolution succeeds");
+
+    assert_eq!(message.metadata.response_code, ResponseCode::NXDomain);
+    assert!(
+        message
+            .answers
+            .iter()
+            .any(|record| matches!(record.data, RData::CNAME(_))),
+        "the CNAME alias must be preserved, got {:?}",
+        message.answers
+    );
+}
+
+#[tokio::test]
+async fn edns_formerr_falls_back_to_a_plain_query() {
+    // A server that rejects EDNS with FORMERR is not lame: retrying without
+    // an OPT record must produce the answer.
+    let server = MockAuth::start(with_zone(|query| {
+        if query.edns.is_some() {
+            reply(query, ResponseCode::FormErr)
+        } else {
+            answer(query, vec![a("www.example.com.", [192, 0, 2, 9])])
+        }
+    }))
+    .await;
+    let resolver = resolver(server.addr);
+
+    let message = resolver
+        .resolve("www.example.com.", RecordType::A)
+        .await
+        .expect("EDNS-less retry resolves");
+
+    assert_eq!(message.answers.len(), 1);
+    assert!(
+        message
+            .answers
+            .iter()
+            .any(|record| matches!(record.data, RData::A(address) if address.0 == Ipv4Addr::new(192, 0, 2, 9)))
+    );
+}
+
+#[tokio::test]
+async fn badcookie_retries_with_the_fresh_server_cookie() {
+    // RFC 7873 section 5.3: BADCOOKIE carries the server cookie to retry
+    // with. A client-only cookie gets BADCOOKIE; echoing the issued server
+    // cookie gets the answer.
+    let server = MockAuth::start(with_zone(|query| {
+        let data = query_cookie(query).unwrap_or_default();
+        if data.len() >= 16 {
+            let mut message = answer(query, vec![a("www.example.com.", [192, 0, 2, 10])]);
+            echo_cookie(&mut message, query, false);
+            message
+        } else {
+            let mut message = reply(query, ResponseCode::BADCOOKIE);
+            let mut fresh = data[..8.min(data.len())].to_vec();
+            fresh.extend_from_slice(&[9u8; 8]);
+            let mut edns = Edns::new();
+            edns.options_mut().insert(EdnsOption::Unknown(10, fresh));
+            message.edns = Some(edns);
+            message
+        }
+    }))
+    .await;
+    let mut config = resolver_config(server.addr);
+    config.cookies = true;
+    let resolver = IteratorResolver::with_config(config, None).expect("resolver");
+
+    let message = resolver
+        .resolve("www.example.com.", RecordType::A)
+        .await
+        .expect("fresh-cookie retry resolves");
+
+    assert_eq!(message.answers.len(), 1);
+    assert!(
+        message
+            .answers
+            .iter()
+            .any(|record| matches!(record.data, RData::A(address) if address.0 == Ipv4Addr::new(192, 0, 2, 10)))
+    );
+}
+
+#[tokio::test]
 async fn cname_chain_at_the_limit_resolves() {
     let server = MockAuth::start(with_zone(|query| {
         answer(query, cname_chain(8, [192, 0, 2, 7]))

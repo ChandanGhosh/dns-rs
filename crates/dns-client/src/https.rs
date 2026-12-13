@@ -169,15 +169,26 @@ impl HttpsClient {
             }
         }
 
-        let body = timeout(dur, response.into_body().collect())
-            .await
-            .map_err(|_| ClientError::Timeout)?
-            .map_err(|error| ClientError::Http(error.to_string()))?
-            .to_bytes();
-        if body.len() > MAX_RESPONSE {
-            return Err(ClientError::Http("DoH response is too large".to_owned()));
-        }
-        Ok(body.to_vec())
+        // Accumulate with the cap enforced as frames arrive, so a hostile or
+        // buggy upstream cannot force an unbounded allocation that is only
+        // rejected after it has already been buffered in full.
+        let body = timeout(dur, async {
+            let mut body = response.into_body();
+            let mut out = Vec::new();
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|error| ClientError::Http(error.to_string()))?;
+                if let Ok(data) = frame.into_data() {
+                    if out.len() + data.len() > MAX_RESPONSE {
+                        return Err(ClientError::Http("DoH response is too large".to_owned()));
+                    }
+                    out.extend_from_slice(&data);
+                }
+            }
+            Ok::<Vec<u8>, ClientError>(out)
+        })
+        .await
+        .map_err(|_| ClientError::Timeout)??;
+        Ok(body)
     }
 }
 

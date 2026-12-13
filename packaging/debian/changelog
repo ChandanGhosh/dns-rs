@@ -1,3 +1,15 @@
+dns-rs (0.6.12) unstable; urgency=high
+
+  * Security hardening from the dns-rs-review triage: validated TTL
+    capping to the signature window, RFC 5011 REVOKE handling,
+    symlink-safe chown at startup, bounded rate-limit eviction,
+    coalescing follower takeover, cache-hit question casing,
+    DNAME and wildcard denial proofs, per-zone lameness with atomic
+    infra updates, EDNS/BADCOOKIE fallback, admission-order and
+    connection-limit fixes, and concurrent TCP pipelining.
+
+  -- Chandan Ghosh <ckghosh1983@gmail.com>  Sun, 13 Dec 2026 16:18:48 +0000
+
 dns-rs (0.6.11) unstable; urgency=low
 
   * Enforce Google Rust style lints and apply mechanical fixes.

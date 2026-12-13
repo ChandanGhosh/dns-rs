@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use dns_cache::{InfraCache, RrsetCache};
 use dns_client::{HttpsClient, TcpClient, TlsClient, UdpClient};
-use dns_dnssec::{MAX_NSEC3_ITERATIONS, Security, TrustStore};
+use dns_dnssec::{CryptoBudget, MAX_NSEC3_ITERATIONS, Security, TrustStore, unix_now};
 use dns_proto::{
-    Edns, Message, MessageType, Name, OpCode, Query, RData, Record, RecordType, ResponseCode,
+    CNAME, Edns, Message, MessageType, Name, OpCode, Query, RData, Record, RecordType, ResponseCode,
 };
 use ipnet::IpNet;
 use parking_lot::RwLock;
@@ -23,7 +23,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::ResolveError;
 use crate::cookies::CookieJar;
-use crate::root_hints;
+use crate::hints;
 use crate::scrub::{self, Referral};
 use crate::validate::{ResolveOptions, Resolved, ZoneCache};
 
@@ -33,12 +33,21 @@ const MAX_REFERRAL_ROUNDS: usize = 12;
 const MAX_SERVERS_PER_QUERY: usize = 8;
 const MAX_QUERIES_PER_RESOLUTION: u32 = 64;
 const MAX_NS_ADDRESS_PROBES: usize = 3;
+
+/// Signature verifications allowed for one client query.
+///
+/// KeyTrap (CVE-2023-50387) lets a zone publish many DNSKEY/RRSIG pairs that
+/// share a key tag. A legitimate chain needs a few dozen verifications, so
+/// this leaves headroom while bounding the CPU one query can consume.
+const MAX_CRYPTO_OPS_PER_RESOLUTION: u32 = 512;
 const UDP_TIMEOUT: Duration = Duration::from_secs(2);
 const TCP_TIMEOUT: Duration = Duration::from_secs(3);
 const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(10);
 const ROOT_PRIME_TIMEOUT: Duration = Duration::from_secs(5);
 const ROOT_PRIME_INTERVAL: Duration = Duration::from_secs(3600);
 const ROOT_PRIME_RETRY: Duration = Duration::from_secs(60);
+/// Servers whose RTT falls in the same bucket are shuffled on every query.
+const RTT_BUCKET_MS: u128 = 10;
 
 static LOCAL_DOMAINS: OnceLock<HashSet<Name>> = OnceLock::new();
 static LOCAL_FORWARD_NETS: OnceLock<Vec<IpNet>> = OnceLock::new();
@@ -341,18 +350,26 @@ enum Minimized {
     Continue,
 }
 
-/// Caps the total number of upstream exchanges for one client query, which
-/// bounds the work an adversarial delegation graph can cause.
+/// Caps the total number of upstream exchanges and signature verifications
+/// for one client query, which bounds the work an adversarial delegation graph
+/// or a KeyTrap-style answer can cause.
 #[derive(Debug)]
 pub(crate) struct Budget {
     remaining: AtomicU32,
+    crypto: CryptoBudget,
 }
 
 impl Budget {
     pub(crate) fn new(limit: u32) -> Self {
         Self {
             remaining: AtomicU32::new(limit),
+            crypto: CryptoBudget::new(MAX_CRYPTO_OPS_PER_RESOLUTION),
         }
+    }
+
+    /// Crypto budget shared by every validation step in this resolution.
+    pub(crate) fn crypto(&self) -> &CryptoBudget {
+        &self.crypto
     }
 
     fn spend(&self) -> bool {
@@ -574,6 +591,11 @@ impl IteratorResolver {
             Security::Insecure
         };
 
+        if security == Security::Secure {
+            // RFC 4035 section 5.3.3: authenticated data must not outlive the
+            // signature that proves it, regardless of the TTL on the wire.
+            cap_authenticated_ttls(&mut message, unix_now() as u32);
+        }
         if self.config.val_clean_additional && self.config.dnssec_validation {
             message.additionals.clear();
         }
@@ -778,7 +800,10 @@ impl IteratorResolver {
                     if cached_zone.num_labels() >= stub_zone.num_labels()
                         && stub_zone.zone_of(&cached_zone) =>
                 {
-                    (self.ordered_servers(cached_servers), cached_zone)
+                    (
+                        self.ordered_servers(cached_servers, &cached_zone),
+                        cached_zone,
+                    )
                 }
                 _ => {
                     stub_servers = Some(stub_start);
@@ -786,7 +811,7 @@ impl IteratorResolver {
                 }
             },
             None => match self.cached_delegation(&delegation_name) {
-                Some((zone, servers)) => (self.ordered_servers(servers), zone),
+                Some((zone, servers)) => (self.ordered_servers(servers, &zone), zone),
                 None => {
                     // The first iterative query primes the root delegation. This
                     // refreshes the built-in hints without delaying startup, and
@@ -794,7 +819,10 @@ impl IteratorResolver {
                     if let Err(error) = self.prime_if_stale().await {
                         debug!(%error, "root priming failed; using current root hints");
                     }
-                    (self.ordered_servers(self.root_servers()), Name::root())
+                    (
+                        self.ordered_servers(self.root_servers(), &Name::root()),
+                        Name::root(),
+                    )
                 }
             },
         };
@@ -828,9 +856,24 @@ impl IteratorResolver {
                 self.query_stub_servers(&stub, &name, qtype, &context)
                     .await?
             } else {
-                self.query_servers(&servers, &name, qtype, &context).await?
+                self.query_servers(&servers, &name, qtype, &context, &zone)
+                    .await?
             };
             scrub::scrub_authorities(&mut response, &name);
+
+            // Answer chains first: an NXDOMAIN can carry a CNAME whose target
+            // does not exist (RFC 6604), and dropping the CNAME here would
+            // lose the alias and make validation check the denial against
+            // the wrong name.
+            if let Some(answer) = self
+                .answer_chain(&name, qtype, &response, context.clone(), Some(&zone))
+                .await?
+            {
+                if !no_cache {
+                    self.cache_answers(&answer.message, Some(&zone));
+                }
+                return Ok(answer);
+            }
 
             if response.metadata.response_code == ResponseCode::NXDomain {
                 debug!(qname = %name, "authoritative NXDOMAIN");
@@ -843,16 +886,6 @@ impl IteratorResolver {
                 return Ok(WalkAnswer::new(
                     self.negative_message(&name, qtype, response),
                 ));
-            }
-
-            if let Some(answer) = self
-                .answer_chain(&name, qtype, &response, context.clone(), Some(&zone))
-                .await?
-            {
-                if !no_cache {
-                    self.cache_answers(&answer.message, Some(&zone));
-                }
-                return Ok(answer);
             }
 
             let Some(referral) =
@@ -919,7 +952,7 @@ impl IteratorResolver {
             debug!(qname = %qname, step = %suffix, "QNAME minimisation step");
 
             let mut response = match self
-                .query_servers(servers, &suffix, RecordType::NS, context)
+                .query_servers(servers, &suffix, RecordType::NS, context, zone)
                 .await
             {
                 Ok(response) => response,
@@ -932,6 +965,14 @@ impl IteratorResolver {
                 }
             };
 
+            if response.metadata.response_code == ResponseCode::NXDomain
+                && scrub::cname_target(&response, &suffix).is_some()
+            {
+                // A CNAME at this suffix (with an NXDOMAIN target) is not a
+                // minimisation result; let the full walk resolve the chain.
+                debug!(step = %suffix, "minimisation fell back to full query for CNAME");
+                return Ok(Minimized::Continue);
+            }
             if response.metadata.response_code == ResponseCode::NXDomain {
                 // Authorities sometimes return NXDOMAIN for an empty
                 // non-terminal while still serving names beneath it from a
@@ -1076,6 +1117,52 @@ impl IteratorResolver {
             }
 
             let Some(target) = scrub::cname_target(response, &current) else {
+                // No CNAME at this name: a DNAME at an ancestor redirects
+                // the whole subtree (RFC 6672). Synthesise the CNAME the
+                // server would have sent, carrying the signed DNAME along
+                // so validation can trust the synthesis.
+                if let Some((dname_record, substituted)) =
+                    scrub::dname_redirect_for(&response.answers, &current)
+                    && zone.is_none_or(|zone| zone.zone_of(&dname_record.name))
+                {
+                    if links == MAX_CNAME_CHAIN {
+                        return Err(ResolveError::CnameChainTooLong);
+                    }
+                    links += 1;
+                    let dname_ttl = dname_record.ttl;
+                    note_origins(&mut origins, std::slice::from_ref(&dname_record), zone);
+                    let signatures =
+                        rrsigs_for(&response.answers, &dname_record.name, RecordType::DNAME);
+                    note_origins(&mut origins, &signatures, zone);
+                    chain.push(dname_record);
+                    chain.extend(signatures);
+                    chain.push(Record::from_rdata(
+                        current.clone(),
+                        dname_ttl,
+                        RData::CNAME(CNAME(substituted.clone())),
+                    ));
+                    if !zone.is_none_or(|zone| zone.zone_of(&substituted)) {
+                        debug!(
+                            %current,
+                            %substituted,
+                            "DNAME target is outside the answering zone; resolving it separately"
+                        );
+                        return self
+                            .resolve_chain_target(
+                                qname,
+                                qtype,
+                                substituted,
+                                chain,
+                                origins,
+                                context,
+                            )
+                            .await
+                            .map(Some);
+                    }
+                    current = substituted;
+                    continue;
+                }
+
                 if chain.is_empty() {
                     // Answers exist but none belong to this query.
                     return Ok(None);
@@ -1208,7 +1295,7 @@ impl IteratorResolver {
                     "forwarder returned an error; trying the next one"
                 );
                 if let Some(infra) = &self.infra {
-                    infra.record_failure(&server.addr);
+                    infra.record_failure(&server.addr, &Name::root());
                 }
                 last_error = Some(ResolveError::NoNameservers);
                 continue;
@@ -1221,15 +1308,8 @@ impl IteratorResolver {
             // SOA is only a SHOULD in RFC 2308 and nextdns.io omits it. Treat
             // such a reply as negative here, otherwise every later forwarder is
             // asked and the valid NODATA becomes `NoNameservers`.
-            let negative = response.metadata.response_code == ResponseCode::NXDomain
-                || (response.metadata.response_code == ResponseCode::NoError
-                    && response.answers.is_empty());
-            if negative {
-                return Ok(WalkAnswer::new(
-                    self.negative_message(name, qtype, response),
-                ));
-            }
-
+            // Chains first, as in the iterative walk: a forwarder NXDOMAIN
+            // can carry the CNAME that led to the missing target (RFC 6604).
             if let Some(answer) = self
                 .answer_chain(name, qtype, &response, context.clone(), None)
                 .await?
@@ -1238,6 +1318,15 @@ impl IteratorResolver {
                 // scrubbed the response, so its answer RRsets may span zones.
                 self.cache_answers(&answer.message, None);
                 return Ok(answer);
+            }
+
+            let negative = response.metadata.response_code == ResponseCode::NXDomain
+                || (response.metadata.response_code == ResponseCode::NoError
+                    && response.answers.is_empty());
+            if negative {
+                return Ok(WalkAnswer::new(
+                    self.negative_message(name, qtype, response),
+                ));
             }
 
             debug!(addr = %server.addr, "forwarder returned no usable answer; trying the next one");
@@ -1256,7 +1345,9 @@ impl IteratorResolver {
         context: &WalkContext<'_>,
     ) -> Result<Message, ResolveError> {
         if server.transport == ForwardTransport::Plain {
-            return self.exchange(server.addr, name, qtype, context).await;
+            return self
+                .exchange(server.addr, name, qtype, context, &Name::root())
+                .await;
         }
         if !context.budget.spend() {
             return Err(ResolveError::DepthExceeded);
@@ -1368,7 +1459,16 @@ impl IteratorResolver {
             }
         }
         match last_error {
-            Some(error @ ResolveError::InvalidResponse(_)) => Err(error),
+            // Budget exhaustion is not "no nameservers": reporting it as such
+            // would wrongly trigger forward fallback to another upstream.
+            Some(error)
+                if matches!(
+                    error,
+                    ResolveError::InvalidResponse(_) | ResolveError::DepthExceeded
+                ) =>
+            {
+                Err(error)
+            }
             _ => Err(ResolveError::NoNameservers),
         }
     }
@@ -1379,6 +1479,7 @@ impl IteratorResolver {
         name: &Name,
         qtype: RecordType,
         context: &WalkContext<'_>,
+        zone: &Name,
     ) -> Result<Message, ResolveError> {
         if servers.is_empty() {
             return Err(ResolveError::NoNameservers);
@@ -1393,7 +1494,7 @@ impl IteratorResolver {
                 .iter()
                 .take(MAX_SERVERS_PER_QUERY)
                 .copied()
-                .filter(|server| !infra.is_backed_off(server))
+                .filter(|server| !infra.is_backed_off(server, zone))
                 .collect();
             if ready.is_empty() {
                 servers
@@ -1413,7 +1514,7 @@ impl IteratorResolver {
         };
 
         for server in &candidates {
-            match self.exchange(*server, name, qtype, context).await {
+            match self.exchange(*server, name, qtype, context, zone).await {
                 Ok(response) => {
                     if scrub::is_lame(&response) {
                         debug!(
@@ -1427,9 +1528,9 @@ impl IteratorResolver {
                         );
                         if let Some(infra) = &self.infra {
                             if response.metadata.response_code == ResponseCode::NoError {
-                                infra.mark_lame(server);
+                                infra.mark_lame(server, zone);
                             } else {
-                                infra.record_failure(server);
+                                infra.record_failure(server, zone);
                             }
                         }
                         last_error = Some(ResolveError::NoNameservers);
@@ -1448,7 +1549,16 @@ impl IteratorResolver {
         // fall back to the full query. Keep protocol violations visible so
         // spoofed/garbled replies still surface as errors.
         match last_error {
-            Some(error @ ResolveError::InvalidResponse(_)) => Err(error),
+            // Budget exhaustion is not "no nameservers": reporting it as such
+            // would wrongly trigger forward fallback to another upstream.
+            Some(error)
+                if matches!(
+                    error,
+                    ResolveError::InvalidResponse(_) | ResolveError::DepthExceeded
+                ) =>
+            {
+                Err(error)
+            }
             _ => Err(ResolveError::NoNameservers),
         }
     }
@@ -1459,6 +1569,7 @@ impl IteratorResolver {
         name: &Name,
         qtype: RecordType,
         context: &WalkContext<'_>,
+        zone: &Name,
     ) -> Result<Message, ResolveError> {
         if !context.budget.spend() {
             return Err(ResolveError::DepthExceeded);
@@ -1468,11 +1579,12 @@ impl IteratorResolver {
                 .infra
                 .as_ref()
                 .is_none_or(|infra| infra.caps_supported(&server));
-        let sent_name = if caps {
+        let mut sent_name = if caps {
             randomize_case(name)
         } else {
             name.clone()
         };
+        let mut require_case = caps;
 
         let mut query = self.build_query(
             &sent_name,
@@ -1483,68 +1595,141 @@ impl IteratorResolver {
         );
         query.metadata.checking_disabled = context.checking_disabled;
         let started = Instant::now();
-        let response = self
-            .udp_exchange_with_retry(server, &query, context.deadline)
+        let mut response = self
+            .udp_exchange_with_retry(server, &query, context.deadline, zone, &context.budget)
             .await?;
 
-        if !self.response_valid(
-            &query,
-            &sent_name,
-            qtype,
-            ResponseChecks {
-                require_case: caps,
-                require_cookie: self.config.cookies,
-            },
-            &response,
-            server,
-        ) {
-            if !caps {
+        // EDNS negotiation fallback: FORMERR/NOTIMP/BADVERS mean this server
+        // cannot handle our EDNS, and BADCOOKIE (RFC 7873 section 5.3) asks
+        // for a retry carrying its current server cookie. Retry once in the
+        // requested form instead of letting the caller mark the server lame.
+        // Identity is checked first so a spoofed error cannot force the
+        // downgrade; the retry response is still fully validated below.
+        if query.edns.is_some() && self.response_identity_valid(&query, &response, server, false) {
+            match response.metadata.response_code {
+                ResponseCode::BADCOOKIE => {
+                    let stored = self.config.cookies
+                        && self
+                            .cookies
+                            .validate_response(server, response.edns.as_ref());
+                    if !stored {
+                        self.cookies.forget_server_cookie(server);
+                    }
+                    debug!(%server, "BADCOOKIE; retrying with the fresh server cookie");
+                    if !context.budget.spend() {
+                        return Err(ResolveError::DepthExceeded);
+                    }
+                    query = self.build_query(
+                        &sent_name,
+                        qtype,
+                        server,
+                        context.recursion_desired,
+                        context.dnssec_ok,
+                    );
+                    query.metadata.checking_disabled = context.checking_disabled;
+                    response = self
+                        .udp_exchange_with_retry(
+                            server,
+                            &query,
+                            context.deadline,
+                            zone,
+                            &context.budget,
+                        )
+                        .await?;
+                }
+                ResponseCode::FormErr | ResponseCode::NotImp | ResponseCode::BADVERS => {
+                    debug!(%server, rcode = ?response.metadata.response_code, "EDNS refused; retrying without EDNS");
+                    let mut plain = Message::new(rand::random(), MessageType::Query, OpCode::Query);
+                    plain.metadata.recursion_desired = context.recursion_desired;
+                    plain.metadata.checking_disabled = context.checking_disabled;
+                    plain.add_query(Query::query(sent_name.clone(), qtype));
+                    if !context.budget.spend() {
+                        return Err(ResolveError::DepthExceeded);
+                    }
+                    query = plain;
+                    response = self
+                        .udp_exchange_with_retry(
+                            server,
+                            &query,
+                            context.deadline,
+                            zone,
+                            &context.budget,
+                        )
+                        .await?;
+                }
+                _ => {}
+            }
+        }
+
+        let checks = ResponseChecks {
+            require_case,
+            require_cookie: self.config.cookies,
+        };
+        if !self.response_valid(&query, &sent_name, qtype, checks, &response, server) {
+            // A response that fails identity or COOKIE validation is not a
+            // 0x20 negotiation signal; reject it immediately so a spoofed
+            // packet cannot force a lowercase retry or disable 0x20.
+            if !caps || !self.response_case_mismatch(&query, &sent_name, qtype, &response, server) {
                 return Err(ResolveError::InvalidResponse(
                     "response failed validation".to_owned(),
                 ));
             }
 
-            // The server does not echo QNAME case. Retry once in lowercase and
-            // remember that this server cannot do DNS 0x20.
+            // The server does not echo QNAME case. Retry once in lowercase;
+            // repeated mismatches retire 0x20 for this server.
             debug!(%server, "0x20 case mismatch; retrying without case randomisation");
             if let Some(infra) = &self.infra {
-                infra.mark_caps_unsupported(&server);
+                infra.record_caps_mismatch(&server);
             }
             let plain = name.clone();
-            let mut query = self.build_query(
+            let mut plain_query = self.build_query(
                 &plain,
                 qtype,
                 server,
                 context.recursion_desired,
                 context.dnssec_ok,
             );
-            query.metadata.checking_disabled = context.checking_disabled;
-            let response = self
-                .udp_exchange_with_retry(server, &query, context.deadline)
+            plain_query.metadata.checking_disabled = context.checking_disabled;
+            if !context.budget.spend() {
+                return Err(ResolveError::DepthExceeded);
+            }
+            let plain_response = self
+                .udp_exchange_with_retry(
+                    server,
+                    &plain_query,
+                    context.deadline,
+                    zone,
+                    &context.budget,
+                )
                 .await?;
             if !self.response_valid(
-                &query,
+                &plain_query,
                 &plain,
                 qtype,
                 ResponseChecks {
                     require_case: false,
                     require_cookie: self.config.cookies,
                 },
-                &response,
+                &plain_response,
                 server,
             ) {
                 return Err(ResolveError::InvalidResponse(
                     "response failed validation".to_owned(),
                 ));
             }
-            if let Some(infra) = &self.infra {
-                infra.update_rtt(&server, started.elapsed());
-            }
-            return Ok(self.finish_response(response));
+            // Fall through with the lowercase exchange as the current one so
+            // the truncation check below also applies to this response.
+            query = plain_query;
+            sent_name = plain;
+            require_case = false;
+            response = plain_response;
         }
 
         if response.metadata.truncation {
             debug!(%server, "truncated UDP response; retrying over TCP");
+            if !context.budget.spend() {
+                return Err(ResolveError::DepthExceeded);
+            }
             let wire = dns_proto::encode(&query)
                 .map_err(|error| ResolveError::InvalidResponse(error.to_string()))?;
             let wire = self
@@ -1559,7 +1744,7 @@ impl IteratorResolver {
                 &sent_name,
                 qtype,
                 ResponseChecks {
-                    require_case: caps,
+                    require_case,
                     require_cookie: self.config.cookies,
                 },
                 &response,
@@ -1570,13 +1755,13 @@ impl IteratorResolver {
                 ));
             }
             if let Some(infra) = &self.infra {
-                infra.update_rtt(&server, started.elapsed());
+                infra.update_rtt(&server, zone, started.elapsed());
             }
             return Ok(self.finish_response(response));
         }
 
         if let Some(infra) = &self.infra {
-            infra.update_rtt(&server, started.elapsed());
+            infra.update_rtt(&server, zone, started.elapsed());
         }
         Ok(self.finish_response(response))
     }
@@ -1619,6 +1804,8 @@ impl IteratorResolver {
         server: SocketAddr,
         query: &Message,
         deadline: Instant,
+        zone: &Name,
+        budget: &Budget,
     ) -> Result<Message, ResolveError> {
         match self.udp_exchange(server, query, deadline).await {
             Ok(response) => Ok(response),
@@ -1626,9 +1813,9 @@ impl IteratorResolver {
                 let Some(infra) = &self.infra else {
                     return Err(error);
                 };
-                infra.record_timeout(&server);
+                infra.record_timeout(&server, zone);
                 let delay = infra
-                    .backoff_remaining(&server)
+                    .backoff_remaining(&server, zone)
                     .unwrap_or_default()
                     .min(remaining(deadline, Duration::from_secs(1)));
                 if !delay.is_zero() {
@@ -1637,9 +1824,12 @@ impl IteratorResolver {
                 if Instant::now() >= deadline {
                     return Err(error);
                 }
+                if !budget.spend() {
+                    return Err(ResolveError::DepthExceeded);
+                }
                 let result = self.udp_exchange(server, query, deadline).await;
                 if result.is_err() {
-                    infra.record_timeout(&server);
+                    infra.record_timeout(&server, zone);
                 }
                 result
             }
@@ -1647,7 +1837,7 @@ impl IteratorResolver {
                 if let Some(infra) = &self.infra
                     && matches!(error, ResolveError::Io(_))
                 {
-                    infra.record_timeout(&server);
+                    infra.record_timeout(&server, zone);
                 }
                 Err(error)
             }
@@ -1663,16 +1853,33 @@ impl IteratorResolver {
         response: &Message,
         server: SocketAddr,
     ) -> bool {
+        if !self.response_identity_valid(query, response, server, checks.require_cookie) {
+            return false;
+        }
+        if !scrub::question_matches(sent_name, qtype, response, checks.require_case) {
+            return false;
+        }
+        true
+    }
+
+    /// Validate the parts of a response that do not depend on QNAME case.
+    ///
+    /// Kept separate so a case-only mismatch can be distinguished from a
+    /// spoofed packet before 0x20 is downgraded for the server.
+    fn response_identity_valid(
+        &self,
+        query: &Message,
+        response: &Message,
+        server: SocketAddr,
+        require_cookie: bool,
+    ) -> bool {
         if response.metadata.id != query.metadata.id
             || response.metadata.message_type != MessageType::Response
             || response.metadata.op_code != OpCode::Query
         {
             return false;
         }
-        if !scrub::question_matches(sent_name, qtype, response, checks.require_case) {
-            return false;
-        }
-        if checks.require_cookie
+        if require_cookie
             && self.config.cookies
             && !self
                 .cookies
@@ -1682,6 +1889,21 @@ impl IteratorResolver {
             return false;
         }
         true
+    }
+
+    /// Whether the response is a legitimate answer to our query that differs
+    /// only in QNAME case.
+    fn response_case_mismatch(
+        &self,
+        query: &Message,
+        sent_name: &Name,
+        qtype: RecordType,
+        response: &Message,
+        server: SocketAddr,
+    ) -> bool {
+        self.response_identity_valid(query, response, server, self.config.cookies)
+            && !scrub::question_matches(sent_name, qtype, response, true)
+            && scrub::question_matches(sent_name, qtype, response, false)
     }
 
     fn build_query(
@@ -1782,7 +2004,7 @@ impl IteratorResolver {
         self.config
             .bootstrap_servers
             .clone()
-            .unwrap_or_else(root_hints)
+            .unwrap_or_else(hints::root_hints)
     }
 
     /// Refresh the root delegation if the last success is stale.
@@ -1843,13 +2065,13 @@ impl IteratorResolver {
             .config
             .bootstrap_servers
             .clone()
-            .unwrap_or_else(root_hints);
+            .unwrap_or_else(hints::root_hints);
         let name = Name::root();
         let deadline = Instant::now() + ROOT_PRIME_TIMEOUT;
         let mut last_error = None;
 
         for server in self
-            .ordered_servers(seeds)
+            .ordered_servers(seeds, &Name::root())
             .into_iter()
             .take(MAX_SERVERS_PER_QUERY)
         {
@@ -1857,7 +2079,7 @@ impl IteratorResolver {
                 break;
             }
             let query =
-                self.build_query_with_cookies(&name, RecordType::NS, server, false, false, false);
+                self.build_query_with_cookies(&name, RecordType::NS, server, false, false, true);
             let response = match self.udp_exchange(server, &query, deadline).await {
                 Ok(response) => response,
                 Err(error) => {
@@ -1865,27 +2087,64 @@ impl IteratorResolver {
                     continue;
                 }
             };
-            if !self.response_valid(
+            // A truncated priming reply must be retried over TCP; accepting
+            // the partial UDP answer would silently drop NS targets or glue.
+            let response = if response.metadata.truncation {
+                let wire = match dns_proto::encode(&query) {
+                    Ok(wire) => wire,
+                    Err(error) => {
+                        last_error = Some(ResolveError::InvalidResponse(error.to_string()));
+                        continue;
+                    }
+                };
+                let wire = match self
+                    .tcp
+                    .send_recv(server, &wire, remaining(deadline, TCP_TIMEOUT))
+                    .await
+                {
+                    Ok(wire) => wire,
+                    Err(error) => {
+                        last_error = Some(ResolveError::Io(error.to_string()));
+                        continue;
+                    }
+                };
+                match dns_proto::decode(&wire) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        last_error = Some(ResolveError::InvalidResponse(error.to_string()));
+                        continue;
+                    }
+                }
+            } else {
+                response
+            };
+            let valid = self.response_valid(
                 &query,
                 &name,
                 RecordType::NS,
                 ResponseChecks {
                     require_case: false,
-                    require_cookie: false,
+                    require_cookie: true,
                 },
                 &response,
                 server,
-            ) {
+            );
+            if !valid || !response.metadata.authoritative {
                 last_error = Some(ResolveError::InvalidResponse(
                     "root priming response failed validation".to_owned(),
                 ));
                 continue;
             }
 
-            let servers = self.root_addresses(&response);
+            // With the built-in hints, accept only addresses that are already
+            // part of the trusted root set. A spoofed priming answer can then
+            // reorder liveness but cannot replace the roots with an arbitrary
+            // list for the next hour. A configured bootstrap list is trusted
+            // as-is because it is an explicit operator choice.
+            let servers = self.trusted_root_addresses(self.root_addresses(&response));
             if servers.is_empty() {
                 last_error = Some(ResolveError::InvalidResponse(
-                    "root priming response had no NS addresses".to_owned(),
+                    "root priming response had no trusted NS addresses".to_owned(),
                 ));
                 continue;
             }
@@ -1941,19 +2200,49 @@ impl IteratorResolver {
         servers
     }
 
-    fn ordered_servers(&self, servers: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    /// Restrict learned root addresses to the built-in hint set.
+    ///
+    /// The address list is replaced for an hour, so without this check a single
+    /// spoofed priming reply could redirect every subsequent resolution through
+    /// an attacker-controlled "root". Bootstrap servers configured by the
+    /// operator bypass the check because they are explicitly trusted.
+    fn trusted_root_addresses(&self, learned: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        if self.config.bootstrap_servers.is_some() {
+            return learned;
+        }
+        let hint_ips: HashSet<IpAddr> = hints::root_hints()
+            .into_iter()
+            .map(|hint| hint.ip())
+            .collect();
+        learned
+            .into_iter()
+            .filter(|server| hint_ips.contains(&server.ip()))
+            .collect()
+    }
+
+    fn ordered_servers(&self, servers: Vec<SocketAddr>, zone: &Name) -> Vec<SocketAddr> {
+        use rand::seq::SliceRandom;
+
         let mut servers: Vec<SocketAddr> = servers
             .into_iter()
             .filter(|server| self.address_allowed(server))
             .collect();
+        // Dedup in place: a server list is at most a handful of addresses, so
+        // sort-and-dedup beats building a set and allocating for it.
+        servers.sort_unstable();
         servers.dedup();
+        // Shuffle first so an attacker cannot predict which address will be
+        // tried next. The stable sort below preserves this order within an RTT
+        // bucket, leaving only servers with meaningfully different latency
+        // preferred over each other.
+        servers.shuffle(&mut rand::rng());
         if let Some(infra) = &self.infra {
             servers.sort_by_key(|server| {
                 let entry = infra.get(server);
                 (
-                    entry.as_ref().is_some_and(|entry| entry.lame),
-                    infra.is_backed_off(server),
-                    entry.map_or(Duration::from_millis(100), |entry| entry.rtt),
+                    infra.is_lame(server, zone),
+                    infra.is_backed_off(server, zone),
+                    entry.map_or(100, |entry| entry.rtt.as_millis() / RTT_BUCKET_MS),
                 )
             });
         }
@@ -2061,7 +2350,7 @@ impl IteratorResolver {
         if servers.is_empty() {
             return Err(ResolveError::NoNameservers);
         }
-        Ok(self.ordered_servers(servers))
+        Ok(self.ordered_servers(servers, &referral.zone))
     }
 
     /// Find the deepest cached NS delegation covering `qname`.
@@ -2119,16 +2408,25 @@ impl IteratorResolver {
 
         if !referral.nameserver_records.is_empty() {
             let ttl = min_ttl(&referral.nameserver_records);
-            cache.insert(
+            cache.insert_with_credibility(
                 referral.zone.clone(),
                 RecordType::NS,
                 referral.nameserver_records.clone(),
                 Duration::from_secs(u64::from(ttl)),
+                dns_cache::Credibility::Delegation,
             );
         }
 
         for (name, qtype, records, ttl) in group_rrsets(&referral.glue) {
-            cache.insert(name, qtype, records, Duration::from_secs(u64::from(ttl)));
+            cache.insert_with_credibility(
+                name,
+                qtype,
+                records,
+                Duration::from_secs(u64::from(ttl)),
+                // Glue rides along in a referral's additional section; it must
+                // never overwrite addresses learned authoritatively.
+                dns_cache::Credibility::Additional,
+            );
         }
     }
 
@@ -2237,6 +2535,88 @@ fn strip_dnssec_records(message: &mut Message, qtype: RecordType) {
     message.additionals.retain(keep);
 }
 
+/// Cap every authenticated RRset to its signature validity window.
+///
+/// The wire TTL is not covered by the signature, so an attacker can replay a
+/// valid RRset with an inflated TTL. RFC 4035 section 5.3.3 requires the TTL
+/// of an authenticated RRset and its RRSIG to be no greater than the minimum
+/// of the received TTL, the RRSIG's Original TTL, and the time until the
+/// signature expires.
+fn cap_authenticated_ttls(message: &mut Message, now: u32) {
+    cap_section_ttls(&mut message.answers, now);
+    cap_section_ttls(&mut message.authorities, now);
+    cap_section_ttls(&mut message.additionals, now);
+    cap_negative_soa_ttl(message);
+}
+
+/// Apply [`cap_authenticated_ttls`] within one message section.
+fn cap_section_ttls(records: &mut [Record], now: u32) {
+    let mut caps: HashMap<(Name, u16), u32> = HashMap::new();
+    for record in records.iter() {
+        let Some(signature) = dns_dnssec::rrsig_of(record) else {
+            continue;
+        };
+        // Several signatures can cover the same RRset (key rollover or
+        // algorithm diversity). The earliest-expiring one is the safe bound
+        // because validation may have accepted any of them.
+        let cap = record
+            .ttl
+            .min(signature.input().original_ttl)
+            .min(signature.input().sig_expiration.get().saturating_sub(now));
+        caps.entry((
+            record.name.clone(),
+            u16::from(signature.input().type_covered),
+        ))
+        .and_modify(|current| *current = (*current).min(cap))
+        .or_insert(cap);
+    }
+    if caps.is_empty() {
+        return;
+    }
+
+    for record in records.iter_mut() {
+        let covered = if record.record_type() == RecordType::RRSIG {
+            dns_dnssec::rrsig_of(record).map(|signature| signature.input().type_covered)
+        } else {
+            Some(record.record_type())
+        };
+        if let Some(covered) = covered
+            && let Some(cap) = caps.get(&(record.name.clone(), u16::from(covered)))
+        {
+            record.ttl = record.ttl.min(*cap);
+        }
+    }
+}
+
+/// Bound a negative answer's SOA TTL by its denial proof.
+///
+/// RFC 4035 section 5.4: the negative TTL is also limited by the NSEC or NSEC3
+/// records that prove the denial. Without this, a signed SOA with a long TTL
+/// would keep an NXDOMAIN or NODATA answer cached after the denial expired.
+fn cap_negative_soa_ttl(message: &mut Message) {
+    let Some(denial_ttl) = message
+        .authorities
+        .iter()
+        .filter(|record| matches!(record.record_type(), RecordType::NSEC | RecordType::NSEC3))
+        .map(|record| record.ttl)
+        .min()
+    else {
+        return;
+    };
+
+    for record in &mut message.authorities {
+        let is_soa = match record.record_type() {
+            RecordType::SOA => true,
+            RecordType::RRSIG => dns_dnssec::rrsig_of(record)
+                .is_some_and(|signature| signature.input().type_covered == RecordType::SOA),
+            _ => false,
+        };
+        if is_soa {
+            record.ttl = record.ttl.min(denial_ttl);
+        }
+    }
+}
+
 fn remaining(deadline: Instant, default: Duration) -> Duration {
     deadline
         .saturating_duration_since(Instant::now())
@@ -2301,17 +2681,17 @@ mod tests {
     use dns_dnssec::{TrustAnchor, TrustStore};
     use dns_proto::{
         Algorithm, CNAME, DNSKEY, DNSSECRData, Edns, EdnsCode, EdnsOption, Message, MessageType,
-        NS, Name, OpCode, PublicKeyBuf, Query, RData, RRSIG, Record, RecordType, ResponseCode, SOA,
-        SerialNumber, SigInput, TBS,
+        NS, NSEC, Name, OpCode, PublicKeyBuf, Query, RData, RRSIG, Record, RecordType,
+        ResponseCode, SOA, SerialNumber, SigInput, TBS,
     };
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
     use super::{
         Budget, ForwardServer, ForwardTransport, ForwardZone, IteratorConfig, IteratorResolver,
-        MAX_CNAME_CHAIN, MAX_DEPTH, Minimized, ResponseChecks, StubZone, WalkContext, group_rrsets,
-        is_local_name, is_reachability_error, note_origins, randomize_case, select_rrset,
-        strip_dnssec_records,
+        MAX_CNAME_CHAIN, MAX_DEPTH, Minimized, ResponseChecks, StubZone, WalkContext,
+        cap_authenticated_ttls, group_rrsets, is_local_name, is_reachability_error, note_origins,
+        randomize_case, select_rrset, strip_dnssec_records,
     };
     use crate::scrub::Referral;
     use crate::{ResolveError, ResolveOptions, Security};
@@ -2387,6 +2767,124 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_ttls_are_capped_to_the_signature() {
+        let now = 1_000_000;
+        let mut message = response(ResponseCode::NoError);
+        message.add_answer(Record::from_rdata(
+            n("www.example.com."),
+            3600,
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        ));
+        message.add_answer(rrsig(
+            "www.example.com.",
+            RecordType::A,
+            3600,
+            300,
+            now + 60,
+        ));
+        message.add_authority(ns("example.com.", "ns.example.com."));
+
+        cap_authenticated_ttls(&mut message, now);
+
+        assert_eq!(message.answers[0].ttl, 60, "expiry is the tightest bound");
+        assert_eq!(message.answers[1].ttl, 60, "the RRSIG TTL is capped too");
+        assert_eq!(
+            message.authorities[0].ttl, 300,
+            "unsigned records keep their wire TTL"
+        );
+    }
+
+    #[test]
+    fn authenticated_ttl_uses_the_tightest_signature_field() {
+        let now = 1_000_000;
+        let owner = "www.example.com.";
+        let cases = [
+            (3600, 120, now + 600, 120), // Original TTL
+            (30, 300, now + 600, 30),    // RRSIG TTL
+            (3600, 300, now + 60, 60),   // Remaining signature validity
+        ];
+
+        for (rrsig_ttl, original_ttl, expiration, expected) in cases {
+            let mut message = response(ResponseCode::NoError);
+            message.add_answer(Record::from_rdata(
+                n(owner),
+                3600,
+                RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+            ));
+            message.add_answer(rrsig(
+                owner,
+                RecordType::A,
+                rrsig_ttl,
+                original_ttl,
+                expiration,
+            ));
+
+            cap_authenticated_ttls(&mut message, now);
+
+            assert_eq!(message.answers[0].ttl, expected);
+            assert_eq!(message.answers[1].ttl, expected);
+        }
+    }
+
+    #[test]
+    fn earliest_expiring_signature_bounds_the_rrset() {
+        let now = 1_000_000;
+        let owner = "www.example.com.";
+        let mut message = response(ResponseCode::NoError);
+        message.add_answer(Record::from_rdata(
+            n(owner),
+            3600,
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
+        ));
+        message.add_answer(rrsig(owner, RecordType::A, 3600, 300, now + 600));
+        message.add_answer(rrsig(owner, RecordType::A, 3600, 300, now + 60));
+
+        cap_authenticated_ttls(&mut message, now);
+
+        assert_eq!(message.answers[0].ttl, 60);
+        assert_eq!(message.answers[1].ttl, 60);
+        assert_eq!(message.answers[2].ttl, 60);
+    }
+
+    #[test]
+    fn negative_soa_ttl_is_bounded_by_the_denial() {
+        let now = 1_000_000;
+        let mut message = response(ResponseCode::NXDomain);
+        message.add_authority(soa("example.com."));
+        message.add_authority(rrsig(
+            "example.com.",
+            RecordType::SOA,
+            3600,
+            3600,
+            now + 100_000,
+        ));
+        message.add_authority(Record::from_rdata(
+            n("example.com."),
+            3600,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                n("zzz.example.com."),
+                vec![RecordType::SOA],
+            ))),
+        ));
+        message.add_authority(rrsig(
+            "example.com.",
+            RecordType::NSEC,
+            3600,
+            60,
+            now + 100_000,
+        ));
+
+        cap_authenticated_ttls(&mut message, now);
+
+        // The NSEC is capped to its 60-second Original TTL; the SOA and its
+        // signature must not outlive the proof that the name does not exist.
+        assert_eq!(message.authorities[0].ttl, 60);
+        assert_eq!(message.authorities[1].ttl, 60);
+        assert_eq!(message.authorities[2].ttl, 60);
+        assert_eq!(message.authorities[3].ttl, 60);
+    }
+
+    #[test]
     fn orders_backed_off_servers_last() {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -2400,9 +2898,9 @@ mod tests {
 
         let failing = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 53);
         let healthy = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 53);
-        infra.record_timeout(&failing);
+        infra.record_timeout(&failing, &Name::root());
 
-        let ordered = resolver.ordered_servers(vec![failing, healthy]);
+        let ordered = resolver.ordered_servers(vec![failing, healthy], &Name::root());
         assert_eq!(ordered[0], healthy, "backed-off servers must be tried last");
         assert_eq!(ordered[1], failing);
     }
@@ -2527,6 +3025,33 @@ mod tests {
                 input,
                 signature.as_ref().to_vec(),
             ))),
+        )
+    }
+
+    /// Build an RRSIG record with explicit TTL metadata; the signature bytes
+    /// are irrelevant to the TTL-capping tests.
+    fn rrsig(
+        owner: &str,
+        covered: RecordType,
+        ttl: u32,
+        original_ttl: u32,
+        expiration: u32,
+    ) -> Record {
+        let owner = n(owner);
+        let input = SigInput {
+            type_covered: covered,
+            algorithm: Algorithm::ED25519,
+            num_labels: owner.num_labels(),
+            original_ttl,
+            sig_expiration: SerialNumber::from(expiration),
+            sig_inception: SerialNumber::from(expiration.saturating_sub(3600)),
+            key_tag: 1,
+            signer_name: owner.clone(),
+        };
+        Record::from_rdata(
+            owner,
+            ttl,
+            RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, Vec::new()))),
         )
     }
 
@@ -3018,7 +3543,7 @@ mod tests {
         };
         let resolver = IteratorResolver::with_config(config, None).expect("resolver");
         assert_eq!(
-            resolver.ordered_servers(vec![v4, v6]),
+            resolver.ordered_servers(vec![v4, v6], &Name::root()),
             vec![v4],
             "do_ip6 = false must drop IPv6 upstreams"
         );
@@ -3029,7 +3554,7 @@ mod tests {
         };
         let resolver = IteratorResolver::with_config(config, None).expect("resolver");
         assert_eq!(
-            resolver.ordered_servers(vec![v4, v6]),
+            resolver.ordered_servers(vec![v4, v6], &Name::root()),
             vec![v6],
             "do_ip4 = false must drop IPv4 upstreams"
         );
@@ -3704,6 +4229,7 @@ mod tests {
         let seed: SocketAddr = "192.0.2.53:53".parse().expect("seed");
         let script = empty_script();
         let mut priming = response(ResponseCode::NoError);
+        priming.metadata.authoritative = true;
         priming.add_authority(ns(".", "a.root-servers.net."));
         priming.add_additional(a("a.root-servers.net.", [192, 0, 2, 4]));
         queue(&script, seed, ".", RecordType::NS, priming);
@@ -3754,6 +4280,7 @@ mod tests {
         let seed: SocketAddr = "192.0.2.53:53".parse().expect("seed");
         let script = empty_script();
         let mut priming = response(ResponseCode::NoError);
+        priming.metadata.authoritative = true;
         priming.add_authority(ns(".", "a.root-servers.net."));
         queue(&script, seed, ".", RecordType::NS, priming);
 
@@ -3767,6 +4294,43 @@ mod tests {
         assert!(matches!(error, ResolveError::InvalidResponse(_)), "{error}");
 
         assert!(resolver.prime_state.read().last_success.is_none());
+    }
+
+    #[tokio::test]
+    async fn priming_requires_an_authoritative_reply() {
+        let seed: SocketAddr = "192.0.2.53:53".parse().expect("seed");
+        let script = empty_script();
+        let mut priming = response(ResponseCode::NoError);
+        priming.add_authority(ns(".", "a.root-servers.net."));
+        priming.add_additional(a("a.root-servers.net.", [192, 0, 2, 4]));
+        queue(&script, seed, ".", RecordType::NS, priming);
+
+        let config = IteratorConfig {
+            root_servers: None,
+            bootstrap_servers: Some(vec![seed]),
+            ..plain_config(seed)
+        };
+        let resolver = scripted_resolver(config, script);
+        let error = resolver.prime().await.expect_err("AA must be required");
+        assert!(matches!(error, ResolveError::InvalidResponse(_)), "{error}");
+        assert!(resolver.prime_state.read().last_success.is_none());
+    }
+
+    #[test]
+    fn priming_keeps_root_addresses_inside_the_hint_set() {
+        let hint: SocketAddr = "198.41.0.4:53".parse().expect("root hint");
+        let attacker: SocketAddr = "203.0.113.9:53".parse().expect("attacker");
+        let config = IteratorConfig {
+            root_servers: None,
+            bootstrap_servers: None,
+            ..plain_config(hint)
+        };
+        let resolver = IteratorResolver::with_config(config, None).expect("resolver");
+
+        assert_eq!(
+            resolver.trusted_root_addresses(vec![hint, attacker]),
+            vec![hint]
+        );
     }
 
     #[tokio::test]
@@ -3791,7 +4355,7 @@ mod tests {
         };
         assert!(matches!(
             resolver
-                .exchange(server, &name, RecordType::A, &no_budget)
+                .exchange(server, &name, RecordType::A, &no_budget, &Name::root())
                 .await,
             Err(ResolveError::DepthExceeded)
         ));
@@ -3814,13 +4378,25 @@ mod tests {
         ));
         assert!(matches!(
             resolver
-                .udp_exchange_with_retry(server, &query, expired.deadline)
+                .udp_exchange_with_retry(
+                    server,
+                    &query,
+                    expired.deadline,
+                    &Name::root(),
+                    &Budget::new(100)
+                )
                 .await,
             Err(ResolveError::Timeout)
         ));
         assert!(matches!(
             resolver
-                .query_servers(&[], &name, RecordType::A, &context(&ancestors, 0))
+                .query_servers(
+                    &[],
+                    &name,
+                    RecordType::A,
+                    &context(&ancestors, 0),
+                    &Name::root()
+                )
                 .await,
             Err(ResolveError::NoNameservers)
         ));
@@ -3889,7 +4465,13 @@ mod tests {
         let query = resolver.build_query(&n(name), RecordType::A, server, false, false);
 
         let reply = resolver
-            .udp_exchange_with_retry(server, &query, Instant::now() + Duration::from_secs(2))
+            .udp_exchange_with_retry(
+                server,
+                &query,
+                Instant::now() + Duration::from_secs(2),
+                &Name::root(),
+                &Budget::new(100),
+            )
             .await
             .expect("retry succeeds");
         assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
@@ -3898,14 +4480,23 @@ mod tests {
                 .infra
                 .as_ref()
                 .expect("infra")
-                .get(&server)
-                .is_some()
+                .snapshot(10)
+                .0
+                .iter()
+                .any(|entry| entry.address == server),
+            "the timeout must be recorded in the per-zone state"
         );
 
         queue_error(&script, server, name, RecordType::A, ResolveError::Timeout);
         assert!(matches!(
             resolver
-                .udp_exchange_with_retry(server, &query, Instant::now() - Duration::from_secs(1))
+                .udp_exchange_with_retry(
+                    server,
+                    &query,
+                    Instant::now() - Duration::from_secs(1),
+                    &Name::root(),
+                    &Budget::new(100)
+                )
                 .await,
             Err(ResolveError::Timeout)
         ));
@@ -3915,7 +4506,13 @@ mod tests {
         }
         assert!(matches!(
             resolver
-                .udp_exchange_with_retry(server, &query, Instant::now() + Duration::from_secs(2),)
+                .udp_exchange_with_retry(
+                    server,
+                    &query,
+                    Instant::now() + Duration::from_secs(2),
+                    &Name::root(),
+                    &Budget::new(100)
+                )
                 .await,
             Err(ResolveError::Timeout)
         ));
@@ -3929,7 +4526,13 @@ mod tests {
         );
         assert!(matches!(
             resolver
-                .udp_exchange_with_retry(server, &query, Instant::now() + Duration::from_secs(2),)
+                .udp_exchange_with_retry(
+                    server,
+                    &query,
+                    Instant::now() + Duration::from_secs(2),
+                    &Name::root(),
+                    &Budget::new(100)
+                )
                 .await,
             Err(ResolveError::Io(_))
         ));
@@ -3943,8 +4546,19 @@ mod tests {
         ));
     }
 
+    /// Return `name` with the case of every letter flipped.
+    fn toggled_case(name: &Name) -> Name {
+        let text = name.to_string();
+        let toggled = if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            text.to_ascii_lowercase()
+        } else {
+            text.to_ascii_uppercase()
+        };
+        Name::from_ascii(toggled).expect("toggled name")
+    }
+
     #[tokio::test]
-    async fn exchange_retries_caps_mismatch_and_records_successful_rtt() {
+    async fn exchange_retries_caps_mismatch_and_retires_0x20_only_after_repeats() {
         let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
         let name = n("www.example.com.");
         let ancestors = std::collections::HashSet::new();
@@ -3957,36 +4571,60 @@ mod tests {
         let calls = Arc::new(Mutex::new(0usize));
         let mut resolver = IteratorResolver::with_config(config, None).expect("resolver");
         resolver.infra = Some(Arc::new(InfraCache::new(16)));
-        let retry_name = name.clone();
-        let retry_calls = Arc::clone(&calls);
+        let hook_calls = Arc::clone(&calls);
         resolver.test_udp = Some(Arc::new(move |_server, query| {
             let question = query.queries.first()?.clone();
             let mut reply = response(ResponseCode::NoError);
             reply.metadata.id = query.metadata.id;
-            let mut calls = retry_calls.lock().expect("call count");
+            let mut calls = hook_calls.lock().expect("call count");
             *calls += 1;
-            match *calls {
-                1 => reply
+            // Every first call of an exchange answers with different case;
+            // the lowercase retry gets an exact echo.
+            if *calls % 2 == 1 {
+                reply
                     .queries
-                    .push(Query::query(retry_name.clone(), RecordType::A)),
-                _ => reply.queries.push(question),
+                    .push(Query::query(toggled_case(&question.name), RecordType::A));
+            } else {
+                reply.queries.push(question);
             }
             reply.answers.push(a("www.example.com.", [192, 0, 2, 1]));
             Some(Ok(reply))
         }));
-        let answer = resolver
-            .exchange(server, &name, RecordType::A, &context(&ancestors, 0))
+
+        for expected in [true, true, false] {
+            let answer = resolver
+                .exchange(
+                    server,
+                    &name,
+                    RecordType::A,
+                    &context(&ancestors, 0),
+                    &Name::root(),
+                )
+                .await
+                .expect("case retry succeeds");
+            assert_eq!(answer.answers.len(), 1);
+            assert_eq!(
+                resolver
+                    .infra
+                    .as_ref()
+                    .expect("infra")
+                    .caps_supported(&server),
+                expected,
+                "0x20 must survive one or two mismatches but not three"
+            );
+        }
+        // 0x20 is retired: the next exchange sends one lowercase query.
+        resolver
+            .exchange(
+                server,
+                &name,
+                RecordType::A,
+                &context(&ancestors, 0),
+                &Name::root(),
+            )
             .await
-            .expect("case retry succeeds");
-        assert_eq!(answer.answers.len(), 1);
-        assert_eq!(*calls.lock().expect("call count"), 2);
-        assert!(
-            !resolver
-                .infra
-                .as_ref()
-                .expect("infra")
-                .caps_supported(&server)
-        );
+            .expect("lowercase exchange succeeds");
+        assert_eq!(*calls.lock().expect("call count"), 7);
 
         let mut always_mismatched = IteratorResolver::with_config(
             IteratorConfig {
@@ -3998,11 +4636,10 @@ mod tests {
         )
         .expect("resolver");
         always_mismatched.infra = Some(Arc::new(InfraCache::new(16)));
-        let retry_name = name.clone();
         let retry_calls = Arc::new(Mutex::new(0usize));
         let second_calls = Arc::clone(&retry_calls);
         always_mismatched.test_udp = Some(Arc::new(move |_server, query| {
-            let _ = query.queries.first()?;
+            let question = query.queries.first()?.clone();
             let mut reply = response(ResponseCode::NoError);
             reply.metadata.id = query.metadata.id;
             let mut calls = second_calls.lock().expect("call count");
@@ -4010,16 +4647,22 @@ mod tests {
             match *calls {
                 1 => reply
                     .queries
-                    .push(Query::query(retry_name.clone(), RecordType::A)),
+                    .push(Query::query(toggled_case(&question.name), RecordType::A)),
                 _ => reply
                     .queries
-                    .push(Query::query(retry_name.clone(), RecordType::AAAA)),
+                    .push(Query::query(question.name, RecordType::AAAA)),
             }
             Some(Ok(reply))
         }));
         assert!(matches!(
             always_mismatched
-                .exchange(server, &name, RecordType::A, &context(&ancestors, 0))
+                .exchange(
+                    server,
+                    &name,
+                    RecordType::A,
+                    &context(&ancestors, 0),
+                    &Name::root()
+                )
                 .await,
             Err(ResolveError::InvalidResponse(_))
         ));
@@ -4035,7 +4678,13 @@ mod tests {
         let mut measured = scripted_resolver(plain_config(server), script);
         measured.infra = Some(Arc::new(InfraCache::new(16)));
         measured
-            .exchange(server, &name, RecordType::A, &context(&ancestors, 0))
+            .exchange(
+                server,
+                &name,
+                RecordType::A,
+                &context(&ancestors, 0),
+                &Name::root(),
+            )
             .await
             .expect("plain exchange succeeds");
         assert!(
@@ -4404,8 +5053,8 @@ mod tests {
     async fn query_servers_handles_backoff_lame_and_failure_responses() {
         let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
         let infra = Arc::new(InfraCache::new(16));
-        infra.record_failure(&server);
-        assert!(infra.is_backed_off(&server));
+        infra.record_failure(&server, &n("example.com."));
+        assert!(infra.is_backed_off(&server, &n("example.com.")));
 
         let script = empty_script();
         let mut answer = response(ResponseCode::NoError);
@@ -4420,6 +5069,7 @@ mod tests {
                 &n("www.example.com."),
                 RecordType::A,
                 &context(&ancestors, 0),
+                &n("example.com."),
             )
             .await
             .expect("backed-off server is still tried");
@@ -4458,11 +5108,12 @@ mod tests {
                     &n("www.example.com."),
                     RecordType::A,
                     &context(&ancestors, 0),
+                    &n("example.com."),
                 )
                 .await,
             Err(ResolveError::NoNameservers)
         ));
-        assert!(infra.is_lame(&server));
+        assert!(infra.is_lame(&server, &n("example.com.")));
 
         let script = empty_script();
         queue(
@@ -4497,6 +5148,7 @@ mod tests {
                     &n("www.example.com."),
                     RecordType::A,
                     &context(&ancestors, 0),
+                    &n("example.com."),
                 )
                 .await,
             Err(ResolveError::NoNameservers)
@@ -4513,7 +5165,13 @@ mod tests {
         resolver.test_udp = Some(Arc::new(|_, _| Some(Err(ResolveError::Timeout))));
         assert!(matches!(
             resolver
-                .udp_exchange_with_retry(server, &query, Instant::now() + Duration::from_secs(1),)
+                .udp_exchange_with_retry(
+                    server,
+                    &query,
+                    Instant::now() + Duration::from_secs(1),
+                    &Name::root(),
+                    &Budget::new(100)
+                )
                 .await,
             Err(ResolveError::Timeout)
         ));

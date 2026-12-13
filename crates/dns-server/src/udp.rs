@@ -130,6 +130,9 @@ async fn receive_loop(
     // `Vec<u8>` per answered datagram and reduces allocator contention on the
     // hot path. Buffers that are handed to spawned send tasks are not recycled.
     let mut reply_pool: Vec<Vec<u8>> = Vec::with_capacity(32);
+    // Reused across harvested batches; the buffers inside are recycled into
+    // `reply_pool` or handed to deferred sends by drain below.
+    let mut answers: Vec<(Vec<u8>, SocketAddr)> = Vec::with_capacity(32);
     let deferred_sends = Arc::new(Semaphore::new(MAX_DEFERRED_SENDS));
 
     loop {
@@ -144,7 +147,7 @@ async fn receive_loop(
                         // query records its own wait, including its position
                         // behind the messages dispatched before it.
                         let queue = PhaseTimer::start(Phase::Queue);
-                        let mut answers: Vec<(Vec<u8>, SocketAddr)> = Vec::with_capacity(count);
+                        answers.clear();
                         for index in 0..count {
                             let Some((client, query)) = batch.message(index) else {
                                 continue;
@@ -154,7 +157,7 @@ async fn receive_loop(
                                 query,
                                 client,
                                 Transport::Udp,
-                                CancellationToken::new(),
+                                shutdown.clone(),
                                 &mut reply_pool,
                             );
                             match prepared {
@@ -188,19 +191,19 @@ async fn receive_loop(
                                 .collect();
                             match crate::send_batch::send_batch(socket, &refs) {
                                 Ok(sent) if sent >= refs.len() => {
-                                    recycle_answers(&mut reply_pool, answers);
+                                    recycle_answers(&mut reply_pool, &mut answers);
                                 }
                                 Ok(sent) => {
                                     // Partial send or would-block after progress: deliver the rest
                                     // asynchronously so the receive loop stays responsive.
                                     recycle_prefix(&mut reply_pool, &mut answers, sent);
-                                    for (buf, addr) in answers {
+                                    for (buf, addr) in answers.drain(..) {
                                         defer_send(socket, buf, addr, &deferred_sends);
                                     }
                                 }
                                 Err(_) => {
                                     // Fallback: send individually without blocking the loop.
-                                    for (buf, addr) in answers {
+                                    for (buf, addr) in answers.drain(..) {
                                         defer_send(socket, buf, addr, &deferred_sends);
                                     }
                                 }
@@ -220,8 +223,8 @@ async fn receive_loop(
 }
 
 #[cfg(target_os = "linux")]
-fn recycle_answers(pool: &mut Vec<Vec<u8>>, answers: Vec<(Vec<u8>, SocketAddr)>) {
-    for (mut buf, _) in answers {
+fn recycle_answers(pool: &mut Vec<Vec<u8>>, answers: &mut Vec<(Vec<u8>, SocketAddr)>) {
+    for (mut buf, _) in answers.drain(..) {
         buf.clear();
         pool.push(buf);
     }
@@ -230,8 +233,8 @@ fn recycle_answers(pool: &mut Vec<Vec<u8>>, answers: Vec<(Vec<u8>, SocketAddr)>)
 #[cfg(target_os = "linux")]
 fn recycle_prefix(pool: &mut Vec<Vec<u8>>, answers: &mut Vec<(Vec<u8>, SocketAddr)>, sent: usize) {
     let keep = answers.split_off(sent.min(answers.len()));
-    let done = std::mem::replace(answers, keep);
-    recycle_answers(pool, done);
+    let mut done = std::mem::replace(answers, keep);
+    recycle_answers(pool, &mut done);
 }
 
 /// Portable receive path: one `recvfrom(2)` syscall per datagram.
@@ -256,7 +259,14 @@ async fn receive_loop(
                     Ok((len, client)) => {
                         let queue = PhaseTimer::start(Phase::Queue);
                         queue.end();
-                        dispatch(socket, pipeline, &query[..len], client, &deferred_sends);
+                        dispatch(
+                            socket,
+                            pipeline,
+                            &query[..len],
+                            client,
+                            &deferred_sends,
+                            &shutdown,
+                        );
                     }
                     Err(err) => {
                         debug!(%err, "UDP recv error");
@@ -281,13 +291,15 @@ fn dispatch(
     query: &[u8],
     client: SocketAddr,
     deferred_sends: &Arc<Semaphore>,
+    shutdown: &CancellationToken,
 ) {
     let mut reply_pool = Vec::new();
     let prepared = pipeline.prepare(
         query,
         client,
         Transport::Udp,
-        CancellationToken::new(),
+        // Linked to listener shutdown so spawned resolutions stop with it.
+        shutdown.clone(),
         &mut reply_pool,
     );
     match prepared {
@@ -409,7 +421,7 @@ mod tests {
         let mut pool = Vec::new();
         recycle_answers(
             &mut pool,
-            vec![(b"one".to_vec(), address), (b"two".to_vec(), address)],
+            &mut vec![(b"one".to_vec(), address), (b"two".to_vec(), address)],
         );
 
         assert_eq!(pool.len(), 2);

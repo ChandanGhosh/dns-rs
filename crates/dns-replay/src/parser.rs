@@ -164,7 +164,11 @@ impl Parser<'_> {
     }
 
     fn parse_tempfile(&mut self, config: &mut ReplayConfig) -> Result<()> {
-        let header = self.peek().expect("peek");
+        let header = self.peek().ok_or_else(|| ParseError {
+            file: self.source.to_owned(),
+            line: self.lines.len() + 1,
+            message: "TEMPFILE_CONTENTS has no header line".to_owned(),
+        })?;
         let name = self.expand_tokens(&header.tokens[1..]).join(" ");
         self.index += 1;
         let mut contents = Vec::new();
@@ -184,7 +188,11 @@ impl Parser<'_> {
     }
 
     fn parse_scenario(&mut self) -> Result<Scenario> {
-        let header = self.next().expect("peek");
+        let header = self.next().ok_or_else(|| ParseError {
+            file: self.source.to_owned(),
+            line: self.lines.len() + 1,
+            message: "SCENARIO has no header line".to_owned(),
+        })?;
         let name = self.expand_tokens(&header.tokens[1..]).join(" ");
         let mut ranges = Vec::new();
         let mut steps = Vec::new();
@@ -207,7 +215,7 @@ impl Parser<'_> {
                         format!("unexpected scenario directive {other:?}"),
                     );
                 }
-                None => unreachable!("preprocess removes empty lines"),
+                None => return self.error(line.number, "empty line"),
             }
         }
         Ok(Scenario {
@@ -218,7 +226,11 @@ impl Parser<'_> {
     }
 
     fn parse_range(&mut self) -> Result<Range> {
-        let header = self.next().expect("peek");
+        let header = self.next().ok_or_else(|| ParseError {
+            file: self.source.to_owned(),
+            line: self.lines.len() + 1,
+            message: "RANGE_BEGIN has no header line".to_owned(),
+        })?;
         let tokens = self.expand_tokens(&header.tokens[1..]);
         let start = parse_number(&tokens, 0, header.number, self.source)?;
         let end = parse_number(&tokens, 1, header.number, self.source)?;
@@ -249,14 +261,18 @@ impl Parser<'_> {
                     return self
                         .error(line.number, format!("unexpected range directive {other:?}"));
                 }
-                None => unreachable!(),
+                None => return self.error(line.number, "empty line"),
             }
         }
         Ok(range)
     }
 
     fn parse_step(&mut self) -> Result<Step> {
-        let header = self.next().expect("peek");
+        let header = self.next().ok_or_else(|| ParseError {
+            file: self.source.to_owned(),
+            line: self.lines.len() + 1,
+            message: "STEP has no header line".to_owned(),
+        })?;
         let raw = &header.tokens[1..];
         let tokens = self.expand_tokens(raw);
         let time = parse_number(&tokens, 0, header.number, self.source)?;

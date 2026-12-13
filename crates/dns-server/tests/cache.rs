@@ -182,6 +182,40 @@ async fn second_query_is_a_cache_hit_and_stats_are_exported() {
 }
 
 #[tokio::test]
+async fn cache_hits_echo_the_clients_question_case() {
+    let forwarder = MockForwarder::start(Duration::ZERO, 300).await;
+    let pipeline = QueryPipeline::new(Arc::new(config(forwarder.addr)));
+
+    let first = pipeline
+        .handle(
+            &query_bytes("example.com.", RecordType::A),
+            client(),
+            Transport::Udp,
+        )
+        .await
+        .expect("first response");
+    assert_answer(&first);
+
+    let second = pipeline
+        .handle(
+            &query_bytes("ExAmPlE.CoM.", RecordType::A),
+            client(),
+            Transport::Udp,
+        )
+        .await
+        .expect("second response");
+    assert_answer(&second);
+    assert_eq!(forwarder.count(), 1, "the second query must be a cache hit");
+
+    let message = decode(&second).expect("decode second response");
+    assert_eq!(
+        message.queries[0].name.to_ascii(),
+        "ExAmPlE.CoM.",
+        "a cache hit must echo the requesting client's exact casing"
+    );
+}
+
+#[tokio::test]
 async fn prefetch_refreshes_an_entry_near_expiry() {
     let forwarder = MockForwarder::start(Duration::ZERO, 1).await;
     let mut config = config(forwarder.addr);
@@ -249,8 +283,8 @@ async fn serve_expired_answers_stale_and_refreshes() {
 }
 
 #[tokio::test]
-async fn cancelling_a_leader_releases_followers() {
-    let forwarder = MockForwarder::start(Duration::from_secs(5), 300).await;
+async fn cancelling_a_leader_lets_a_follower_take_over() {
+    let forwarder = MockForwarder::start(Duration::from_millis(300), 300).await;
     let pipeline = Arc::new(QueryPipeline::new(Arc::new(config(forwarder.addr))));
     let bytes = Arc::new(query_bytes("example.com.", RecordType::A));
 
@@ -291,12 +325,29 @@ async fn cancelling_a_leader_releases_followers() {
         .expect("leader task");
     assert!(leader_response.is_none());
 
-    let follower_response = tokio::time::timeout(Duration::from_secs(2), follower)
+    // The follower must not be failed by the leader's disconnect: it takes
+    // over, issues its own upstream query, and answers normally.
+    let follower_response = tokio::time::timeout(Duration::from_secs(3), follower)
         .await
-        .expect("follower is released promptly")
+        .expect("takeover follower answers promptly")
         .expect("follower task");
-    let message = decode(&follower_response.expect("SERVFAIL response")).expect("decode");
-    assert_eq!(message.metadata.response_code, ResponseCode::ServFail);
+    let response = follower_response.expect("takeover response");
+    assert_answer(&response);
+
+    for _ in 0..100 {
+        if forwarder.count() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        forwarder.count(),
+        2,
+        "the takeover leader re-issues the upstream query exactly once"
+    );
+    let coalesce = pipeline.stats().coalesce;
+    assert_eq!(coalesce.leaders, 2, "original leader plus takeover leader");
+    assert_eq!(coalesce.abandoned, 1, "only the cancelled leader abandoned");
 }
 
 #[tokio::test]

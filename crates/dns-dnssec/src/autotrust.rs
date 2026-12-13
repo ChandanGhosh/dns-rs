@@ -57,12 +57,14 @@ impl KeyState {
         }
     }
 
-    fn from_unbound(value: u8) -> Self {
+    fn from_unbound(value: u8) -> Option<Self> {
         match value {
-            1 => Self::AddPend,
-            4 | 5 => Self::Revoked,
+            1 => Some(Self::AddPend),
+            4 | 5 => Some(Self::Revoked),
             // 0 (initial), 2 (valid) and 3 (missing) all mean "trusted".
-            _ => Self::Valid,
+            0 | 2 | 3 => Some(Self::Valid),
+            // Unknown numbers must not silently become trusted anchors.
+            _ => None,
         }
     }
 }
@@ -146,7 +148,7 @@ impl AutoTrustAnchor {
             }
         }
         tracker.last_success = Some(now);
-        tracker.next_probe = Some(now + tracker.probe_interval);
+        tracker.next_probe = Some(now.saturating_add(tracker.probe_interval));
         tracker
     }
 
@@ -168,17 +170,27 @@ impl AutoTrustAnchor {
         let mut query_failed = 0;
         let mut probe_interval = DEFAULT_PROBE_INTERVAL;
         let mut retry_time = DEFAULT_RETRY_TIME;
+        // A skipped (non-SEP) key is followed by its own state line, which
+        // must be consumed rather than applied to the previous kept key.
+        let mut skip_state_line = false;
 
-        for (index, raw_line) in text.lines().enumerate() {
-            let line = raw_line.trim();
+        for (line_number, joined) in crate::trust::logical_lines(text) {
+            let index = line_number - 1;
+            let line = joined.trim();
             if line.is_empty() {
                 continue;
             }
             if let Some(rest) = line.strip_prefix(";;state=") {
+                if skip_state_line {
+                    skip_state_line = false;
+                    continue;
+                }
                 let Some(key) = keys.last_mut() else {
                     continue;
                 };
-                let (state, first, revoked) = parse_state(rest);
+                let (state, first, revoked) = parse_state(rest).map_err(|message| {
+                    AutoTrustError::Parse(format!("line {}: {message}", index + 1))
+                })?;
                 key.state = state;
                 if let Some(first) = first {
                     key.first_seen = first;
@@ -224,8 +236,10 @@ impl AutoTrustAnchor {
                 )));
             };
             if !key.secure_entry_point() {
+                skip_state_line = true;
                 continue;
             }
+            skip_state_line = false;
             if zone.is_none() {
                 zone = Some(record.name.clone());
             }
@@ -365,7 +379,7 @@ impl AutoTrustAnchor {
     pub fn record_success(&mut self, now: u64) {
         self.last_success = Some(now);
         self.query_failed = 0;
-        self.next_probe = Some(now + self.probe_interval);
+        self.next_probe = Some(now.saturating_add(self.probe_interval));
     }
 
     /// Record a failed probe, scheduling a retry.
@@ -376,7 +390,7 @@ impl AutoTrustAnchor {
             .retry_time
             .saturating_mul(1u64 << shift)
             .min(self.probe_interval);
-        self.next_probe = Some(now + delay);
+        self.next_probe = Some(now.saturating_add(delay));
     }
 
     /// Apply a validated DNSKEY RRset to the state machine.
@@ -456,7 +470,13 @@ impl AutoTrustAnchor {
                     }
                 }
                 KeyState::Valid => {
-                    key.record = candidate.clone();
+                    // An unauthenticated revocation must not overwrite the
+                    // live key record, or the trusted form would disappear
+                    // while the key could still be used as an anchor.
+                    if revoked || !dnskey_of(candidate).is_some_and(|candidate| candidate.revoke())
+                    {
+                        key.record = candidate.clone();
+                    }
                     if revoked {
                         key.state = KeyState::Revoked;
                         key.revoked_at = Some(now);
@@ -468,10 +488,13 @@ impl AutoTrustAnchor {
         }
 
         for (matched, record) in candidates.iter().enumerate() {
-            if !seen[matched] {
-                self.keys
-                    .push(AutoKey::new(record.clone(), KeyState::AddPend, now, now));
+            // A key first seen with the REVOKE bit set is already retired and
+            // must never enter the add hold-down (RFC 5011 section 2.1).
+            if seen[matched] || dnskey_of(record).is_some_and(|key| key.revoke()) {
+                continue;
             }
+            self.keys
+                .push(AutoKey::new(record.clone(), KeyState::AddPend, now, now));
         }
 
         // Promote keys that have completed the add hold-down.
@@ -506,12 +529,14 @@ pub fn same_key_ignoring_revoke(left: &Record, right: &Record) -> bool {
         && left.public_key().public_bytes() == right.public_key().public_bytes()
 }
 
-fn parse_state(text: &str) -> (KeyState, Option<u64>, Option<u64>) {
+fn parse_state(text: &str) -> Result<(KeyState, Option<u64>, Option<u64>), String> {
     let mut parts = text.split_whitespace();
-    let state = parts
+    let number: u8 = parts
         .next()
-        .and_then(|value| value.parse::<u8>().ok())
-        .map_or(KeyState::Valid, KeyState::from_unbound);
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| "missing or invalid state number".to_owned())?;
+    let state =
+        KeyState::from_unbound(number).ok_or_else(|| format!("unknown state number {number}"))?;
 
     let mut timestamps = Vec::new();
     let tokens: Vec<&str> = parts.collect();
@@ -538,7 +563,7 @@ fn parse_state(text: &str) -> (KeyState, Option<u64>, Option<u64>) {
 
     let first = timestamps.first().copied().filter(|value| *value > 0);
     let revoked = timestamps.get(1).copied().filter(|value| *value > 0);
-    (state, first, revoked)
+    Ok((state, first, revoked))
 }
 
 /// Parse either Unix seconds or an `YYYY-MM-DDTHH:MM:SSZ` timestamp.
@@ -744,6 +769,38 @@ mod tests {
     }
 
     #[test]
+    fn new_revoke_key_is_not_added_as_a_candidate() {
+        let mut tracker = tracker();
+
+        tracker.update_with_revocations(
+            &[key(1, 257), key(2, 257 | 0x0080)],
+            &[],
+            ADD_HOLD_DOWN + 10,
+        );
+        assert_eq!(
+            tracker.keys.len(),
+            1,
+            "a revoked key must not enter AddPend"
+        );
+    }
+
+    #[test]
+    fn unverified_revocation_keeps_the_trusted_record() {
+        let mut tracker = tracker();
+        let revoked = key(1, 257 | 0x0080);
+
+        tracker.update_with_revocations(std::slice::from_ref(&revoked), &[], ADD_HOLD_DOWN + 100);
+        assert_eq!(tracker.keys[0].state, KeyState::Valid);
+        assert!(
+            !crate::dnskey_of(&tracker.keys[0].record)
+                .expect("DNSKEY record")
+                .revoke(),
+            "the original non-revoked record must be preserved"
+        );
+        assert_eq!(tracker.trusted_keys().len(), 1);
+    }
+
+    #[test]
     fn revoke_requires_a_verified_self_signature() {
         let mut tracker = tracker();
         let revoked = key(1, 257 | 0x0080);
@@ -937,13 +994,32 @@ mod tests {
         assert_eq!(KeyState::Valid.as_unbound(), 2);
         assert_eq!(KeyState::Revoked.as_unbound(), 4);
 
-        for value in ["0", "2", "3", "9"] {
-            assert_eq!(super::parse_state(value).0, KeyState::Valid, "{value}");
+        for value in ["0", "2", "3"] {
+            assert_eq!(
+                super::parse_state(value).expect("known state").0,
+                KeyState::Valid,
+                "{value}"
+            );
         }
-        assert_eq!(super::parse_state("1 [ 0 ] [ 0 ]").0, KeyState::AddPend);
-        assert_eq!(super::parse_state("4 [ 0 ] [ 0 ]").0, KeyState::Revoked);
-        assert_eq!(super::parse_state("5 [ 0 ] [ 0 ]").0, KeyState::Revoked);
-        assert_eq!(super::parse_state("").0, KeyState::Valid);
+        assert_eq!(
+            super::parse_state("1 [ 0 ] [ 0 ]").expect("state 1").0,
+            KeyState::AddPend
+        );
+        assert_eq!(
+            super::parse_state("4 [ 0 ] [ 0 ]").expect("state 4").0,
+            KeyState::Revoked
+        );
+        assert_eq!(
+            super::parse_state("5 [ 0 ] [ 0 ]").expect("state 5").0,
+            KeyState::Revoked
+        );
+        // Unknown or missing numbers must fail closed, never become Valid.
+        assert!(
+            super::parse_state("9 [ 0 ] [ 0 ]").is_err(),
+            "unknown state"
+        );
+        assert!(super::parse_state("").is_err(), "missing state");
+        assert!(super::parse_state("bogus").is_err(), "non-numeric state");
     }
 
     #[test]
@@ -993,7 +1069,7 @@ mod tests {
             ";;state=4 [ 0 ] [ 0 ]\n;;id: bad..name. 1\n\
              ;;last_success: nope\n;;next_probe_time: nope\n\
              ;;query_failed: nope\n;;query_interval: nope\n;;retry_time: nope\n\
-             {}\n;;state= [ ] [ ]\n",
+             {}\n;;state=2 [ 0 ] [ 0 ]\n",
             key_text(257)
         );
 
@@ -1007,6 +1083,36 @@ mod tests {
         assert_eq!(tracker.keys.len(), 1);
         assert_eq!(tracker.keys[0].state, KeyState::Valid);
         assert_eq!(tracker.keys[0].first_seen, 0);
+    }
+
+    #[test]
+    fn parsing_skips_state_of_a_non_sep_key_instead_of_overwriting() {
+        // The second key (256, not a secure entry point) is skipped; its
+        // Revoked state line must not be applied to the first key.
+        let text = format!(
+            "{}\n;;state=2 [ 111 ] [ 0 ]\n{}\n;;state=4 [ 222 ] [ 333 ]\n",
+            key_text(257),
+            key_text(256)
+        );
+
+        let tracker = AutoTrustAnchor::parse(&text).expect("parse tracker");
+
+        assert_eq!(tracker.keys.len(), 1, "only the SEP key is kept");
+        assert_eq!(tracker.keys[0].state, KeyState::Valid);
+        assert_eq!(tracker.keys[0].first_seen, 111);
+        assert_eq!(tracker.keys[0].revoked_at, None);
+    }
+
+    #[test]
+    fn parsing_rejects_unknown_or_malformed_state_numbers() {
+        for state in ["9 [ 0 ] [ 0 ]", "bogus [ 0 ] [ 0 ]", "[ 0 ] [ 0 ]"] {
+            let text = format!("{}\n;;state={state}\n", key_text(257));
+            let error = AutoTrustAnchor::parse(&text).expect_err("state must be rejected");
+            assert!(
+                error.to_string().contains("state"),
+                "error names the state problem: {error}"
+            );
+        }
     }
 
     #[test]

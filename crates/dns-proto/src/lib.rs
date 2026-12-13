@@ -14,15 +14,12 @@ pub use hickory_proto::dnssec::{
 pub use hickory_proto::op::{Edns, EdnsFlags, Message, MessageType, OpCode, Query, ResponseCode};
 pub use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 pub use hickory_proto::rr::rdata::svcb::SvcParamValue;
-pub use hickory_proto::rr::rdata::{CNAME, HTTPS, NS, SOA, SVCB};
+pub use hickory_proto::rr::rdata::{CNAME, HINFO, HTTPS, NS, NULL, SOA, SVCB};
 pub use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber};
 pub use hickory_proto::serialize::binary::{BinEncodable, BinEncoder, DecodeError};
 
 /// DNS COOKIE option code (RFC 7873).
 pub const EDNS_COOKIE: EdnsCode = EdnsCode::Cookie;
-
-/// Length of a client cookie in bytes (RFC 7873).
-pub const CLIENT_COOKIE_LEN: usize = 8;
 
 pub mod buffer_pool;
 

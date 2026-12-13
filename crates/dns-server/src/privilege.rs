@@ -11,10 +11,11 @@
 //! keeps running as the user that started it.
 
 use std::ffi::CString;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
+use nix::fcntl::{AT_FDCWD, AtFlags};
 use nix::unistd::{Gid, Uid, User};
 
 /// A failure while resolving, chowning for, or switching to the target user.
@@ -82,6 +83,14 @@ pub(crate) enum PrivilegeError {
         #[source]
         source: Errno,
     },
+    /// A path that would be handed to the target user has an unsafe type.
+    #[error("refusing to change ownership of {path}: {reason}")]
+    UnsafePath {
+        /// Path that was rejected.
+        path: PathBuf,
+        /// Why the path was rejected.
+        reason: &'static str,
+    },
 }
 
 /// The account the daemon switches to after startup.
@@ -107,19 +116,28 @@ fn initgroups(name: &CString, gid: Gid) -> Result<(), Errno> {
         nix::unistd::initgroups(name, gid)
     }
     #[cfg(target_vendor = "apple")]
-    #[allow(unsafe_code)]
     {
-        // Darwin takes an `int` base group, so reject a GID that does not fit
-        // rather than silently wrapping it to a negative value.
-        let group = libc::c_int::try_from(gid.as_raw()).map_err(|_| Errno::EINVAL)?;
-        // SAFETY: `name` is a valid NUL-terminated C string and `group` is a
-        // plain integer with no pointer provenance.
-        let result = unsafe { libc::initgroups(name.as_ptr(), group) };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(Errno::last())
-        }
+        initgroups_apple(name, gid)
+    }
+}
+
+/// Apple-platform `initgroups` with the `c_int` group argument nix omits.
+#[cfg(target_vendor = "apple")]
+#[expect(
+    unsafe_code,
+    reason = "single libc initgroups call on a valid CString; see SAFETY comment"
+)]
+fn initgroups_apple(name: &CString, gid: Gid) -> Result<(), Errno> {
+    // Darwin takes an `int` base group, so reject a GID that does not fit
+    // rather than silently wrapping it to a negative value.
+    let group = libc::c_int::try_from(gid.as_raw()).map_err(|_| Errno::EINVAL)?;
+    // SAFETY: `name` is a valid NUL-terminated C string and `group` is a
+    // plain integer with no pointer provenance.
+    let result = unsafe { libc::initgroups(name.as_ptr(), group) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(Errno::last())
     }
 }
 
@@ -158,29 +176,57 @@ impl TargetUser {
         self.uid.is_root()
     }
 
+    /// The target account's numeric user ID.
+    pub(crate) fn uid(&self) -> u32 {
+        self.uid.as_raw()
+    }
+
     /// Change `path` to be owned by the target user and group.
     ///
     /// Already-owned paths are left alone, so this also works when the daemon
-    /// starts as the target user without root.
+    /// starts as the target user without root. Symbolic links are rejected and
+    /// the ownership call itself does not follow links: an unprivileged user
+    /// who can replace the anchor file must not be able to direct a root
+    /// `chown` at another file such as `/etc/shadow`.
     ///
     /// # Errors
     ///
-    /// Returns [`PrivilegeError::Inspect`] when the metadata cannot be read and
-    /// [`PrivilegeError::Chown`] when the ownership change fails.
+    /// Returns [`PrivilegeError::Inspect`] when the metadata cannot be read,
+    /// [`PrivilegeError::UnsafePath`] for a symlink or an unexpected file type,
+    /// and [`PrivilegeError::Chown`] when the ownership change fails.
     pub(crate) fn ensure_owner(&self, path: &Path) -> Result<(), PrivilegeError> {
-        let metadata = std::fs::metadata(path).map_err(|source| PrivilegeError::Inspect {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let metadata =
+            std::fs::symlink_metadata(path).map_err(|source| PrivilegeError::Inspect {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            return Err(PrivilegeError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "is a symbolic link",
+            });
+        }
+        if !file_type.is_file() && !file_type.is_socket() {
+            return Err(PrivilegeError::UnsafePath {
+                path: path.to_path_buf(),
+                reason: "is not a regular file or socket",
+            });
+        }
         if metadata.uid() == self.uid.as_raw() && metadata.gid() == self.gid.as_raw() {
             return Ok(());
         }
-        nix::unistd::chown(path, Some(self.uid), Some(self.gid)).map_err(|source| {
-            PrivilegeError::Chown {
-                path: path.to_path_buf(),
-                user: self.display.clone(),
-                source,
-            }
+        nix::unistd::fchownat(
+            AT_FDCWD,
+            path,
+            Some(self.uid),
+            Some(self.gid),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .map_err(|source| PrivilegeError::Chown {
+            path: path.to_path_buf(),
+            user: self.display.clone(),
+            source,
         })
     }
 
@@ -267,6 +313,7 @@ mod tests {
         let user = current_user();
         let target = TargetUser::resolve(&user.name).expect("resolve current user");
         assert_eq!(target.uid, user.uid);
+        assert_eq!(target.uid(), user.uid.as_raw());
         assert_eq!(target.gid, user.gid);
         assert_eq!(target.display_name(), user.name);
     }
@@ -321,6 +368,43 @@ mod tests {
         assert!(matches!(&error, PrivilegeError::Inspect { .. }));
         assert!(error.to_string().contains("cannot inspect"));
         assert!(error.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn ensure_owner_rejects_symlinks() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let target_path = directory.path().join("target");
+        fs::write(&target_path, b"state").expect("write target");
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&target_path, &link).expect("symlink");
+        let metadata = fs::metadata(&target_path).expect("metadata");
+        let target = target_user("self", metadata.uid(), metadata.gid());
+
+        let error = target
+            .ensure_owner(&link)
+            .expect_err("symlink must be rejected");
+
+        assert!(matches!(&error, PrivilegeError::UnsafePath { .. }));
+        assert!(error.to_string().contains("symbolic link"));
+        assert_eq!(
+            fs::metadata(&target_path).expect("metadata").uid(),
+            metadata.uid(),
+            "the symlink target must not be touched"
+        );
+    }
+
+    #[test]
+    fn ensure_owner_rejects_directories() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let metadata = fs::metadata(directory.path()).expect("metadata");
+        let target = target_user("self", metadata.uid(), metadata.gid());
+
+        let error = target
+            .ensure_owner(directory.path())
+            .expect_err("directories must be rejected");
+
+        assert!(matches!(&error, PrivilegeError::UnsafePath { .. }));
+        assert!(error.to_string().contains("not a regular file or socket"));
     }
 
     #[test]
@@ -379,6 +463,13 @@ mod tests {
                     source,
                 },
                 "cannot inspect",
+            ),
+            (
+                PrivilegeError::UnsafePath {
+                    path: Path::new("/tmp/state").to_path_buf(),
+                    reason: "is a symbolic link",
+                },
+                "refusing to change ownership",
             ),
             (
                 PrivilegeError::Chown {

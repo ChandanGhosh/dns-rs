@@ -1,5 +1,5 @@
-//! Pooled UDP sockets must be reused, skip stale datagrams, and be dropped
-//! after a timed-out exchange.
+//! Pooled UDP sockets must be reused, reject mismatched datagrams, and be
+//! dropped after a timed-out exchange.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -58,7 +58,7 @@ async fn sequential_queries_reuse_one_socket() {
 }
 
 #[tokio::test]
-async fn stale_wrong_txid_datagram_is_skipped() {
+async fn wrong_txid_datagram_aborts_instead_of_being_skipped() {
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
     let server = socket.local_addr().expect("address");
 
@@ -67,12 +67,9 @@ async fn stale_wrong_txid_datagram_is_skipped() {
         let Ok((len, src)) = socket.recv_from(&mut buf).await else {
             return;
         };
-        // A short datagram and a reply for a different transaction ID, as a
-        // pooled socket could still hold from an earlier exchange.
-        let _ = socket.send_to(&[0xab], src).await;
-        let mut stale = vec![0xff; len];
-        let _ = socket.send_to(&stale, src).await;
-        stale[..len].copy_from_slice(&buf[..len]);
+        // A reply for a different transaction ID, as a spoofed packet would
+        // be. The client must not keep listening long enough to be swept.
+        let mut stale = buf[..len].to_vec();
         stale[0] ^= 0xff;
         stale[1] ^= 0xff;
         let _ = socket.send_to(&stale, src).await;
@@ -81,14 +78,13 @@ async fn stale_wrong_txid_datagram_is_skipped() {
 
     let client = UdpClient::try_new(None).expect("client");
     let query = [0x12, 0x34, 0x01, 0x00];
-    let response = client
+    let error = client
         .send_recv(server, &query, Duration::from_secs(2))
         .await
-        .expect("response");
-    assert_eq!(
-        &response[..],
-        &query[..],
-        "only the matching txid may be returned"
+        .expect_err("a mismatched txid must abort the exchange");
+    assert!(
+        matches!(error, ClientError::UnexpectedReply),
+        "expected an unexpected-reply error, got {error:?}"
     );
 }
 

@@ -23,9 +23,22 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::pipeline::{PipelineHandle, Transport};
+use crate::ratelimit::ConnectionLimiter;
+use crate::tcp;
 
 const DNS_MESSAGE: &str = "application/dns-message";
 const MAX_REQUEST: usize = 65_535;
+
+/// Deadline for reading one HTTP/1.1 request header block. An idle
+/// keep-alive connection waiting for its next request is closed when this
+/// expires, releasing its permits, without disturbing active requests.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Interval between HTTP/2 keep-alive pings on an idle connection.
+const HTTP2_PING_INTERVAL: Duration = Duration::from_secs(20);
+/// How long to wait for a keep-alive ping acknowledgement before closing
+/// the HTTP/2 connection. Healthy clients answer pings automatically, so
+/// active sessions are unaffected.
+const HTTP2_PING_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub async fn run(
     listener: TcpListener,
@@ -34,16 +47,23 @@ pub async fn run(
     pipeline: PipelineHandle,
     shutdown: CancellationToken,
     connections: Arc<Semaphore>,
+    per_ip: Arc<ConnectionLimiter>,
 ) -> std::io::Result<()> {
+    let mut backoff = tcp::ACCEPT_BACKOFF_MIN;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             result = listener.accept() => {
                 match result {
                     Ok((stream, client)) => {
+                        backoff = tcp::ACCEPT_BACKOFF_MIN;
                         if let Err(err) = stream.set_nodelay(true) {
                             warn!(%err, "failed to set TCP_NODELAY");
                         }
+                        let Some(per_ip_permit) = per_ip.try_acquire(client.ip()) else {
+                            debug!(%client, "per-IP connection limit reached");
+                            continue;
+                        };
                         // Share the connection permit pool with the TCP and
                         // DoT listeners: without a cap, an idle-connection
                         // flood grows tasks, sockets, and TLS buffers
@@ -62,56 +82,61 @@ pub async fn run(
                         let endpoint = endpoint.clone();
                         tokio::spawn(async move {
                             // Held for the whole connection lifetime, like the
-                            // TCP and DoT listeners. A timeout ensures that idle
-                            // connections do not hold the connection permit
-                            // indefinitely, which would starve other clients.
-                            let _permit = tokio::time::timeout(
-                                Duration::from_secs(30),
-                                async {
-                                    let _permit = permit;
-                                    let stream: tokio_rustls::server::TlsStream<TcpStream> =
-                                        match tokio::time::timeout(
-                                            Duration::from_secs(10),
-                                            acceptor.accept(stream),
-                                        )
-                                        .await
-                                        {
-                                            Ok(Ok(stream)) => stream,
-                                            Ok(Err(error)) => {
-                                                debug!(%client, %error, "DoH handshake failed");
-                                                return;
-                                            }
-                                            Err(_) => {
-                                                debug!(%client, "DoH handshake timed out");
-                                                return;
-                                            }
-                                        };
-
-                                    let service = hyper::service::service_fn(move |request| {
-                                        handle(request, pipeline.clone(), client, endpoint.clone())
-                                    });
-                                    let mut builder = Builder::new(TokioExecutor::new());
-                                    // Without a timer, hyper enforces no header-read or
-                                    // keep-alive deadlines and an idle connection lives
-                                    // forever. The 10s handshake timeout above only
-                                    // covers the TLS setup.
-                                    builder.http1().timer(TokioTimer::new());
-                                    builder.http2().timer(TokioTimer::new());
-                                    if let Err(error) = builder
-                                        .serve_connection(TokioIo::new(stream), service)
-                                        .await
-                                    {
-                                        debug!(%client, %error, "DoH connection closed with an error");
+                            // TCP and DoT listeners. Idle connections are
+                            // reaped by hyper's own timers below (header-read
+                            // deadline for HTTP/1.1, keep-alive pings for
+                            // HTTP/2) instead of a blanket timeout that would
+                            // also cut healthy active sessions.
+                            let _permit = permit;
+                            let _per_ip_permit = per_ip_permit;
+                            let stream: tokio_rustls::server::TlsStream<TcpStream> =
+                                match tokio::time::timeout(
+                                    Duration::from_secs(10),
+                                    acceptor.accept(stream),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(stream)) => stream,
+                                    Ok(Err(error)) => {
+                                        debug!(%client, %error, "DoH handshake failed");
+                                        return;
                                     }
-                                },
-                            )
-                            .await;
-                            // If the timeout expires, the task ends and the
-                            // permit is released back to the semaphore pool.
+                                    Err(_) => {
+                                        debug!(%client, "DoH handshake timed out");
+                                        return;
+                                    }
+                                };
+
+                            let service = hyper::service::service_fn(move |request| {
+                                handle(request, pipeline.clone(), client, endpoint.clone())
+                            });
+                            let mut builder = Builder::new(TokioExecutor::new());
+                            // Without a timer, hyper enforces no header-read or
+                            // keep-alive deadlines and an idle connection lives
+                            // forever. The 10s handshake timeout above only
+                            // covers the TLS setup.
+                            builder
+                                .http1()
+                                .timer(TokioTimer::new())
+                                .header_read_timeout(HEADER_READ_TIMEOUT);
+                            builder
+                                .http2()
+                                .timer(TokioTimer::new())
+                                .keep_alive_interval(HTTP2_PING_INTERVAL)
+                                .keep_alive_timeout(HTTP2_PING_TIMEOUT);
+                            if let Err(error) = builder
+                                .serve_connection(TokioIo::new(stream), service)
+                                .await
+                            {
+                                debug!(%client, %error, "DoH connection closed with an error");
+                            }
                         });
                     }
                     Err(error) => {
                         debug!(%error, "DoH accept error");
+                        if !tcp::sleep_accept_backoff(&shutdown, &mut backoff).await {
+                            break;
+                        }
                     }
                 }
             }
@@ -174,15 +199,21 @@ where
                     })
                 })
                 .ok_or(StatusCode::BAD_REQUEST)?;
-            let decoded = percent_decode(encoded);
-            let decoded = decoded.trim_suffix(b"=");
+            let mut decoded = percent_decode(encoded);
+            // Base64url padding is optional; strip all trailing '=' (some
+            // clients send the full padded form).
+            while decoded.last() == Some(&b'=') {
+                decoded.pop();
+            }
             BASE64URL_NOPAD
-                .decode(decoded)
+                .decode(&decoded)
                 .map_err(|_| StatusCode::BAD_REQUEST)?
         }
         _ => return Err(StatusCode::METHOD_NOT_ALLOWED),
     };
-    if query.is_empty() {
+    if query.is_empty() || dns_proto::decode(&query).is_err() {
+        // Malformed DNS payloads get 400; FORBIDDEN below is reserved for
+        // well-formed queries the pipeline silently refuses (ACL, limits).
         return Err(StatusCode::BAD_REQUEST);
     }
 

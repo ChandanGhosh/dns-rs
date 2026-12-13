@@ -188,6 +188,70 @@ pub fn cname_target(response: &Message, name: &Name) -> Option<Name> {
     })
 }
 
+/// Decode the target name of a DNAME record.
+///
+/// hickory-proto has no DNAME rdata type: DNAME records arrive as
+/// `RData::Unknown` with the raw wire bytes. The target is an uncompressed
+/// label sequence in practice (servers must not compress it per RFC 3597
+/// guidance for newer types); a compression pointer or any malformed tail
+/// makes the record unusable here.
+#[must_use]
+pub fn dname_target_of(record: &Record) -> Option<Name> {
+    if record.record_type() != RecordType::DNAME {
+        return None;
+    }
+    let RData::Unknown { code, rdata } = &record.data else {
+        return None;
+    };
+    if *code != RecordType::DNAME {
+        return None;
+    }
+    let bytes = &rdata.anything;
+    let mut labels: Vec<&[u8]> = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let len = usize::from(*bytes.get(offset)?);
+        if len == 0 {
+            break;
+        }
+        if len & 0xc0 != 0 {
+            return None;
+        }
+        offset += 1;
+        let end = offset.checked_add(len)?;
+        labels.push(bytes.get(offset..end)?);
+        offset = end;
+    }
+    Name::from_labels(labels).ok()
+}
+
+/// Substitute `name` below a DNAME owner with the DNAME target (RFC 6672
+/// section 2.2): `www.sub.example.com.` under owner `sub.example.com.` with
+/// target `alias.example.net.` becomes `www.alias.example.net.`.
+#[must_use]
+pub fn dname_substitute(owner: &Name, target: &Name, name: &Name) -> Option<Name> {
+    if !owner.zone_of(name) || owner == name {
+        return None;
+    }
+    let relative = usize::from(name.num_labels().checked_sub(owner.num_labels())?);
+    let mut substituted = target.clone();
+    let labels: Vec<&[u8]> = name.iter().take(relative).collect();
+    for label in labels.iter().rev() {
+        substituted = substituted.prepend_label(*label).ok()?;
+    }
+    Some(substituted)
+}
+
+/// Find a DNAME record in `records` whose owner is a strict ancestor of
+/// `name`, returning the record and the substituted target name.
+pub fn dname_redirect_for(records: &[Record], name: &Name) -> Option<(Record, Name)> {
+    records.iter().find_map(|record| {
+        let target = dname_target_of(record)?;
+        let substituted = dname_substitute(&record.name, &target, name)?;
+        Some((record.clone(), substituted))
+    })
+}
+
 /// Identify a response that carries no usable answer (lame server).
 pub fn is_lame(response: &Message) -> bool {
     match response.metadata.response_code {
@@ -208,13 +272,13 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     use dns_proto::{
-        CNAME, DNSClass, Message, MessageType, NS, Name, OpCode, Query, RData, Record, RecordType,
-        ResponseCode, SOA,
+        CNAME, DNSClass, Message, MessageType, NS, NULL, Name, OpCode, Query, RData, Record,
+        RecordType, ResponseCode, SOA,
     };
 
     use super::{
-        addresses, cname_target, extract_referral, is_lame, is_negative, question_matches,
-        sanitize, scrub_authorities,
+        addresses, cname_target, dname_redirect_for, dname_substitute, dname_target_of,
+        extract_referral, is_lame, is_negative, question_matches, sanitize, scrub_authorities,
     };
 
     fn name(text: &str) -> Name {
@@ -589,5 +653,80 @@ mod tests {
 
         message.metadata.response_code = ResponseCode::ServFail;
         assert!(is_lame(&message));
+    }
+
+    fn name_wire(name: &Name) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for label in name.iter() {
+            wire.push(label.len() as u8);
+            wire.extend_from_slice(label);
+        }
+        wire.push(0);
+        wire
+    }
+
+    fn dname_record(owner: &str, target: &Name) -> Record {
+        Record::from_rdata(
+            name(owner),
+            300,
+            RData::Unknown {
+                code: RecordType::DNAME,
+                rdata: NULL::with(name_wire(target)),
+            },
+        )
+    }
+
+    #[test]
+    fn dname_target_decodes_the_unknown_rdata_form() {
+        let record = dname_record("sub.example.com.", &name("alias.example.net."));
+        assert_eq!(
+            dname_target_of(&record),
+            Some(name("alias.example.net.")),
+            "hickory carries DNAME as Unknown type 39 with raw wire bytes"
+        );
+
+        let compressed = Record::from_rdata(
+            name("sub.example.com."),
+            300,
+            RData::Unknown {
+                code: RecordType::DNAME,
+                rdata: NULL::with(vec![0xc0, 0x0c]),
+            },
+        );
+        assert_eq!(
+            dname_target_of(&compressed),
+            None,
+            "compression pointers cannot be resolved from raw rdata alone"
+        );
+    }
+
+    #[test]
+    fn dname_substitute_rewrites_the_relative_suffix() {
+        let owner = name("sub.example.com.");
+        let target = name("alias.example.net.");
+        assert_eq!(
+            dname_substitute(&owner, &target, &name("www.sub.example.com.")),
+            Some(name("www.alias.example.net."))
+        );
+        assert_eq!(
+            dname_substitute(&owner, &target, &name("a.b.sub.example.com.")),
+            Some(name("a.b.alias.example.net."))
+        );
+        assert_eq!(
+            dname_substitute(&owner, &target, &owner),
+            None,
+            "the DNAME owner itself is not redirected"
+        );
+        assert_eq!(
+            dname_substitute(&owner, &target, &name("www.example.com.")),
+            None,
+            "names outside the owner subtree are not redirected"
+        );
+
+        let records = vec![dname_record("sub.example.com.", &target)];
+        let (record, substituted) =
+            dname_redirect_for(&records, &name("www.sub.example.com.")).expect("redirect");
+        assert_eq!(record.name, owner);
+        assert_eq!(substituted, name("www.alias.example.net."));
     }
 }

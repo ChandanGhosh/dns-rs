@@ -192,6 +192,16 @@ impl RecvBatch {
         F: FnMut(RawFd) -> io::Result<libc::c_int>,
     {
         loop {
+            // The kernel writes back into the message headers (`msg_len`,
+            // `msg_flags`, and the actual `msg_namelen`), so restore the
+            // input state before every attempt: full name capacity and no
+            // stale flags from the previous datagram.
+            let name_capacity = self.slots.names[0].size_of();
+            for slot in self.slots.messages.iter_mut() {
+                slot.msg_hdr.msg_namelen = name_capacity;
+                slot.msg_hdr.msg_flags = 0;
+                slot.msg_len = 0;
+            }
             match raw_recv(fd) {
                 Ok(received) if received > 0 => return Ok(received as usize),
                 Ok(_) => {
@@ -207,20 +217,16 @@ impl RecvBatch {
 
     /// Point every message header at this batch's scratch buffers, once.
     ///
-    /// The headers are never rebuilt: Linux `recvmsg`/`recvmmsg` do not
-    /// write back into userspace iovec structs or message headers, so the
-    /// only fields the receive path reads - `msg_len`, `msg_flags`,
-    /// `msg_namelen`, and the name bytes - are filled fresh by each call
-    /// for the slots `0..n` it actually received, and slots outside that
-    /// range are never read. `msg_namelen` starts at the full storage
-    /// size (the capacity the kernel requires on input) and afterwards
-    /// holds the address size of this socket's family (16 for `AF_INET`,
-    /// 28 for `AF_INET6`), which never shrinks below what the same
-    /// socket's family needs. The `slots` box fixes the arrays' addresses,
-    /// so one-time initialization stays valid no matter how the batch
-    /// value moves. Forming the raw pointers is safe without a borrow:
-    /// they are dereferenced only inside `recvmmsg(2)` while the
-    /// `&mut self` borrow in [`RecvBatch::recv_raw`] is live.
+    /// The pointer fields are never rebuilt: the `slots` box fixes the
+    /// arrays' addresses, so one-time initialization stays valid no matter
+    /// how the batch value moves. The fields the kernel writes back
+    /// (`msg_len`, `msg_flags`, `msg_namelen`) are reset before every
+    /// receive attempt in `recv_raw_with`; slots outside the received
+    /// range `0..n` are never read. `msg_namelen` starts at the full
+    /// storage size, the capacity the kernel requires on input. Forming
+    /// the raw pointers is safe without a borrow: they are dereferenced
+    /// only inside `recvmmsg(2)` while the `&mut self` borrow in
+    /// [`RecvBatch::recv_raw`] is live.
     fn init_headers(&mut self) {
         for index in 0..BATCH {
             let offset = index * MAX_DATAGRAM;

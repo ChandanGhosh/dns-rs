@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use dns_cache::{
-    CacheHitMeta, CacheStats, CoalesceStats, DEFAULT_STALE_TTL, InfraCache, MessageCache, QueryKey,
+    CacheHitMeta, CacheStats, CoalesceStats, InfraCache, LeaderOutcome, MessageCache, QueryKey,
     QueryRegistry, RegistryEntry, RrsetCache, WireRequest,
 };
 use dns_config::{Config, ForwardTarget};
@@ -787,12 +787,13 @@ impl QueryPipeline {
     /// Build a pipeline from `config`.
     pub fn new(config: Arc<Config>) -> Self {
         let stale_for = if config.server.serve_expired {
-            let seconds = if config.server.serve_expired_ttl == 0 {
-                DEFAULT_STALE_TTL.as_secs()
+            // Unbound semantics: serve-expired-ttl 0 means no time limit on
+            // serving stale entries while refreshes keep failing.
+            if config.server.serve_expired_ttl == 0 {
+                Duration::from_secs(60 * 60 * 24 * 365 * 10)
             } else {
-                u64::from(config.server.serve_expired_ttl)
-            };
-            Duration::from_secs(seconds)
+                Duration::from_secs(u64::from(config.server.serve_expired_ttl))
+            }
         } else {
             Duration::ZERO
         };
@@ -1041,6 +1042,15 @@ impl QueryPipeline {
         let started = Instant::now();
         self.counters.query(transport);
         let decode_timer = PhaseTimer::start(Phase::Decode);
+        // The ACL decision needs only the client address, so take it before
+        // decoding: denied clients cost no decode work and elicit no reply
+        // of any kind, not even NOTIMP for a non-Query opcode.
+        let acl_decision = acl::check(&self.config, &client);
+        if acl_decision == Decision::Deny {
+            decode_timer.end();
+            return Prepared::Answer(None);
+        }
+
         let mut request = match dns_proto::decode(bytes) {
             Ok(message) => message,
             Err(error) => {
@@ -1053,11 +1063,35 @@ impl QueryPipeline {
             return Prepared::Answer(None);
         }
 
+        // Rate-limit every UDP reply this client can elicit, including
+        // NOTIMP, BADVERS, and REFUSED below, so error paths cannot be used
+        // to bypass the limiter. Connection-oriented transports are exempt:
+        // a truncated "slip" reply is meaningless there (the client simply
+        // retries on the same connection) and a silent drop would hang it.
+        if transport == Transport::Udp {
+            match self.rate_limiter.check(client.ip()) {
+                RateDecision::Allow => {}
+                RateDecision::Drop => {
+                    debug!(%client, "rate limited; dropping query");
+                    return Prepared::Answer(None);
+                }
+                RateDecision::Slip => {
+                    debug!(
+                        %client,
+                        limited = self.rate_limiter.limited_count(),
+                        "rate limited; slipping truncated response"
+                    );
+                    return Prepared::Answer(self.truncated_reply(&request, client, transport));
+                }
+            }
+        }
+
         if request.metadata.op_code != OpCode::Query {
             return Prepared::Answer(self.error(&request, ResponseCode::NotImp, client, transport));
         }
 
-        let non_local = match acl::check(&self.config, &client) {
+        let non_local = match acl_decision {
+            // Handled before decoding above; kept for exhaustiveness.
             Decision::Deny => return Prepared::Answer(None),
             Decision::Refuse => {
                 return Prepared::Answer(self.error(
@@ -1097,8 +1131,24 @@ impl QueryPipeline {
         if query.query_class != DNSClass::IN {
             return Prepared::Answer(self.error(&request, ResponseCode::NotImp, client, transport));
         }
-        if matches!(query.query_type, RecordType::AXFR | RecordType::IXFR) {
+        // Zone transfers and meta-qtypes are not valid questions here.
+        if matches!(
+            query.query_type,
+            RecordType::AXFR | RecordType::IXFR | RecordType::OPT | RecordType::TSIG
+        ) {
             return Prepared::Answer(self.error(&request, ResponseCode::NotImp, client, transport));
+        }
+        if query.query_type == RecordType::ANY {
+            // RFC 8482 minimal ANY response: one synthesised HINFO RR with
+            // empty strings, TTL 0 so it is never cached.
+            let mut message = Message::new(0, MessageType::Response, OpCode::Query);
+            message.metadata.recursion_available = true;
+            message.add_answer(dns_proto::Record::from_rdata(
+                query.name.clone(),
+                0,
+                RData::HINFO(dns_proto::HINFO::new(String::new(), String::new())),
+            ));
+            return Prepared::Answer(self.finalize(message, &request, client, transport));
         }
         if edns::version(&request).is_some_and(|version| version != 0) {
             return Prepared::Answer(self.error(
@@ -1109,41 +1159,17 @@ impl QueryPipeline {
             ));
         }
 
-        match self.rate_limiter.check(client.ip()) {
-            RateDecision::Allow => {}
-            RateDecision::Drop => {
-                debug!(%client, qname = %query.name, "rate limited; dropping query");
-                return Prepared::Answer(None);
-            }
-            RateDecision::Slip => {
-                debug!(
-                    %client,
-                    qname = %query.name,
-                    limited = self.rate_limiter.limited_count(),
-                    "rate limited; slipping truncated response"
-                );
-                return Prepared::Answer(self.truncated_reply(&request, client, transport));
-            }
-        }
-
-        let permit = match self.concurrency.try_acquire(client.ip()) {
-            Some(permit) => permit,
-            None => {
-                debug!(%client, "per-client concurrency limit reached; dropping query");
-                return Prepared::Answer(None);
-            }
-        };
-
         let do_bit = edns::dnssec_ok(&request);
         let checking_disabled = request.metadata.checking_disabled;
         let wire_request = WireRequest {
             id: request.metadata.id,
             recursion_desired: request.metadata.recursion_desired,
             checking_disabled,
+            authentic_data: do_bit || request.metadata.authentic_data,
         };
         // Local zones are answered before the cache, like Unbound. They are
         // never stored in the message cache because they are policy, not data.
-        match self.local.answer(client.ip(), query) {
+        match self.local.answer(client.ip().to_canonical(), query) {
             local::LocalAction::Answer(message) => {
                 return Prepared::Answer(self.finalize(*message, &request, client, transport));
             }
@@ -1238,7 +1264,7 @@ impl QueryPipeline {
             local::LocalAction::NotHandled => {}
         }
 
-        if !self.local.covers(client.ip(), &query.name)
+        if !self.local.covers(client.ip().to_canonical(), &query.name)
             && !self.auth_downstream.covers(&query.name)
             && let Some(local) = local::maybe_respond(query)
         {
@@ -1263,6 +1289,17 @@ impl QueryPipeline {
             ));
         }
 
+        // The concurrency permit is only acquired here, once the query is
+        // known to need upstream resolution: cache hits and local answers
+        // above are synchronous and must not pay for a limiter entry.
+        let permit = match self.concurrency.try_acquire(client.ip()) {
+            Some(permit) => permit,
+            None => {
+                debug!(%client, "per-client concurrency limit reached; dropping query");
+                return Prepared::Answer(None);
+            }
+        };
+
         Prepared::Resolve(ResolutionJob {
             pipeline: self.clone(),
             request,
@@ -1276,8 +1313,8 @@ impl QueryPipeline {
         })
     }
 
-    /// Return a cached wire response, adding EDNS/cookies or truncating only
-    /// when the client requires it.
+    /// Return a cached wire response, patching this client's question case
+    /// and adding EDNS/cookies or truncating only when the client requires it.
     ///
     /// `wire` is the response buffer (typically filled by [`MessageCache::get_into`])
     /// and may be returned directly or mutated in place so callers can recycle it.
@@ -1296,7 +1333,17 @@ impl QueryPipeline {
             Transport::Tcp | Transport::Tls | Transport::Https => usize::MAX,
         };
 
-        if request.edns.is_none() && wire.len() <= limit {
+        // Echo this client's exact question casing (0x20): the stored wire
+        // carries the first client's case, and a 0x20 downstream resolver
+        // rejects a mismatched question as a possible spoof. When the wire
+        // does not carry exactly this question, fall through to the decode
+        // path, which rebuilds the message with the client's question.
+        let patchable = request
+            .queries
+            .first()
+            .is_some_and(|question| dns_cache::patch_question(&mut wire, question));
+
+        if patchable && request.edns.is_none() && wire.len() <= limit {
             self.counters.reply(&wire, false);
             return Some(wire);
         }
@@ -1304,7 +1351,8 @@ impl QueryPipeline {
         // Common EDNS(0) case: the cached wire has no OPT record, the client
         // sent no cookie, and the response fits. Append our OPT record instead
         // of decoding and re-encoding the whole message.
-        if request.edns.is_some()
+        if patchable
+            && request.edns.is_some()
             && !meta.has_edns
             && edns::requested_cookie(request).is_none()
             && wire
@@ -1382,107 +1430,165 @@ impl QueryPipeline {
         let key = Self::coalesce_key(query, do_bit, checking_disabled);
 
         let coalesce = PhaseTimer::start(Phase::Coalesce);
-        match self.registry.wait_or_register(key).await {
-            RegistryEntry::Leader(leader) => {
-                coalesce.end();
-                let upstream = PhaseTimer::start(Phase::Upstream);
-                let resolution = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        // Dropping the leader releases followers; they will
-                        // either become a new leader or report failure.
-                        drop(leader);
+        // One overall deadline for every follower stint, takeover included,
+        // so a chain of departing leaders cannot keep this query waiting past
+        // FOLLOWER_TIMEOUT. Each takeover also consumes one departed client,
+        // so the loop is bounded by the waiting participants as well.
+        let follower_deadline = Instant::now() + FOLLOWER_TIMEOUT;
+        loop {
+            match self.registry.wait_or_register(key.clone()).await {
+                RegistryEntry::Leader(leader) => {
+                    coalesce.end();
+                    let upstream = PhaseTimer::start(Phase::Upstream);
+                    let resolution = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            upstream.end();
+                            // This client is gone, but followers may still be
+                            // waiting. Notify them as abandoned so one takes
+                            // over instead of every follower failing.
+                            leader.abandon();
+                            return None;
+                        }
+                        result = self.resolve_uncached(query, do_bit, checking_disabled) => result,
+                    };
+                    upstream.end();
+                    return match resolution {
+                        Ok(resolved) => {
+                            let finalize = PhaseTimer::start(Phase::Finalize);
+                            let security = resolved.security.clone();
+                            let cacheable = cacheable_resolution(checking_disabled, &security);
+                            self.counters.dnssec(&security);
+                            let (mut message, ede) =
+                                self.prepare_response(resolved, &query.name, checking_disabled);
+                            // Answer with the client's exact question bytes:
+                            // patching a reply from this wire then matches a full
+                            // re-encode byte for byte, including name-compression
+                            // decisions, which hickory makes case-sensitively.
+                            message.queries = vec![query.clone()];
+                            // Encode once: the cache entry, the follower
+                            // broadcast, and this client's reply all patch these
+                            // bytes instead of each re-encoding the message.
+                            let has_opt = message.edns.is_some();
+                            let wire = dns_proto::encode(&message).ok().map(Arc::new);
+                            if let Some(wire) = &wire {
+                                if cacheable {
+                                    // RFC 4035 section 5.3.3: a validated TTL may
+                                    // be shorter than `cache-min-ttl`. Never floor
+                                    // secure data back up past its signature.
+                                    let min_ttl = if security == Security::Secure {
+                                        0
+                                    } else {
+                                        self.config.server.cache_min_ttl
+                                    };
+                                    let ttl = dns_cache::response_ttl(
+                                        &message,
+                                        min_ttl,
+                                        self.config.server.cache_max_ttl,
+                                        self.config.server.cache_max_negative_ttl,
+                                    );
+                                    if ttl > Duration::ZERO {
+                                        self.messages.insert_encoded(
+                                            &query.name,
+                                            query.query_type,
+                                            do_bit,
+                                            Arc::clone(wire),
+                                            ttl,
+                                        );
+                                    }
+                                }
+                                leader.complete(Arc::clone(wire));
+                            } else {
+                                // The answer cannot be encoded, so followers
+                                // cannot take over a usable result; fail them
+                                // instead of letting each retry the same encode.
+                                leader.fail();
+                            }
+                            if let Security::Bogus(reason) = &security
+                                && (checking_disabled || self.config.server.val_permissive_mode)
+                            {
+                                debug!(
+                                    qname = %query.name,
+                                    ?reason,
+                                    "returning bogus data because validation is disabled or permissive"
+                                );
+                            }
+                            finalize.end();
+                            Some(Resolution {
+                                message: Some(message),
+                                wire,
+                                has_opt,
+                                ede,
+                            })
+                        }
+                        Err(error) => {
+                            warn!(qname = %query.name, qtype = ?query.query_type, %error, "resolution failed");
+                            // Upstream already failed once; followers must
+                            // fail too, not each retry the same resolution.
+                            leader.fail();
+                            None
+                        }
+                    };
+                }
+                RegistryEntry::Follower { mut rx } => {
+                    let remaining = follower_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        coalesce.end();
                         return None;
                     }
-                    result = self.resolve_uncached(query, do_bit, checking_disabled) => result,
-                };
-                upstream.end();
-                match resolution {
-                    Ok(resolved) => {
-                        let finalize = PhaseTimer::start(Phase::Finalize);
-                        let security = resolved.security.clone();
-                        let cacheable = cacheable_resolution(checking_disabled, &security);
-                        self.counters.dnssec(&security);
-                        let (mut message, ede) =
-                            self.prepare_response(resolved, &query.name, checking_disabled);
-                        // Answer with the client's exact question bytes:
-                        // patching a reply from this wire then matches a full
-                        // re-encode byte for byte, including name-compression
-                        // decisions, which hickory makes case-sensitively.
-                        message.queries = vec![query.clone()];
-                        // Encode once: the cache entry, the follower
-                        // broadcast, and this client's reply all patch these
-                        // bytes instead of each re-encoding the message.
-                        let has_opt = message.edns.is_some();
-                        let wire = dns_proto::encode(&message).ok().map(Arc::new);
-                        if let Some(wire) = &wire {
-                            if cacheable {
-                                let ttl = dns_cache::response_ttl(
-                                    &message,
-                                    self.config.server.cache_min_ttl,
-                                    self.config.server.cache_max_ttl,
-                                    self.config.server.cache_max_negative_ttl,
-                                );
-                                if ttl > Duration::ZERO {
-                                    self.messages.insert_encoded(
-                                        &query.name,
-                                        query.query_type,
-                                        do_bit,
-                                        Arc::clone(wire),
-                                        ttl,
-                                    );
-                                }
+                    let wait =
+                        tokio::time::timeout(remaining, rx.wait_for(|value| value.is_some()));
+                    let result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            coalesce.end();
+                            return None;
+                        }
+                        result = wait => result,
+                    };
+
+                    match result {
+                        Ok(Ok(value)) => match value.as_ref() {
+                            Some(LeaderOutcome::Ready(wire)) => {
+                                coalesce.end();
+                                let finalize = PhaseTimer::start(Phase::Finalize);
+                                let wire = Arc::clone(wire);
+                                let has_opt = dns_cache::wire_has_opt(&wire);
+                                finalize.end();
+                                return Some(Resolution {
+                                    message: None,
+                                    wire: Some(wire),
+                                    has_opt,
+                                    ede: None,
+                                });
                             }
-                            leader.complete(Arc::clone(wire));
+                            // The leader's client left, not the upstream.
+                            // Loop and re-register: this caller either leads
+                            // the retry or follows the new leader. The
+                            // coalesce timer keeps running across takeover.
+                            Some(LeaderOutcome::Abandoned) => continue,
+                            Some(LeaderOutcome::Failed) | None => {
+                                coalesce.end();
+                                return None;
+                            }
+                            // Future outcomes are not followable yet; fail
+                            // this follower rather than guessing.
+                            _ => {
+                                coalesce.end();
+                                return None;
+                            }
+                        },
+                        // Timeout or a closed channel with no outcome.
+                        _ => {
+                            coalesce.end();
+                            return None;
                         }
-                        if let Security::Bogus(reason) = &security
-                            && (checking_disabled || self.config.server.val_permissive_mode)
-                        {
-                            debug!(
-                                qname = %query.name,
-                                ?reason,
-                                "returning bogus data because validation is disabled or permissive"
-                            );
-                        }
-                        finalize.end();
-                        Some(Resolution {
-                            message: Some(message),
-                            wire,
-                            has_opt,
-                            ede,
-                        })
-                    }
-                    Err(error) => {
-                        warn!(qname = %query.name, qtype = ?query.query_type, %error, "resolution failed");
-                        drop(leader);
-                        None
                     }
                 }
-            }
-            RegistryEntry::Follower { mut rx } => {
-                let wait =
-                    tokio::time::timeout(FOLLOWER_TIMEOUT, rx.wait_for(|value| value.is_some()));
-                let result = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return None,
-                    result = wait => result,
-                };
-                coalesce.end();
-
-                match result {
-                    Ok(Ok(value)) => {
-                        let finalize = PhaseTimer::start(Phase::Finalize);
-                        let wire = value.as_ref()?.clone();
-                        let has_opt = dns_cache::wire_has_opt(&wire);
-                        finalize.end();
-                        Some(Resolution {
-                            message: None,
-                            wire: Some(wire),
-                            has_opt,
-                            ede: None,
-                        })
-                    }
-                    _ => None,
+                // Future entry kinds are not followable yet; fail safe.
+                _ => {
+                    coalesce.end();
+                    return None;
                 }
             }
         }
@@ -1691,6 +1797,7 @@ impl QueryPipeline {
                 id: request.metadata.id,
                 recursion_desired: request.metadata.recursion_desired,
                 checking_disabled: request.metadata.checking_disabled,
+                authentic_data: edns::dnssec_ok(request) || request.metadata.authentic_data,
             },
         );
         if !dns_cache::patch_question(&mut reply, request.queries.first()?) {
@@ -1716,7 +1823,10 @@ impl QueryPipeline {
         message.metadata.recursion_desired = request.metadata.recursion_desired;
         message.metadata.recursion_available = true;
         message.metadata.checking_disabled = request.metadata.checking_disabled;
-        if request.metadata.checking_disabled {
+        // RFC 6840 section 5.8: AD is set only when the client sent DO or AD.
+        if request.metadata.checking_disabled
+            || !(edns::dnssec_ok(request) || request.metadata.authentic_data)
+        {
             message.metadata.authentic_data = false;
         }
         message.queries = request.queries.clone();
@@ -1730,7 +1840,9 @@ impl QueryPipeline {
             response_edns.set_max_payload(self.config.server.max_udp_size.max(512));
             response_edns.set_dnssec_ok(edns::dnssec_ok(request));
             if let Some(cookie) = edns::requested_cookie(request)
-                && let Some(answer) = self.cookies.answer_cookie(client.ip(), &cookie)
+                && let Some(answer) = self
+                    .cookies
+                    .answer_cookie(client.ip().to_canonical(), &cookie)
             {
                 response_edns
                     .options_mut()
@@ -2201,7 +2313,18 @@ fn spawn_autotrust(
                 Ok(probed) => {
                     tracker.update_with_revocations(&probed.keys, &probed.revoked, now);
                     tracker.record_success(now);
-                    store.replace(tracker.trust_anchor());
+                    // Never replace the live anchors with an empty set: a
+                    // probe that revokes everything would otherwise take
+                    // validation for the zone down until a later probe
+                    // happens to restore a key. Keep the last good anchors.
+                    if tracker.trusted_keys().is_empty() {
+                        warn!(
+                            zone = %tracker.zone,
+                            "RFC 5011 probe left no valid keys; keeping previous trust anchors"
+                        );
+                    } else {
+                        store.replace(tracker.trust_anchor());
+                    }
                     if let Err(error) = tracker.save(&path) {
                         warn!(
                             %error,
@@ -2233,14 +2356,18 @@ fn ede_payload(info_code: u16, text: &str) -> Vec<u8> {
 
 /// Shrink a response until it fits the client's UDP payload.
 ///
-/// The TC bit is always set; records are dropped in order of increasing
-/// importance (additional, authority, answer, OPT) so clients retry over TCP.
+/// Records are dropped in order of increasing importance (additional,
+/// authority, answer, OPT) so clients retry over TCP. The TC bit is set
+/// only when answer or authority data had to be dropped (RFC 2181
+/// section 9); shedding additional-section records alone does not truncate
+/// the answer the client asked for.
 ///
 /// Returns `None` when even a question-only message cannot be encoded, so the
 /// caller drops the query instead of sending a zero-length datagram.
 fn truncate(mut message: Message, limit: usize) -> Option<Vec<u8>> {
-    message.metadata.truncation = true;
+    let mut truncated = message.metadata.truncation;
     loop {
+        message.metadata.truncation = truncated;
         if let Ok(wire) = dns_proto::encode(&message)
             && wire.len() <= limit
         {
@@ -2252,10 +2379,12 @@ fn truncate(mut message: Message, limit: usize) -> Option<Vec<u8>> {
             continue;
         }
         if !message.authorities.is_empty() {
+            truncated = true;
             message.authorities.clear();
             continue;
         }
         if !message.answers.is_empty() {
+            truncated = true;
             message.answers.clear();
             continue;
         }
@@ -2264,9 +2393,11 @@ fn truncate(mut message: Message, limit: usize) -> Option<Vec<u8>> {
             continue;
         }
         if !message.queries.is_empty() {
+            truncated = true;
             message.queries.clear();
             continue;
         }
+        message.metadata.truncation = truncated;
         return dns_proto::encode(&message).ok();
     }
 }
@@ -2279,7 +2410,8 @@ mod tests {
 
     use dns_cache::CacheHitMeta;
     use dns_config::{
-        AuthZoneConfig, Config, ForwardTarget, ForwardZoneConfig, ServerConfig, StubZoneConfig,
+        AccessControl, AuthZoneConfig, Config, ForwardTarget, ForwardZoneConfig, ServerConfig,
+        StubZoneConfig,
     };
     use dns_control::UpstreamStats;
     use dns_dnssec::{BogusReason, Security};
@@ -2535,7 +2667,7 @@ mod tests {
         let name = Name::from_ascii("cached.example.").expect("name");
         let mut cached = Message::new(0, MessageType::Response, OpCode::Query);
         cached.add_query(Query::query(name.clone(), RecordType::A));
-        cached.add_answer(Record::from_rdata(
+        cached.add_answer(dns_proto::Record::from_rdata(
             name.clone(),
             60,
             RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
@@ -2693,7 +2825,7 @@ mod tests {
         let mut message = Message::new(1, MessageType::Response, OpCode::Query);
         message.add_query(Query::query(owner.clone(), RecordType::A));
         for last_octet in 0..20 {
-            message.add_answer(Record::from_rdata(
+            message.add_answer(dns_proto::Record::from_rdata(
                 owner.clone(),
                 300,
                 RData::A(Ipv4Addr::new(192, 0, 2, last_octet).into()),
@@ -2710,7 +2842,7 @@ mod tests {
     }
 
     fn answer(owner: &str, data: RData) -> Record {
-        Record::from_rdata(Name::from_ascii(owner).expect("name"), 60, data)
+        dns_proto::Record::from_rdata(Name::from_ascii(owner).expect("name"), 60, data)
     }
 
     fn resolved_with(answers: Vec<Record>) -> dns_iter::Resolved {
@@ -2891,7 +3023,7 @@ mod tests {
             Name::from_ascii("WwW.Example.Com.").expect("name"),
             RecordType::A,
         ));
-        message.add_answer(Record::from_rdata(
+        message.add_answer(dns_proto::Record::from_rdata(
             owner,
             60,
             RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
@@ -2975,7 +3107,10 @@ mod tests {
         assert_eq!(response.metadata.id, 0x4242);
         assert!(response.metadata.recursion_desired);
         assert!(response.metadata.recursion_available);
-        assert!(response.metadata.authentic_data);
+        assert!(
+            !response.metadata.authentic_data,
+            "AD requires DO or AD in the query (RFC 6840 section 5.8)"
+        );
         assert!(response.edns.is_none());
     }
 
@@ -2995,6 +3130,7 @@ mod tests {
         assert_eq!(response_edns.max_payload(), 1232);
         assert_eq!(response_edns.version(), 0);
         assert!(response_edns.flags().dnssec_ok);
+        assert!(response.metadata.authentic_data, "DO set: AD may be set");
     }
 
     #[test]
@@ -3140,7 +3276,7 @@ mod tests {
         message.metadata.recursion_available = true;
         message.add_query(Query::query(owner.clone(), RecordType::A));
         for octet in 0..40 {
-            message.add_answer(Record::from_rdata(
+            message.add_answer(dns_proto::Record::from_rdata(
                 owner.clone(),
                 60,
                 RData::A(Ipv4Addr::new(192, 0, 2, octet).into()),
@@ -3346,7 +3482,7 @@ mod tests {
         let mut message = Message::new(0, MessageType::Response, OpCode::Query);
         message.metadata.recursion_available = true;
         message.add_query(Query::query(name.clone(), RecordType::A));
-        message.add_answer(Record::from_rdata(
+        message.add_answer(dns_proto::Record::from_rdata(
             name,
             ttl.as_secs().try_into().expect("ttl"),
             RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
@@ -3415,7 +3551,12 @@ mod tests {
 
     #[tokio::test]
     async fn zone_transfer_queries_are_not_implemented() {
-        for qtype in [RecordType::AXFR, RecordType::IXFR] {
+        for qtype in [
+            RecordType::AXFR,
+            RecordType::IXFR,
+            RecordType::OPT,
+            RecordType::TSIG,
+        ] {
             let bytes = recursive_query("example.test.", qtype)
                 .to_vec()
                 .expect("encode");
@@ -3426,6 +3567,22 @@ mod tests {
             let message = Message::from_vec(&response).expect("decode");
             assert_eq!(message.metadata.response_code, ResponseCode::NotImp);
         }
+    }
+
+    #[tokio::test]
+    async fn any_query_gets_a_minimal_hinfo_response() {
+        let bytes = recursive_query("example.test.", RecordType::ANY)
+            .to_vec()
+            .expect("encode");
+        let response = pipeline()
+            .handle(&bytes, client(), Transport::Udp)
+            .await
+            .expect("response");
+        let message = Message::from_vec(&response).expect("decode");
+        assert_eq!(message.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(message.answers.len(), 1, "RFC 8482 minimal response");
+        assert!(matches!(message.answers[0].data, RData::HINFO(_)));
+        assert_eq!(message.answers[0].ttl, 0);
     }
 
     #[tokio::test]
@@ -3541,6 +3698,105 @@ mod tests {
         assert!(message.metadata.truncation);
         assert!(pipeline.stats().queries.truncated >= 1);
         assert!(pipeline.rate_limiter.limited_count() >= 2);
+    }
+
+    fn notify_bytes() -> Vec<u8> {
+        let mut notify = Message::new(0x4242, MessageType::Query, OpCode::Notify);
+        notify.add_query(Query::query(
+            Name::from_ascii("example.com.").expect("name"),
+            RecordType::A,
+        ));
+        notify.to_vec().expect("encode notify")
+    }
+
+    #[tokio::test]
+    async fn denied_client_gets_no_reply_even_for_a_non_query_opcode() {
+        let config = Config {
+            server: ServerConfig {
+                access_control: vec!["127.0.0.1/32 deny".parse::<AccessControl>().expect("acl")],
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let pipeline = pipeline_with(config);
+
+        assert!(
+            pipeline
+                .handle(&notify_bytes(), client(), Transport::Udp)
+                .await
+                .is_none(),
+            "a denied client must not elicit even a NOTIMP reply"
+        );
+        assert!(
+            pipeline
+                .handle(
+                    &query_bytes("example.com.", RecordType::A),
+                    client(),
+                    Transport::Udp
+                )
+                .await
+                .is_none(),
+            "a denied client must not elicit a normal reply either"
+        );
+
+        // The same datagram from an allowed client still gets NOTIMP.
+        let allowed_pipeline = QueryPipeline::new(Arc::new(Config::default()));
+        let reply = allowed_pipeline
+            .handle(&notify_bytes(), client(), Transport::Udp)
+            .await
+            .expect("allowed client gets NOTIMP");
+        assert_eq!(
+            Message::from_vec(&reply)
+                .expect("decode")
+                .metadata
+                .response_code,
+            ResponseCode::NotImp
+        );
+    }
+
+    #[tokio::test]
+    async fn error_replies_count_against_the_udp_rate_limiter_only() {
+        let make_config = || Config {
+            server: ServerConfig {
+                ratelimit: 1,
+                ratelimit_slip: 0,
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let pipeline = pipeline_with(make_config());
+
+        // First NOTIMP consumes the single token; the next is dropped, not
+        // answered, because error replies are metered too.
+        assert!(
+            pipeline
+                .handle(&notify_bytes(), client(), Transport::Udp)
+                .await
+                .is_some(),
+            "first error reply is allowed"
+        );
+        assert!(
+            pipeline
+                .handle(&notify_bytes(), client(), Transport::Udp)
+                .await
+                .is_none(),
+            "second error reply is rate limited"
+        );
+        assert_eq!(pipeline.rate_limiter.limited_count(), 1);
+
+        // Connection-oriented transports are exempt: a slip or silent drop
+        // there is meaningless, and the connection permit already bounds them.
+        let tcp_pipeline = pipeline_with(make_config());
+        for _ in 0..4 {
+            assert!(
+                tcp_pipeline
+                    .handle(&notify_bytes(), client(), Transport::Tcp)
+                    .await
+                    .is_some(),
+                "TCP replies are not rate limited"
+            );
+        }
+        assert_eq!(tcp_pipeline.rate_limiter.limited_count(), 0);
     }
 
     #[test]
@@ -4208,7 +4464,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn serve_expired_uses_the_default_stale_window() {
+    async fn serve_expired_zero_ttl_means_no_stale_limit() {
         let config = Config {
             server: ServerConfig {
                 serve_expired: true,
@@ -4467,7 +4723,7 @@ mod tests {
         big.metadata.recursion_available = true;
         big.add_query(Query::query(owner.clone(), RecordType::A));
         for octet in 0..40 {
-            big.add_answer(Record::from_rdata(
+            big.add_answer(dns_proto::Record::from_rdata(
                 owner.clone(),
                 60,
                 RData::A(Ipv4Addr::new(192, 0, 2, octet).into()),
@@ -4524,6 +4780,52 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cached_replies_echo_the_clients_question_case() {
+        let meta = CacheHitMeta {
+            remaining: Duration::from_secs(60),
+            original_ttl: Duration::from_secs(60),
+            stale: false,
+            has_edns: false,
+        };
+        let pipeline = pipeline();
+        // Stored wire carries the first client's (lowercase) question.
+        let wire = cached_answer("cached.example.", Duration::from_secs(60))
+            .to_vec()
+            .expect("encode cached wire");
+
+        // Plain no-EDNS fast path.
+        let request = recursive_query("CaChEd.ExAmPlE.", RecordType::A);
+        let reply = pipeline
+            .serve_hit_wire(meta, wire.clone(), &request, client(), Transport::Udp)
+            .expect("plain cached reply");
+        let decoded = Message::from_vec(&reply).expect("decode plain cached reply");
+        assert_eq!(
+            decoded.queries[0].name.to_ascii(),
+            "CaChEd.ExAmPlE.",
+            "the reply must echo this client's 0x20 casing, not the stored case"
+        );
+
+        // EDNS append-an-empty-OPT fast path.
+        let mut edns_request = recursive_query("CaChEd.ExAmPlE.", RecordType::A);
+        edns_request.edns = Some(Edns::new());
+        let reply = pipeline
+            .serve_hit_wire(meta, wire.clone(), &edns_request, client(), Transport::Udp)
+            .expect("EDNS cached reply");
+        let decoded = Message::from_vec(&reply).expect("decode EDNS cached reply");
+        assert_eq!(decoded.queries[0].name.to_ascii(), "CaChEd.ExAmPlE.");
+        assert!(decoded.edns.is_some(), "the appended OPT survives patching");
+
+        // A wire that does not carry this question falls back to a rebuild
+        // with the client's question instead of returning the stored one.
+        let other = recursive_query("other.example.", RecordType::A);
+        let reply = pipeline
+            .serve_hit_wire(meta, wire, &other, client(), Transport::Udp)
+            .expect("rebuilt cached reply");
+        let decoded = Message::from_vec(&reply).expect("decode rebuilt cached reply");
+        assert_eq!(decoded.queries[0].name.to_ascii(), "other.example.");
     }
 
     #[test]

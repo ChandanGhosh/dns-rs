@@ -12,9 +12,6 @@ use std::time::{Duration, Instant};
 use dns_proto::{Message, Name, Query, RData, RecordType};
 use moka::sync::Cache;
 
-/// Default stale window when `serve-expired-ttl` is zero (Unbound semantics).
-pub const DEFAULT_STALE_TTL: Duration = Duration::from_secs(30);
-
 /// Fixed per-entry overhead charged to the byte budget alongside the wire bytes.
 const ENTRY_OVERHEAD: u32 = 256;
 
@@ -52,6 +49,9 @@ pub struct WireRequest {
     pub id: u16,
     pub recursion_desired: bool,
     pub checking_disabled: bool,
+    /// Whether this client may receive the AD bit: it sent DO or AD
+    /// (RFC 6840 section 5.8).
+    pub authentic_data: bool,
 }
 
 /// Metadata for a cache hit. The response bytes are produced separately so
@@ -180,12 +180,13 @@ impl MessageCache {
         ttl: Duration,
     ) {
         let now = Instant::now();
+        let fallback = now + Duration::from_secs(60 * 60 * 24 * 365);
         let entry = CachedWire {
             has_edns: wire_has_opt(&wire),
             wire,
             inserted_at: now,
             expires_at: now + ttl,
-            stale_until: now + ttl + self.stale_for,
+            stale_until: now.checked_add(ttl + self.stale_for).unwrap_or(fallback),
             original_ttl: ttl,
         };
         self.cache
@@ -366,10 +367,12 @@ pub fn patch_wire(wire: &mut [u8], request: WireRequest) {
     wire[2] = (wire[2] & !0x01) | u8::from(request.recursion_desired);
 
     // RA is always set by this resolver. CD follows the request and AD is
-    // cleared when the client asked for checking-disabled data.
+    // cleared when the client asked for checking-disabled data, or never
+    // asked for authenticated data (no DO and no AD in its query,
+    // RFC 6840 section 5.8).
     wire[3] |= 0x80;
     wire[3] = (wire[3] & !0x10) | (u8::from(request.checking_disabled) << 4);
-    if request.checking_disabled {
+    if request.checking_disabled || !request.authentic_data {
         wire[3] &= !0x20;
     }
 }
@@ -645,6 +648,7 @@ mod tests {
             id: 0x1234,
             recursion_desired: true,
             checking_disabled: false,
+            authentic_data: true,
         }
     }
 
@@ -708,6 +712,7 @@ mod tests {
                     id: 7,
                     recursion_desired: false,
                     checking_disabled: true,
+                    authentic_data: true,
                 },
             )
             .expect("hit");
@@ -717,6 +722,27 @@ mod tests {
         assert!(response.metadata.checking_disabled);
         assert!(!response.metadata.authentic_data);
         assert!(response.metadata.recursion_available);
+
+        // A client that sent neither DO nor AD must not receive AD either
+        // (RFC 6840 section 5.8), even though the stored wire carries it.
+        let hit = cache
+            .get(
+                &name,
+                RecordType::A,
+                false,
+                WireRequest {
+                    id: 8,
+                    recursion_desired: true,
+                    checking_disabled: false,
+                    authentic_data: false,
+                },
+            )
+            .expect("hit");
+        let response = Message::from_vec(&hit.wire).expect("decode");
+        assert!(
+            !response.metadata.authentic_data,
+            "AD is gated by the client's DO/AD bits"
+        );
     }
 
     #[test]
