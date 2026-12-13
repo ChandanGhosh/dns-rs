@@ -327,13 +327,6 @@ impl InfraCache {
         self.get(addr).is_none_or(|entry| entry.caps_ok)
     }
 
-    /// Record that `addr` does not preserve QNAME case.
-    pub fn mark_caps_unsupported(&self, addr: &SocketAddr) {
-        self.mutate_base(addr, |entry| {
-            entry.caps_ok = false;
-        });
-    }
-
     /// Record one QNAME-case mismatch.
     ///
     /// Mismatches decay after `CAPS_FAILURE_WINDOW` without another one, and
@@ -406,14 +399,6 @@ mod tests {
         cache.update_rtt(&address(), &zone(), Duration::from_millis(1));
         let entry = cache.get(&address()).expect("entry");
         assert_eq!(entry.rtt, Duration::from_secs(1));
-    }
-
-    #[test]
-    fn remembers_caps_failure() {
-        let cache = InfraCache::new(16);
-        assert!(cache.caps_supported(&address()));
-        cache.mark_caps_unsupported(&address());
-        assert!(!cache.caps_supported(&address()));
     }
 
     #[test]

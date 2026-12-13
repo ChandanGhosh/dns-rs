@@ -12,9 +12,6 @@ use std::time::{Duration, Instant};
 use dns_proto::{Message, Name, Query, RData, RecordType};
 use moka::sync::Cache;
 
-/// Default stale window when `serve-expired-ttl` is zero (Unbound semantics).
-pub const DEFAULT_STALE_TTL: Duration = Duration::from_secs(30);
-
 /// Fixed per-entry overhead charged to the byte budget alongside the wire bytes.
 const ENTRY_OVERHEAD: u32 = 256;
 

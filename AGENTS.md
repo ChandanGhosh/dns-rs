@@ -222,6 +222,8 @@ pub fn calculate_total(items: &[Item], tax_rate: f64) -> Result<f64, Calculation
 - If the project creates a Python package and Rust code is touched, rebuild the Python package (`source .venv/bin/activate && maturin develop --release --features python`)
 - If the project creates a WASM package and Rust code is touched, rebuild the WASM package (`wasm-pack build --target web --out-dir web/pkg`)
 - All public items have doc comments
+- **Panic audit:** no reachable panic paths in any code path, hot paths included. No `.unwrap()` in library code; every indexing/slicing site must be guarded (length or bounds check before use), every division by a nonzero constant or clamped value, and arithmetic on untrusted or config-derived values must saturate or be checked. Audit with a search for `unwrap`, `expect`, `panic!`, `unreachable!`, and unchecked indexing before committing, and fix every hit that network or config input can reach. `expect` is allowed only for invariants that are valid by construction (statics, builtins), with a message saying why.
+- **Dead-code audit:** no dead code anywhere, including public API surface. The compiler's `dead_code` lint only catches private items, so also scan for pub items (fns, structs, enums, consts) with zero callers/references across the workspace and remove them rather than leaving them "for later". A clean `cargo clippy -- -D warnings` build is necessary but not sufficient.
 - No commented-out code or debug statements
 - No hardcoded credentials
 - **Before committing:** Cut branch for the new set of changes. Branch name should follow the naming convention as mentioned in `.github/workflows/ci.yml`. Do not commit until branch name is explicitly approved.

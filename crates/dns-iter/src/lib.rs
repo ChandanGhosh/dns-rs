@@ -14,8 +14,6 @@ pub use iterator::{
 };
 pub use validate::{ProbedDnskeys, ResolveOptions, Resolved};
 
-use std::time::Duration;
-
 /// Errors that terminate a resolution.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -34,20 +32,4 @@ pub enum ResolveError {
     InvalidResponse(String),
     #[error("I/O error: {0}")]
     Io(String),
-}
-
-/// Resolution context
-#[derive(Clone, Debug)]
-pub struct ResolveContext {
-    pub depth: u32,
-    pub deadline: std::time::Instant,
-}
-
-impl Default for ResolveContext {
-    fn default() -> Self {
-        Self {
-            depth: 0,
-            deadline: std::time::Instant::now() + Duration::from_secs(10),
-        }
-    }
 }

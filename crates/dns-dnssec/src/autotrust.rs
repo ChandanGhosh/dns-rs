@@ -148,7 +148,7 @@ impl AutoTrustAnchor {
             }
         }
         tracker.last_success = Some(now);
-        tracker.next_probe = Some(now + tracker.probe_interval);
+        tracker.next_probe = Some(now.saturating_add(tracker.probe_interval));
         tracker
     }
 
@@ -379,7 +379,7 @@ impl AutoTrustAnchor {
     pub fn record_success(&mut self, now: u64) {
         self.last_success = Some(now);
         self.query_failed = 0;
-        self.next_probe = Some(now + self.probe_interval);
+        self.next_probe = Some(now.saturating_add(self.probe_interval));
     }
 
     /// Record a failed probe, scheduling a retry.
@@ -390,7 +390,7 @@ impl AutoTrustAnchor {
             .retry_time
             .saturating_mul(1u64 << shift)
             .min(self.probe_interval);
-        self.next_probe = Some(now + delay);
+        self.next_probe = Some(now.saturating_add(delay));
     }
 
     /// Apply a validated DNSKEY RRset to the state machine.

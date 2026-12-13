@@ -122,6 +122,12 @@ impl FakeNetwork {
                 message: "too many server addresses for 127.0.0.0/8 aliases".to_owned(),
             });
         }
+        if originals.is_empty() {
+            return Err(ReplayError::Scenario {
+                scenario: scenario.name.clone(),
+                message: "scenario has no server addresses".to_owned(),
+            });
+        }
         let locals = (1..=originals.len())
             .map(|index| IpAddr::V4(Ipv4Addr::new(127, 0, 0, index as u8)))
             .collect::<Vec<_>>();

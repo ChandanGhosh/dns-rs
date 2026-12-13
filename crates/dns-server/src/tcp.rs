@@ -323,6 +323,13 @@ impl FrameReader {
                     }
                 }
                 ReadState::Body { len, filled } => {
+                    if len > self.buf.len() {
+                        // A pool buffer smaller than the framed length can
+                        // never hold this frame; fail the read instead of
+                        // slicing out of bounds.
+                        self.reset();
+                        return Poll::Ready(ReadOutcome::Failed);
+                    }
                     if filled >= len {
                         self.reset();
                         return Poll::Ready(ReadOutcome::Frame(len));
