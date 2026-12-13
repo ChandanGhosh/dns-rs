@@ -23,7 +23,7 @@ use tracing::{debug, info, trace, warn};
 
 use crate::ResolveError;
 use crate::cookies::CookieJar;
-use crate::root_hints;
+use crate::hints;
 use crate::scrub::{self, Referral};
 use crate::validate::{ResolveOptions, Resolved, ZoneCache};
 
@@ -46,6 +46,8 @@ const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(10);
 const ROOT_PRIME_TIMEOUT: Duration = Duration::from_secs(5);
 const ROOT_PRIME_INTERVAL: Duration = Duration::from_secs(3600);
 const ROOT_PRIME_RETRY: Duration = Duration::from_secs(60);
+/// Servers whose RTT falls in the same bucket are shuffled on every query.
+const RTT_BUCKET_MS: u128 = 10;
 
 static LOCAL_DOMAINS: OnceLock<HashSet<Name>> = OnceLock::new();
 static LOCAL_FORWARD_NETS: OnceLock<Vec<IpNet>> = OnceLock::new();
@@ -1502,28 +1504,25 @@ impl IteratorResolver {
             .udp_exchange_with_retry(server, &query, context.deadline)
             .await?;
 
-        if !self.response_valid(
-            &query,
-            &sent_name,
-            qtype,
-            ResponseChecks {
-                require_case: caps,
-                require_cookie: self.config.cookies,
-            },
-            &response,
-            server,
-        ) {
-            if !caps {
+        let checks = ResponseChecks {
+            require_case: caps,
+            require_cookie: self.config.cookies,
+        };
+        if !self.response_valid(&query, &sent_name, qtype, checks, &response, server) {
+            // A response that fails identity or COOKIE validation is not a
+            // 0x20 negotiation signal; reject it immediately so a spoofed
+            // packet cannot force a lowercase retry or disable 0x20.
+            if !caps || !self.response_case_mismatch(&query, &sent_name, qtype, &response, server) {
                 return Err(ResolveError::InvalidResponse(
                     "response failed validation".to_owned(),
                 ));
             }
 
-            // The server does not echo QNAME case. Retry once in lowercase and
-            // remember that this server cannot do DNS 0x20.
+            // The server does not echo QNAME case. Retry once in lowercase;
+            // repeated mismatches retire 0x20 for this server.
             debug!(%server, "0x20 case mismatch; retrying without case randomisation");
             if let Some(infra) = &self.infra {
-                infra.mark_caps_unsupported(&server);
+                infra.record_caps_mismatch(&server);
             }
             let plain = name.clone();
             let mut query = self.build_query(
@@ -1678,16 +1677,33 @@ impl IteratorResolver {
         response: &Message,
         server: SocketAddr,
     ) -> bool {
+        if !self.response_identity_valid(query, response, server, checks.require_cookie) {
+            return false;
+        }
+        if !scrub::question_matches(sent_name, qtype, response, checks.require_case) {
+            return false;
+        }
+        true
+    }
+
+    /// Validate the parts of a response that do not depend on QNAME case.
+    ///
+    /// Kept separate so a case-only mismatch can be distinguished from a
+    /// spoofed packet before 0x20 is downgraded for the server.
+    fn response_identity_valid(
+        &self,
+        query: &Message,
+        response: &Message,
+        server: SocketAddr,
+        require_cookie: bool,
+    ) -> bool {
         if response.metadata.id != query.metadata.id
             || response.metadata.message_type != MessageType::Response
             || response.metadata.op_code != OpCode::Query
         {
             return false;
         }
-        if !scrub::question_matches(sent_name, qtype, response, checks.require_case) {
-            return false;
-        }
-        if checks.require_cookie
+        if require_cookie
             && self.config.cookies
             && !self
                 .cookies
@@ -1697,6 +1713,21 @@ impl IteratorResolver {
             return false;
         }
         true
+    }
+
+    /// Whether the response is a legitimate answer to our query that differs
+    /// only in QNAME case.
+    fn response_case_mismatch(
+        &self,
+        query: &Message,
+        sent_name: &Name,
+        qtype: RecordType,
+        response: &Message,
+        server: SocketAddr,
+    ) -> bool {
+        self.response_identity_valid(query, response, server, self.config.cookies)
+            && !scrub::question_matches(sent_name, qtype, response, true)
+            && scrub::question_matches(sent_name, qtype, response, false)
     }
 
     fn build_query(
@@ -1797,7 +1828,7 @@ impl IteratorResolver {
         self.config
             .bootstrap_servers
             .clone()
-            .unwrap_or_else(root_hints)
+            .unwrap_or_else(hints::root_hints)
     }
 
     /// Refresh the root delegation if the last success is stale.
@@ -1858,7 +1889,7 @@ impl IteratorResolver {
             .config
             .bootstrap_servers
             .clone()
-            .unwrap_or_else(root_hints);
+            .unwrap_or_else(hints::root_hints);
         let name = Name::root();
         let deadline = Instant::now() + ROOT_PRIME_TIMEOUT;
         let mut last_error = None;
@@ -1872,7 +1903,7 @@ impl IteratorResolver {
                 break;
             }
             let query =
-                self.build_query_with_cookies(&name, RecordType::NS, server, false, false, false);
+                self.build_query_with_cookies(&name, RecordType::NS, server, false, false, true);
             let response = match self.udp_exchange(server, &query, deadline).await {
                 Ok(response) => response,
                 Err(error) => {
@@ -1880,27 +1911,64 @@ impl IteratorResolver {
                     continue;
                 }
             };
-            if !self.response_valid(
+            // A truncated priming reply must be retried over TCP; accepting
+            // the partial UDP answer would silently drop NS targets or glue.
+            let response = if response.metadata.truncation {
+                let wire = match dns_proto::encode(&query) {
+                    Ok(wire) => wire,
+                    Err(error) => {
+                        last_error = Some(ResolveError::InvalidResponse(error.to_string()));
+                        continue;
+                    }
+                };
+                let wire = match self
+                    .tcp
+                    .send_recv(server, &wire, remaining(deadline, TCP_TIMEOUT))
+                    .await
+                {
+                    Ok(wire) => wire,
+                    Err(error) => {
+                        last_error = Some(ResolveError::Io(error.to_string()));
+                        continue;
+                    }
+                };
+                match dns_proto::decode(&wire) {
+                    Ok(response) => response,
+                    Err(error) => {
+                        last_error = Some(ResolveError::InvalidResponse(error.to_string()));
+                        continue;
+                    }
+                }
+            } else {
+                response
+            };
+            let valid = self.response_valid(
                 &query,
                 &name,
                 RecordType::NS,
                 ResponseChecks {
                     require_case: false,
-                    require_cookie: false,
+                    require_cookie: true,
                 },
                 &response,
                 server,
-            ) {
+            );
+            if !valid || !response.metadata.authoritative {
                 last_error = Some(ResolveError::InvalidResponse(
                     "root priming response failed validation".to_owned(),
                 ));
                 continue;
             }
 
-            let servers = self.root_addresses(&response);
+            // With the built-in hints, accept only addresses that are already
+            // part of the trusted root set. A spoofed priming answer can then
+            // reorder liveness but cannot replace the roots with an arbitrary
+            // list for the next hour. A configured bootstrap list is trusted
+            // as-is because it is an explicit operator choice.
+            let servers = self.trusted_root_addresses(self.root_addresses(&response));
             if servers.is_empty() {
                 last_error = Some(ResolveError::InvalidResponse(
-                    "root priming response had no NS addresses".to_owned(),
+                    "root priming response had no trusted NS addresses".to_owned(),
                 ));
                 continue;
             }
@@ -1956,19 +2024,49 @@ impl IteratorResolver {
         servers
     }
 
+    /// Restrict learned root addresses to the built-in hint set.
+    ///
+    /// The address list is replaced for an hour, so without this check a single
+    /// spoofed priming reply could redirect every subsequent resolution through
+    /// an attacker-controlled "root". Bootstrap servers configured by the
+    /// operator bypass the check because they are explicitly trusted.
+    fn trusted_root_addresses(&self, learned: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        if self.config.bootstrap_servers.is_some() {
+            return learned;
+        }
+        let hint_ips: HashSet<IpAddr> = hints::root_hints()
+            .into_iter()
+            .map(|hint| hint.ip())
+            .collect();
+        learned
+            .into_iter()
+            .filter(|server| hint_ips.contains(&server.ip()))
+            .collect()
+    }
+
     fn ordered_servers(&self, servers: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        use rand::seq::SliceRandom;
+
         let mut servers: Vec<SocketAddr> = servers
             .into_iter()
             .filter(|server| self.address_allowed(server))
             .collect();
+        // Dedup in place: a server list is at most a handful of addresses, so
+        // sort-and-dedup beats building a set and allocating for it.
+        servers.sort_unstable();
         servers.dedup();
+        // Shuffle first so an attacker cannot predict which address will be
+        // tried next. The stable sort below preserves this order within an RTT
+        // bucket, leaving only servers with meaningfully different latency
+        // preferred over each other.
+        servers.shuffle(&mut rand::rng());
         if let Some(infra) = &self.infra {
             servers.sort_by_key(|server| {
                 let entry = infra.get(server);
                 (
                     entry.as_ref().is_some_and(|entry| entry.lame),
                     infra.is_backed_off(server),
-                    entry.map_or(Duration::from_millis(100), |entry| entry.rtt),
+                    entry.map_or(100, |entry| entry.rtt.as_millis() / RTT_BUCKET_MS),
                 )
             });
         }
@@ -3719,6 +3817,7 @@ mod tests {
         let seed: SocketAddr = "192.0.2.53:53".parse().expect("seed");
         let script = empty_script();
         let mut priming = response(ResponseCode::NoError);
+        priming.metadata.authoritative = true;
         priming.add_authority(ns(".", "a.root-servers.net."));
         priming.add_additional(a("a.root-servers.net.", [192, 0, 2, 4]));
         queue(&script, seed, ".", RecordType::NS, priming);
@@ -3769,6 +3868,7 @@ mod tests {
         let seed: SocketAddr = "192.0.2.53:53".parse().expect("seed");
         let script = empty_script();
         let mut priming = response(ResponseCode::NoError);
+        priming.metadata.authoritative = true;
         priming.add_authority(ns(".", "a.root-servers.net."));
         queue(&script, seed, ".", RecordType::NS, priming);
 
@@ -3782,6 +3882,43 @@ mod tests {
         assert!(matches!(error, ResolveError::InvalidResponse(_)), "{error}");
 
         assert!(resolver.prime_state.read().last_success.is_none());
+    }
+
+    #[tokio::test]
+    async fn priming_requires_an_authoritative_reply() {
+        let seed: SocketAddr = "192.0.2.53:53".parse().expect("seed");
+        let script = empty_script();
+        let mut priming = response(ResponseCode::NoError);
+        priming.add_authority(ns(".", "a.root-servers.net."));
+        priming.add_additional(a("a.root-servers.net.", [192, 0, 2, 4]));
+        queue(&script, seed, ".", RecordType::NS, priming);
+
+        let config = IteratorConfig {
+            root_servers: None,
+            bootstrap_servers: Some(vec![seed]),
+            ..plain_config(seed)
+        };
+        let resolver = scripted_resolver(config, script);
+        let error = resolver.prime().await.expect_err("AA must be required");
+        assert!(matches!(error, ResolveError::InvalidResponse(_)), "{error}");
+        assert!(resolver.prime_state.read().last_success.is_none());
+    }
+
+    #[test]
+    fn priming_keeps_root_addresses_inside_the_hint_set() {
+        let hint: SocketAddr = "198.41.0.4:53".parse().expect("root hint");
+        let attacker: SocketAddr = "203.0.113.9:53".parse().expect("attacker");
+        let config = IteratorConfig {
+            root_servers: None,
+            bootstrap_servers: None,
+            ..plain_config(hint)
+        };
+        let resolver = IteratorResolver::with_config(config, None).expect("resolver");
+
+        assert_eq!(
+            resolver.trusted_root_addresses(vec![hint, attacker]),
+            vec![hint]
+        );
     }
 
     #[tokio::test]
@@ -3958,8 +4095,19 @@ mod tests {
         ));
     }
 
+    /// Return `name` with the case of every letter flipped.
+    fn toggled_case(name: &Name) -> Name {
+        let text = name.to_string();
+        let toggled = if text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            text.to_ascii_lowercase()
+        } else {
+            text.to_ascii_uppercase()
+        };
+        Name::from_ascii(toggled).expect("toggled name")
+    }
+
     #[tokio::test]
-    async fn exchange_retries_caps_mismatch_and_records_successful_rtt() {
+    async fn exchange_retries_caps_mismatch_and_retires_0x20_only_after_repeats() {
         let server: SocketAddr = "192.0.2.53:53".parse().expect("server");
         let name = n("www.example.com.");
         let ancestors = std::collections::HashSet::new();
@@ -3972,36 +4120,48 @@ mod tests {
         let calls = Arc::new(Mutex::new(0usize));
         let mut resolver = IteratorResolver::with_config(config, None).expect("resolver");
         resolver.infra = Some(Arc::new(InfraCache::new(16)));
-        let retry_name = name.clone();
-        let retry_calls = Arc::clone(&calls);
+        let hook_calls = Arc::clone(&calls);
         resolver.test_udp = Some(Arc::new(move |_server, query| {
             let question = query.queries.first()?.clone();
             let mut reply = response(ResponseCode::NoError);
             reply.metadata.id = query.metadata.id;
-            let mut calls = retry_calls.lock().expect("call count");
+            let mut calls = hook_calls.lock().expect("call count");
             *calls += 1;
-            match *calls {
-                1 => reply
+            // Every first call of an exchange answers with different case;
+            // the lowercase retry gets an exact echo.
+            if *calls % 2 == 1 {
+                reply
                     .queries
-                    .push(Query::query(retry_name.clone(), RecordType::A)),
-                _ => reply.queries.push(question),
+                    .push(Query::query(toggled_case(&question.name), RecordType::A));
+            } else {
+                reply.queries.push(question);
             }
             reply.answers.push(a("www.example.com.", [192, 0, 2, 1]));
             Some(Ok(reply))
         }));
-        let answer = resolver
+
+        for expected in [true, true, false] {
+            let answer = resolver
+                .exchange(server, &name, RecordType::A, &context(&ancestors, 0))
+                .await
+                .expect("case retry succeeds");
+            assert_eq!(answer.answers.len(), 1);
+            assert_eq!(
+                resolver
+                    .infra
+                    .as_ref()
+                    .expect("infra")
+                    .caps_supported(&server),
+                expected,
+                "0x20 must survive one or two mismatches but not three"
+            );
+        }
+        // 0x20 is retired: the next exchange sends one lowercase query.
+        resolver
             .exchange(server, &name, RecordType::A, &context(&ancestors, 0))
             .await
-            .expect("case retry succeeds");
-        assert_eq!(answer.answers.len(), 1);
-        assert_eq!(*calls.lock().expect("call count"), 2);
-        assert!(
-            !resolver
-                .infra
-                .as_ref()
-                .expect("infra")
-                .caps_supported(&server)
-        );
+            .expect("lowercase exchange succeeds");
+        assert_eq!(*calls.lock().expect("call count"), 7);
 
         let mut always_mismatched = IteratorResolver::with_config(
             IteratorConfig {
@@ -4013,11 +4173,10 @@ mod tests {
         )
         .expect("resolver");
         always_mismatched.infra = Some(Arc::new(InfraCache::new(16)));
-        let retry_name = name.clone();
         let retry_calls = Arc::new(Mutex::new(0usize));
         let second_calls = Arc::clone(&retry_calls);
         always_mismatched.test_udp = Some(Arc::new(move |_server, query| {
-            let _ = query.queries.first()?;
+            let question = query.queries.first()?.clone();
             let mut reply = response(ResponseCode::NoError);
             reply.metadata.id = query.metadata.id;
             let mut calls = second_calls.lock().expect("call count");
@@ -4025,10 +4184,10 @@ mod tests {
             match *calls {
                 1 => reply
                     .queries
-                    .push(Query::query(retry_name.clone(), RecordType::A)),
+                    .push(Query::query(toggled_case(&question.name), RecordType::A)),
                 _ => reply
                     .queries
-                    .push(Query::query(retry_name.clone(), RecordType::AAAA)),
+                    .push(Query::query(question.name, RecordType::AAAA)),
             }
             Some(Ok(reply))
         }));

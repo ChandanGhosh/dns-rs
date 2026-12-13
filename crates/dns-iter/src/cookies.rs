@@ -81,13 +81,20 @@ impl CookieJar {
     ///
     /// Returns `false` when the response contains a cookie whose client part
     /// does not match ours, which means the packet did not answer our query.
+    /// It also returns `false` when this server has already issued a server
+    /// cookie but the response carries no COOKIE option: RFC 7873 section 5.3
+    /// says a server that supports cookies must include one in every response.
     #[must_use]
     pub fn validate_response(&self, server: SocketAddr, edns: Option<&Edns>) -> bool {
+        let mut cookies = self.server_cookies.lock().ok();
+        let expects_cookie = cookies
+            .as_ref()
+            .is_some_and(|jar| jar.contains_key(&server));
         let Some(edns) = edns else {
-            return true;
+            return !expects_cookie;
         };
         let Some(EdnsOption::Unknown(_, data)) = edns.option(EDNS_COOKIE) else {
-            return true;
+            return !expects_cookie;
         };
         if data.len() < 8 || data.len() > 40 {
             return false;
@@ -96,7 +103,7 @@ impl CookieJar {
             return false;
         }
         if data.len() > 8
-            && let Ok(mut cookies) = self.server_cookies.lock()
+            && let Some(cookies) = cookies.as_mut()
         {
             if cookies.len() >= MAX_SERVER_COOKIES
                 && !cookies.contains_key(&server)
@@ -238,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn responses_without_a_cookie_option_are_accepted() {
+    fn responses_without_a_cookie_option_are_accepted_until_one_is_issued() {
         let jar = CookieJar::new(b"test-secret");
         assert!(jar.validate_response(server(), None));
 
@@ -246,6 +253,18 @@ mod tests {
         edns.options_mut()
             .insert(EdnsOption::Unknown(11, vec![1u8; 16]));
         assert!(jar.validate_response(server(), Some(&edns)));
+
+        let mut data = jar.client_cookie(server()).to_vec();
+        data.extend_from_slice(&[7u8; 8]);
+        let mut cookie = Edns::new();
+        cookie.options_mut().insert(EdnsOption::Unknown(10, data));
+        assert!(jar.validate_response(server(), Some(&cookie)));
+
+        // Once the server has issued a cookie, a reply without one cannot be
+        // trusted even if its transaction ID was guessed correctly.
+        assert!(!jar.validate_response(server(), None));
+        assert!(!jar.validate_response(server(), Some(&Edns::new())));
+        assert!(!jar.validate_response(server(), Some(&edns)));
     }
 
     #[test]

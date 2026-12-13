@@ -17,6 +17,10 @@ pub struct InfraEntry {
     pub retry_at: Option<Instant>,
     /// Whether the server preserves QNAME case (DNS 0x20).
     pub caps_ok: bool,
+    /// Recent responses that failed the QNAME-case comparison.
+    pub caps_failures: u32,
+    /// When the most recent case mismatch was observed.
+    pub caps_failed_at: Option<Instant>,
     pub last_update: Instant,
 }
 
@@ -29,6 +33,8 @@ impl Default for InfraEntry {
             lame: false,
             retry_at: None,
             caps_ok: true,
+            caps_failures: 0,
+            caps_failed_at: None,
             last_update: Instant::now(),
         }
     }
@@ -57,6 +63,11 @@ pub struct InfraSnapshot {
 /// doubles the delay, capped at [`BACKOFF_MAX`].
 const BACKOFF_BASE: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Case mismatches inside this window accumulate toward disabling 0x20.
+const CAPS_FAILURE_WINDOW: Duration = Duration::from_secs(300);
+/// Repeated case mismatches needed before 0x20 is retired for a server.
+/// One spoofed packet must not be enough.
+const CAPS_FAILURE_THRESHOLD: u32 = 3;
 
 fn backoff_delay(attempts: u32) -> Duration {
     let shift = attempts.saturating_sub(1).min(7);
@@ -240,12 +251,35 @@ impl InfraCache {
         entry.caps_ok = false;
         self.store(addr, entry);
     }
+
+    /// Record one QNAME-case mismatch.
+    ///
+    /// Mismatches decay after `CAPS_FAILURE_WINDOW` without another one, and
+    /// 0x20 is retired only after `CAPS_FAILURE_THRESHOLD` mismatches in that
+    /// window. A single spoofed packet therefore cannot permanently downgrade
+    /// a server to lowercase queries.
+    pub fn record_caps_mismatch(&self, addr: &SocketAddr) {
+        let now = Instant::now();
+        let mut entry = self.entry(addr);
+        if entry
+            .caps_failed_at
+            .is_none_or(|at| now.duration_since(at) > CAPS_FAILURE_WINDOW)
+        {
+            entry.caps_failures = 0;
+        }
+        entry.caps_failures = entry.caps_failures.saturating_add(1);
+        entry.caps_failed_at = Some(now);
+        if entry.caps_failures >= CAPS_FAILURE_THRESHOLD {
+            entry.caps_ok = false;
+        }
+        self.store(addr, entry);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::InfraCache;
 
@@ -280,6 +314,36 @@ mod tests {
         assert!(cache.caps_supported(&address()));
         cache.mark_caps_unsupported(&address());
         assert!(!cache.caps_supported(&address()));
+    }
+
+    #[test]
+    fn repeated_caps_mismatches_retire_0x20() {
+        let cache = InfraCache::new(16);
+        assert!(cache.caps_supported(&address()));
+        cache.record_caps_mismatch(&address());
+        assert!(
+            cache.caps_supported(&address()),
+            "one mismatch is not enough"
+        );
+        cache.record_caps_mismatch(&address());
+        assert!(
+            cache.caps_supported(&address()),
+            "two mismatches are not enough"
+        );
+        cache.record_caps_mismatch(&address());
+        assert!(!cache.caps_supported(&address()));
+    }
+
+    #[test]
+    fn caps_mismatches_decay_after_the_window() {
+        let cache = InfraCache::new(16);
+        let mut entry = cache.entry(&address());
+        entry.caps_failures = 2;
+        entry.caps_failed_at = Some(Instant::now() - super::CAPS_FAILURE_WINDOW);
+        cache.store(&address(), entry);
+
+        cache.record_caps_mismatch(&address());
+        assert_eq!(cache.get(&address()).expect("entry").caps_failures, 1);
     }
 
     #[test]

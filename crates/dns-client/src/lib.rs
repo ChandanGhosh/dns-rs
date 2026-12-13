@@ -54,6 +54,8 @@ pub enum ClientError {
     Io(#[from] std::io::Error),
     #[error("timeout")]
     Timeout,
+    #[error("unexpected reply")]
+    UnexpectedReply,
     #[error("truncated")]
     Truncated,
     #[error("TLS error: {0}")]
