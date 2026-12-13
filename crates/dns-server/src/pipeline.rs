@@ -1041,6 +1041,15 @@ impl QueryPipeline {
         let started = Instant::now();
         self.counters.query(transport);
         let decode_timer = PhaseTimer::start(Phase::Decode);
+        // The ACL decision needs only the client address, so take it before
+        // decoding: denied clients cost no decode work and elicit no reply
+        // of any kind, not even NOTIMP for a non-Query opcode.
+        let acl_decision = acl::check(&self.config, &client);
+        if acl_decision == Decision::Deny {
+            decode_timer.end();
+            return Prepared::Answer(None);
+        }
+
         let mut request = match dns_proto::decode(bytes) {
             Ok(message) => message,
             Err(error) => {
@@ -1053,11 +1062,35 @@ impl QueryPipeline {
             return Prepared::Answer(None);
         }
 
+        // Rate-limit every UDP reply this client can elicit, including
+        // NOTIMP, BADVERS, and REFUSED below, so error paths cannot be used
+        // to bypass the limiter. Connection-oriented transports are exempt:
+        // a truncated "slip" reply is meaningless there (the client simply
+        // retries on the same connection) and a silent drop would hang it.
+        if transport == Transport::Udp {
+            match self.rate_limiter.check(client.ip()) {
+                RateDecision::Allow => {}
+                RateDecision::Drop => {
+                    debug!(%client, "rate limited; dropping query");
+                    return Prepared::Answer(None);
+                }
+                RateDecision::Slip => {
+                    debug!(
+                        %client,
+                        limited = self.rate_limiter.limited_count(),
+                        "rate limited; slipping truncated response"
+                    );
+                    return Prepared::Answer(self.truncated_reply(&request, client, transport));
+                }
+            }
+        }
+
         if request.metadata.op_code != OpCode::Query {
             return Prepared::Answer(self.error(&request, ResponseCode::NotImp, client, transport));
         }
 
-        let non_local = match acl::check(&self.config, &client) {
+        let non_local = match acl_decision {
+            // Handled before decoding above; kept for exhaustiveness.
             Decision::Deny => return Prepared::Answer(None),
             Decision::Refuse => {
                 return Prepared::Answer(self.error(
@@ -1107,23 +1140,6 @@ impl QueryPipeline {
                 client,
                 transport,
             ));
-        }
-
-        match self.rate_limiter.check(client.ip()) {
-            RateDecision::Allow => {}
-            RateDecision::Drop => {
-                debug!(%client, qname = %query.name, "rate limited; dropping query");
-                return Prepared::Answer(None);
-            }
-            RateDecision::Slip => {
-                debug!(
-                    %client,
-                    qname = %query.name,
-                    limited = self.rate_limiter.limited_count(),
-                    "rate limited; slipping truncated response"
-                );
-                return Prepared::Answer(self.truncated_reply(&request, client, transport));
-            }
         }
 
         let permit = match self.concurrency.try_acquire(client.ip()) {
@@ -2348,7 +2364,8 @@ mod tests {
 
     use dns_cache::CacheHitMeta;
     use dns_config::{
-        AuthZoneConfig, Config, ForwardTarget, ForwardZoneConfig, ServerConfig, StubZoneConfig,
+        AccessControl, AuthZoneConfig, Config, ForwardTarget, ForwardZoneConfig, ServerConfig,
+        StubZoneConfig,
     };
     use dns_control::UpstreamStats;
     use dns_dnssec::{BogusReason, Security};
@@ -3610,6 +3627,105 @@ mod tests {
         assert!(message.metadata.truncation);
         assert!(pipeline.stats().queries.truncated >= 1);
         assert!(pipeline.rate_limiter.limited_count() >= 2);
+    }
+
+    fn notify_bytes() -> Vec<u8> {
+        let mut notify = Message::new(0x4242, MessageType::Query, OpCode::Notify);
+        notify.add_query(Query::query(
+            Name::from_ascii("example.com.").expect("name"),
+            RecordType::A,
+        ));
+        notify.to_vec().expect("encode notify")
+    }
+
+    #[tokio::test]
+    async fn denied_client_gets_no_reply_even_for_a_non_query_opcode() {
+        let config = Config {
+            server: ServerConfig {
+                access_control: vec!["127.0.0.1/32 deny".parse::<AccessControl>().expect("acl")],
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let pipeline = pipeline_with(config);
+
+        assert!(
+            pipeline
+                .handle(&notify_bytes(), client(), Transport::Udp)
+                .await
+                .is_none(),
+            "a denied client must not elicit even a NOTIMP reply"
+        );
+        assert!(
+            pipeline
+                .handle(
+                    &query_bytes("example.com.", RecordType::A),
+                    client(),
+                    Transport::Udp
+                )
+                .await
+                .is_none(),
+            "a denied client must not elicit a normal reply either"
+        );
+
+        // The same datagram from an allowed client still gets NOTIMP.
+        let allowed_pipeline = QueryPipeline::new(Arc::new(Config::default()));
+        let reply = allowed_pipeline
+            .handle(&notify_bytes(), client(), Transport::Udp)
+            .await
+            .expect("allowed client gets NOTIMP");
+        assert_eq!(
+            Message::from_vec(&reply)
+                .expect("decode")
+                .metadata
+                .response_code,
+            ResponseCode::NotImp
+        );
+    }
+
+    #[tokio::test]
+    async fn error_replies_count_against_the_udp_rate_limiter_only() {
+        let make_config = || Config {
+            server: ServerConfig {
+                ratelimit: 1,
+                ratelimit_slip: 0,
+                ..ServerConfig::default()
+            },
+            ..Config::default()
+        };
+        let pipeline = pipeline_with(make_config());
+
+        // First NOTIMP consumes the single token; the next is dropped, not
+        // answered, because error replies are metered too.
+        assert!(
+            pipeline
+                .handle(&notify_bytes(), client(), Transport::Udp)
+                .await
+                .is_some(),
+            "first error reply is allowed"
+        );
+        assert!(
+            pipeline
+                .handle(&notify_bytes(), client(), Transport::Udp)
+                .await
+                .is_none(),
+            "second error reply is rate limited"
+        );
+        assert_eq!(pipeline.rate_limiter.limited_count(), 1);
+
+        // Connection-oriented transports are exempt: a slip or silent drop
+        // there is meaningless, and the connection permit already bounds them.
+        let tcp_pipeline = pipeline_with(make_config());
+        for _ in 0..4 {
+            assert!(
+                tcp_pipeline
+                    .handle(&notify_bytes(), client(), Transport::Tcp)
+                    .await
+                    .is_some(),
+                "TCP replies are not rate limited"
+            );
+        }
+        assert_eq!(tcp_pipeline.rate_limiter.limited_count(), 0);
     }
 
     #[test]

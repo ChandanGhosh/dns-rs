@@ -107,15 +107,24 @@ fn snapshot(stats: PipelineStats) -> StatsSnapshot {
 /// startup without leaving a partially active control channel. The bound paths
 /// are returned so the caller can hand them to the target user before dropping
 /// privileges.
+///
+/// `owner_uid` is the account the daemon will drop to, when it drops at all.
+/// Peers are authorized against it from the start, because the socket is
+/// bound with the starting (possibly root) UID but used after the drop.
 pub(crate) fn start(
     config: &RemoteControlConfig,
     pipeline: PipelineHandle,
     reloader: Option<Reloader>,
     shutdown: &CancellationToken,
+    owner_uid: Option<u32>,
 ) -> Result<Vec<PathBuf>, ControlError> {
     let mut servers = Vec::with_capacity(config.interfaces.len());
     for path in &config.interfaces {
-        servers.push((path.clone(), Server::bind(path)?));
+        let server = match owner_uid {
+            Some(owner) => Server::bind_with_owner(path, owner),
+            None => Server::bind(path),
+        }?;
+        servers.push((path.clone(), server));
     }
     let paths = servers
         .iter()
@@ -423,7 +432,7 @@ mod tests {
         };
         let shutdown = CancellationToken::new();
 
-        let paths = start(&config, pipeline(), None, &shutdown).expect("start");
+        let paths = start(&config, pipeline(), None, &shutdown, None).expect("start");
 
         assert_eq!(paths, config.interfaces);
         assert!(first.exists() && second.exists());
@@ -454,8 +463,8 @@ mod tests {
             ..RemoteControlConfig::default()
         };
 
-        let error =
-            start(&config, pipeline(), None, &CancellationToken::new()).expect_err("relative path");
+        let error = start(&config, pipeline(), None, &CancellationToken::new(), None)
+            .expect_err("relative path");
 
         assert!(matches!(error, ControlError::RelativePath(_)), "{error:?}");
         assert!(
@@ -470,8 +479,8 @@ mod tests {
             interfaces: vec![parent_file.join("dns-rs.sock")],
             ..RemoteControlConfig::default()
         };
-        let error =
-            start(&config, pipeline(), None, &CancellationToken::new()).expect_err("bad parent");
+        let error = start(&config, pipeline(), None, &CancellationToken::new(), None)
+            .expect_err("bad parent");
         assert!(matches!(error, ControlError::NotDirectory(_)), "{error:?}");
     }
 }

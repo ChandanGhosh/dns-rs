@@ -94,8 +94,23 @@ impl Server {
     /// live socket, a regular file, a symlink, or a socket owned by another
     /// user is never replaced.
     pub fn bind(path: impl AsRef<Path>) -> Result<Self, ControlError> {
+        Self::bind_with_owner(path, effective_uid())
+    }
+
+    /// Bind a control socket at `path`, authorizing peers whose effective
+    /// UID is `owner`.
+    ///
+    /// A daemon that starts privileged and later drops to an unprivileged
+    /// account passes that account's UID here: the socket is necessarily
+    /// created with the starting UID, but peer authorization must follow the
+    /// dropped identity, which is also who the socket file is handed to.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError`] under the same conditions as [`Self::bind`].
+    pub fn bind_with_owner(path: impl AsRef<Path>, owner: u32) -> Result<Self, ControlError> {
         let path = path.as_ref().to_path_buf();
-        validate_path(&path)?;
+        validate_path(&path, owner)?;
 
         let listener = UnixListener::bind(&path).map_err(|source| ControlError::PathIo {
             path: path.clone(),
@@ -116,7 +131,7 @@ impl Server {
 
         Ok(Self {
             listener,
-            owner: effective_uid(),
+            owner,
             guard: SocketGuard {
                 path,
                 dev: metadata.dev(),
@@ -213,7 +228,7 @@ impl Drop for SocketGuard {
     }
 }
 
-fn validate_path(path: &Path) -> Result<(), ControlError> {
+fn validate_path(path: &Path, owner: u32) -> Result<(), ControlError> {
     if !path.is_absolute() {
         return Err(ControlError::RelativePath(path.to_path_buf()));
     }
@@ -247,7 +262,13 @@ fn validate_path(path: &Path) -> Result<(), ControlError> {
                     reason: "the path exists and is not a socket",
                 });
             }
-            if metadata.uid() != uid {
+            // A stale socket is only reclaimable by its expected owner or by
+            // the current effective user. Root may reclaim any stale socket
+            // (the connect test below still refuses to replace a live one),
+            // which covers a root-started daemon whose previous instance
+            // crashed after dropping privileges and left a socket owned by
+            // the target account.
+            if metadata.uid() != owner && metadata.uid() != uid && uid != 0 {
                 return Err(ControlError::UnsafePath {
                     path: path.to_path_buf(),
                     reason: "the existing socket is owned by another user",
@@ -502,8 +523,7 @@ mod tests {
     ) {
         let shutdown = CancellationToken::new();
         let service = TestService::new(shutdown.clone());
-        let mut server = Server::bind(path).expect("bind control socket");
-        server.owner = owner;
+        let server = Server::bind_with_owner(path, owner).expect("bind control socket");
         let handle = tokio::spawn(server.run(service.clone(), shutdown.clone()));
         (service, shutdown, handle)
     }

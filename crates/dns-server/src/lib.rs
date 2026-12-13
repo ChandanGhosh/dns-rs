@@ -390,6 +390,9 @@ async fn serve_inner(
             pipeline.clone(),
             reloader.clone(),
             &shutdown,
+            // Authorize the post-drop account, not the starting root user:
+            // the socket file is handed to that account before the switch.
+            target_user.as_ref().map(|target| target.uid()),
         )?
     } else {
         Vec::new()

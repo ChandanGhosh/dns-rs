@@ -12,6 +12,30 @@ use tracing::{debug, warn};
 use crate::pipeline::{PipelineHandle, Transport};
 use dns_proto::buffer_pool::BufferPool;
 
+/// First pause after a failed `accept`, doubling up to the cap below. Without
+/// it, a persistent error such as EMFILE spins the listener loop at full CPU.
+pub(crate) const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(10);
+
+/// Longest pause between `accept` retries after repeated failures.
+pub(crate) const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// Pause before retrying a failed `accept`, growing `backoff` toward the cap.
+///
+/// Returns `false` when `shutdown` fires during the pause, so the caller
+/// should break its loop instead of accepting again.
+pub(crate) async fn sleep_accept_backoff(
+    shutdown: &CancellationToken,
+    backoff: &mut Duration,
+) -> bool {
+    tokio::select! {
+        _ = shutdown.cancelled() => false,
+        _ = tokio::time::sleep(*backoff) => {
+            *backoff = (*backoff * 2).min(ACCEPT_BACKOFF_MAX);
+            true
+        }
+    }
+}
+
 /// Non-consuming readability probe used to notice a client disconnect while a
 /// query is still resolving.
 ///
@@ -50,12 +74,14 @@ pub async fn run(
     connections: Arc<Semaphore>,
 ) -> std::io::Result<()> {
     let pool = BufferPool::default();
+    let mut backoff = ACCEPT_BACKOFF_MIN;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             result = listener.accept() => {
                 match result {
                     Ok((stream, client)) => {
+                        backoff = ACCEPT_BACKOFF_MIN;
                         if let Err(err) = stream.set_nodelay(true) {
                             warn!(%err, "failed to set TCP_NODELAY");
                         }
@@ -80,6 +106,9 @@ pub async fn run(
                     }
                     Err(err) => {
                         debug!(%err, "TCP accept error");
+                        if !sleep_accept_backoff(&shutdown, &mut backoff).await {
+                            break;
+                        }
                     }
                 }
             }
@@ -293,11 +322,35 @@ mod tests {
     use tokio::time::{sleep, timeout};
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-    use super::{MAX_TCP_MESSAGE, Probe, serve_connection_with_timeouts, write_framed};
+    use tokio_util::sync::CancellationToken;
+
+    use super::{
+        ACCEPT_BACKOFF_MAX, ACCEPT_BACKOFF_MIN, MAX_TCP_MESSAGE, Probe,
+        serve_connection_with_timeouts, sleep_accept_backoff, write_framed,
+    };
     use crate::pipeline::{PipelineHandle, Transport};
 
     fn client() -> SocketAddr {
         "127.0.0.1:53000".parse().expect("client address")
+    }
+
+    #[tokio::test]
+    async fn accept_backoff_grows_to_the_cap_and_honours_shutdown() {
+        let shutdown = CancellationToken::new();
+        let mut backoff = ACCEPT_BACKOFF_MIN;
+
+        assert!(sleep_accept_backoff(&shutdown, &mut backoff).await);
+        assert_eq!(backoff, ACCEPT_BACKOFF_MIN * 2, "backoff doubles");
+
+        backoff = ACCEPT_BACKOFF_MAX;
+        assert!(sleep_accept_backoff(&shutdown, &mut backoff).await);
+        assert_eq!(backoff, ACCEPT_BACKOFF_MAX, "backoff is capped");
+
+        shutdown.cancel();
+        assert!(
+            !sleep_accept_backoff(&shutdown, &mut backoff).await,
+            "shutdown interrupts the pause"
+        );
     }
 
     fn pipeline(local_data: &[String]) -> PipelineHandle {

@@ -42,12 +42,14 @@ async fn run_with_handshake_timeout(
     handshake_timeout: Duration,
 ) -> std::io::Result<()> {
     let pool = BufferPool::default();
+    let mut backoff = tcp::ACCEPT_BACKOFF_MIN;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             result = listener.accept() => {
                 match result {
                     Ok((stream, client)) => {
+                        backoff = tcp::ACCEPT_BACKOFF_MIN;
                         if let Err(err) = stream.set_nodelay(true) {
                             warn!(%err, "failed to set TCP_NODELAY");
                         }
@@ -87,6 +89,9 @@ async fn run_with_handshake_timeout(
                     }
                     Err(error) => {
                         debug!(%error, "DoT accept error");
+                        if !tcp::sleep_accept_backoff(&shutdown, &mut backoff).await {
+                            break;
+                        }
                     }
                 }
             }

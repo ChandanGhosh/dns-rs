@@ -2237,16 +2237,25 @@ impl IteratorResolver {
 
         if !referral.nameserver_records.is_empty() {
             let ttl = min_ttl(&referral.nameserver_records);
-            cache.insert(
+            cache.insert_with_credibility(
                 referral.zone.clone(),
                 RecordType::NS,
                 referral.nameserver_records.clone(),
                 Duration::from_secs(u64::from(ttl)),
+                dns_cache::Credibility::Delegation,
             );
         }
 
         for (name, qtype, records, ttl) in group_rrsets(&referral.glue) {
-            cache.insert(name, qtype, records, Duration::from_secs(u64::from(ttl)));
+            cache.insert_with_credibility(
+                name,
+                qtype,
+                records,
+                Duration::from_secs(u64::from(ttl)),
+                // Glue rides along in a referral's additional section; it must
+                // never overwrite addresses learned authoritatively.
+                dns_cache::Credibility::Additional,
+            );
         }
     }
 

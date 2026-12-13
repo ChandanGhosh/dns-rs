@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::pipeline::{PipelineHandle, Transport};
+use crate::tcp;
 
 const DNS_MESSAGE: &str = "application/dns-message";
 const MAX_REQUEST: usize = 65_535;
@@ -35,12 +36,14 @@ pub async fn run(
     shutdown: CancellationToken,
     connections: Arc<Semaphore>,
 ) -> std::io::Result<()> {
+    let mut backoff = tcp::ACCEPT_BACKOFF_MIN;
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             result = listener.accept() => {
                 match result {
                     Ok((stream, client)) => {
+                        backoff = tcp::ACCEPT_BACKOFF_MIN;
                         if let Err(err) = stream.set_nodelay(true) {
                             warn!(%err, "failed to set TCP_NODELAY");
                         }
@@ -112,6 +115,9 @@ pub async fn run(
                     }
                     Err(error) => {
                         debug!(%error, "DoH accept error");
+                        if !tcp::sleep_accept_backoff(&shutdown, &mut backoff).await {
+                            break;
+                        }
                     }
                 }
             }

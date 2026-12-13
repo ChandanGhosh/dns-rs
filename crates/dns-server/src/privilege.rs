@@ -176,6 +176,11 @@ impl TargetUser {
         self.uid.is_root()
     }
 
+    /// The target account's numeric user ID.
+    pub(crate) fn uid(&self) -> u32 {
+        self.uid.as_raw()
+    }
+
     /// Change `path` to be owned by the target user and group.
     ///
     /// Already-owned paths are left alone, so this also works when the daemon
@@ -308,6 +313,7 @@ mod tests {
         let user = current_user();
         let target = TargetUser::resolve(&user.name).expect("resolve current user");
         assert_eq!(target.uid, user.uid);
+        assert_eq!(target.uid(), user.uid.as_raw());
         assert_eq!(target.gid, user.gid);
         assert_eq!(target.display_name(), user.name);
     }

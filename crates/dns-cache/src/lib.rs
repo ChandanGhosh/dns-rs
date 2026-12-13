@@ -13,7 +13,7 @@ pub use message::{
 pub use registry::{
     CoalesceStats, LeaderGuard, LeaderOutcome, QueryKey, QueryRegistry, RegistryEntry,
 };
-pub use rrset::{CachedRrset, RrsetCache};
+pub use rrset::{CachedRrset, Credibility, RrsetCache};
 
 use std::hash::Hash;
 use std::time::{Duration, Instant};
