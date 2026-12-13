@@ -5,6 +5,8 @@
 //! verification use `ring` directly so the supported algorithm set and the
 //! failure classification stay under our control.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use dns_proto::{
     Algorithm, DNSKEY, DNSSECRData, DS, DigestType, NSEC, NSEC3, Name, PublicKey, RData, RRSIG,
     Record, RecordType, TBS,
@@ -16,6 +18,81 @@ use ring::signature::{
 };
 
 use crate::DnssecError;
+
+/// Maximum RRSIG records examined for one RRset.
+///
+/// A zone can publish an arbitrary number of signatures over the same RRset.
+/// Only a handful are ever needed; limiting the search keeps a hostile zone
+/// from turning one validation into unbounded public-key work.
+pub const MAX_SIGNATURES_PER_RRSET: usize = 8;
+
+/// Maximum tag-matching DNSKEYs tried for one RRSIG.
+///
+/// KeyTrap (CVE-2023-50387) relies on many keys sharing one key tag, so the
+/// expensive verification attempts, not just the key set size, must be capped.
+pub const MAX_KEYS_PER_SIGNATURE: usize = 4;
+
+/// Maximum DS/DNSKEY pairs examined while authenticating one DNSKEY RRset.
+pub const MAX_DS_KEY_PAIRS: usize = 8;
+
+/// Maximum trust-anchor/DNSKEY pairs examined while authenticating one DNSKEY
+/// RRset.
+pub const MAX_ANCHOR_KEY_PAIRS: usize = 8;
+
+/// Caps the public-key operations performed during one validation pass.
+///
+/// The per-RRset limits bound a single verification. This budget bounds the
+/// whole DS/DNSKEY chain, so an attacker cannot multiply the work across many
+/// RRsets inside one resolution. When it is exhausted the data must be
+/// treated as bogus rather than returned.
+#[derive(Debug)]
+pub struct CryptoBudget {
+    remaining: AtomicU32,
+}
+
+impl CryptoBudget {
+    /// Create a budget that allows `limit` signature verifications.
+    #[must_use]
+    pub fn new(limit: u32) -> Self {
+        Self {
+            remaining: AtomicU32::new(limit),
+        }
+    }
+
+    /// A budget large enough to be effectively unlimited.
+    #[must_use]
+    pub fn unlimited() -> Self {
+        Self::new(u32::MAX)
+    }
+
+    /// Reserve one signature verification.
+    ///
+    /// Returns `false` once the budget is exhausted; the caller must stop and
+    /// report [`DnssecError::WorkBudget`].
+    pub fn spend(&self) -> bool {
+        let mut remaining = self.remaining.load(Ordering::Relaxed);
+        loop {
+            if remaining == 0 {
+                return false;
+            }
+            match self.remaining.compare_exchange_weak(
+                remaining,
+                remaining - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => remaining = actual,
+            }
+        }
+    }
+
+    /// Number of verifications still available.
+    #[must_use]
+    pub fn remaining(&self) -> u32 {
+        self.remaining.load(Ordering::Relaxed)
+    }
+}
 
 /// Extract the DNSKEY rdata from a record.
 #[must_use]
@@ -88,20 +165,17 @@ pub fn ds_matches_key(ds: &DS, zone: &Name, key: &DNSKEY) -> bool {
     digest.as_ref() == ds.digest()
 }
 
-/// Verify one RRSIG over an RRset using a DNSKEY record.
+/// Validate the parts of an RRSIG that do not depend on the DNSKEY and build
+/// the canonical signed data once.
 ///
-/// `rrset` must contain only records with the same owner name, type and class.
-/// `now` is Unix time in seconds.
-pub fn verify_rrsig(
+/// The caller can then try one or more keys without rebuilding the signed data
+/// for every `(RRSIG, key)` pair, which is the expensive part of KeyTrap.
+fn signature_tbs<'a>(
     rrset: &[Record],
-    rrsig_record: &Record,
-    dnskey_record: &Record,
+    rrsig_record: &'a Record,
     now: u64,
-) -> Result<(), DnssecError> {
+) -> Result<(&'a RRSIG, TBS), DnssecError> {
     let Some(rrsig) = rrsig_of(rrsig_record) else {
-        return Err(DnssecError::Malformed);
-    };
-    let Some(key) = dnskey_of(dnskey_record) else {
         return Err(DnssecError::Malformed);
     };
     let Some(first) = rrset.first() else {
@@ -114,9 +188,8 @@ pub fn verify_rrsig(
         return Err(DnssecError::Malformed);
     }
 
-    // The RRSIG owner is the RRset owner; the signer name is the zone apex and
-    // must also be the DNSKEY owner.
-    if rrsig_record.name != first.name || dnskey_record.name != rrsig.input().signer_name {
+    // The RRSIG owner is the RRset owner.
+    if rrsig_record.name != first.name {
         return Err(DnssecError::Malformed);
     }
     if !rrsig.input().signer_name.zone_of(&first.name) {
@@ -124,15 +197,6 @@ pub fn verify_rrsig(
     }
     if rrsig.input().type_covered != first.record_type() {
         return Err(DnssecError::Malformed);
-    }
-    if !key.zone_key() {
-        return Err(DnssecError::InvalidKey);
-    }
-    if key.public_key().algorithm() != rrsig.input().algorithm {
-        return Err(DnssecError::KeyTagMismatch);
-    }
-    if key.calculate_key_tag().ok() != Some(rrsig.input().key_tag) {
-        return Err(DnssecError::KeyTagMismatch);
     }
 
     check_validity(
@@ -143,6 +207,41 @@ pub fn verify_rrsig(
 
     let tbs = TBS::from_input(&first.name, first.dns_class, rrsig.input(), rrset.iter())
         .map_err(|_| DnssecError::Malformed)?;
+    Ok((rrsig, tbs))
+}
+
+/// Whether the cheap DNSKEY metadata matches an RRSIG.
+fn key_matches_signature(key_record: &Record, key: &DNSKEY, signature: &RRSIG) -> bool {
+    key_record.name == signature.input().signer_name
+        && key.public_key().algorithm() == signature.input().algorithm
+        && key.calculate_key_tag().ok() == Some(signature.input().key_tag)
+}
+
+/// Verify one RRSIG over an RRset using a DNSKEY record.
+///
+/// `rrset` must contain only records with the same owner name, type and class.
+/// `now` is Unix time in seconds.
+pub fn verify_rrsig(
+    rrset: &[Record],
+    rrsig_record: &Record,
+    dnskey_record: &Record,
+    now: u64,
+) -> Result<(), DnssecError> {
+    let Some(key) = dnskey_of(dnskey_record) else {
+        return Err(DnssecError::Malformed);
+    };
+    let (rrsig, tbs) = signature_tbs(rrset, rrsig_record, now)?;
+
+    // The signer name is the zone apex and must also be the DNSKEY owner.
+    if dnskey_record.name != rrsig.input().signer_name {
+        return Err(DnssecError::Malformed);
+    }
+    if !key.zone_key() {
+        return Err(DnssecError::InvalidKey);
+    }
+    if !key_matches_signature(dnskey_record, key, rrsig) {
+        return Err(DnssecError::KeyTagMismatch);
+    }
 
     verify_signature(
         key.public_key().algorithm(),
@@ -153,11 +252,16 @@ pub fn verify_rrsig(
 }
 
 /// Verify that at least one RRSIG over `rrset` validates with one of `keys`.
-pub fn verify_rrset(
+///
+/// Work is bounded by [`MAX_SIGNATURES_PER_RRSET`] and
+/// [`MAX_KEYS_PER_SIGNATURE`], and every signature verification must reserve
+/// one unit from `budget`.
+pub fn verify_rrset_with_budget(
     rrset: &[Record],
     rrsigs: &[Record],
     keys: &[Record],
     now: u64,
+    budget: &CryptoBudget,
 ) -> Result<(), DnssecError> {
     let Some(first) = rrset.first() else {
         return Err(DnssecError::Malformed);
@@ -165,8 +269,12 @@ pub fn verify_rrset(
     let qtype = first.record_type();
     let mut saw_signature = false;
     let mut last_error = DnssecError::MissingKey;
+    let mut signatures_examined = 0usize;
 
     for signature_record in rrsigs {
+        if signatures_examined >= MAX_SIGNATURES_PER_RRSET {
+            break;
+        }
         let Some(signature) = rrsig_of(signature_record) else {
             continue;
         };
@@ -174,21 +282,55 @@ pub fn verify_rrset(
             continue;
         }
         saw_signature = true;
+        signatures_examined += 1;
 
+        // Gather the tag-matching keys once. The same list is reused after the
+        // signed data is built, and this also preserves the MissingKey result
+        // when no DNSKEY matches the signature.
+        let mut candidates: [Option<&DNSKEY>; MAX_KEYS_PER_SIGNATURE] =
+            [None; MAX_KEYS_PER_SIGNATURE];
+        let mut candidate_count = 0usize;
         for key_record in keys {
+            if candidate_count == MAX_KEYS_PER_SIGNATURE {
+                break;
+            }
             let Some(key) = dnskey_of(key_record) else {
                 continue;
             };
-            if key_record.name != signature.input().signer_name {
+            if !key_matches_signature(key_record, key, signature) {
                 continue;
             }
-            if key.public_key().algorithm() != signature.input().algorithm {
+            candidates[candidate_count] = Some(key);
+            candidate_count += 1;
+        }
+        if candidate_count == 0 {
+            continue;
+        }
+
+        // Build the signed data once for this signature and reuse it for every
+        // candidate key.
+        let tbs = match signature_tbs(rrset, signature_record, now) {
+            Ok((_, tbs)) => tbs,
+            Err(error) => {
+                last_error = error;
                 continue;
             }
-            if key.calculate_key_tag().ok() != Some(signature.input().key_tag) {
+        };
+
+        for key in candidates[..candidate_count].iter().flatten() {
+            if !key.zone_key() {
+                last_error = DnssecError::InvalidKey;
                 continue;
             }
-            match verify_rrsig(rrset, signature_record, key_record, now) {
+            if !budget.spend() {
+                return Err(DnssecError::WorkBudget);
+            }
+            match verify_signature(
+                key.public_key().algorithm(),
+                key.public_key().public_bytes(),
+                tbs.as_ref(),
+                signature.sig(),
+            ) {
                 Ok(()) => return Ok(()),
                 Err(error) => last_error = error,
             }
@@ -202,6 +344,19 @@ pub fn verify_rrset(
     }
 }
 
+/// Verify that at least one RRSIG over `rrset` validates with one of `keys`.
+///
+/// This convenience wrapper uses an unlimited budget. Resolver paths should
+/// call [`verify_rrset_with_budget`] so the work is bounded per resolution.
+pub fn verify_rrset(
+    rrset: &[Record],
+    rrsigs: &[Record],
+    keys: &[Record],
+    now: u64,
+) -> Result<(), DnssecError> {
+    verify_rrset_with_budget(rrset, rrsigs, keys, now, &CryptoBudget::unlimited())
+}
+
 /// Validate a DNSKEY RRset against a DS set from the parent zone.
 ///
 /// A DS must match one of the DNSKEYs, and that key must sign the DNSKEY RRset.
@@ -212,21 +367,55 @@ pub fn verify_dnskey_with_ds(
     ds_records: &[Record],
     now: u64,
 ) -> Result<(), DnssecError> {
+    verify_dnskey_with_ds_with_budget(
+        zone,
+        keys,
+        rrsigs,
+        ds_records,
+        now,
+        &CryptoBudget::unlimited(),
+    )
+}
+
+/// Validate a DNSKEY RRset against a DS set from the parent zone, charging
+/// signature verifications to `budget`.
+///
+/// At most [`MAX_DS_KEY_PAIRS`] DS/DNSKEY pairs are examined so a hostile DS
+/// set cannot multiply digest work.
+pub fn verify_dnskey_with_ds_with_budget(
+    zone: &Name,
+    keys: &[Record],
+    rrsigs: &[Record],
+    ds_records: &[Record],
+    now: u64,
+    budget: &CryptoBudget,
+) -> Result<(), DnssecError> {
     let mut saw_ds = false;
     let mut last_error = DnssecError::MissingKey;
+    let mut examined = 0usize;
     for ds_record in ds_records {
         let Some(ds) = ds_of(ds_record) else {
             continue;
         };
         saw_ds = true;
         for key_record in keys {
+            if examined >= MAX_DS_KEY_PAIRS {
+                return Err(DnssecError::WorkBudget);
+            }
+            examined += 1;
             let Some(key) = dnskey_of(key_record) else {
                 continue;
             };
             if key_record.name != *zone || !ds_matches_key(ds, zone, key) {
                 continue;
             }
-            match verify_rrset(keys, rrsigs, std::slice::from_ref(key_record), now) {
+            match verify_rrset_with_budget(
+                keys,
+                rrsigs,
+                std::slice::from_ref(key_record),
+                now,
+                budget,
+            ) {
                 Ok(()) => return Ok(()),
                 Err(error) => last_error = error,
             }
@@ -248,7 +437,30 @@ pub fn verify_dnskey_with_anchor(
     anchors: &[Record],
     now: u64,
 ) -> Result<(), DnssecError> {
+    verify_dnskey_with_anchor_with_budget(
+        zone,
+        keys,
+        rrsigs,
+        anchors,
+        now,
+        &CryptoBudget::unlimited(),
+    )
+}
+
+/// Validate a DNSKEY RRset against configured trust anchors, charging
+/// signature verifications to `budget`.
+///
+/// At most [`MAX_ANCHOR_KEY_PAIRS`] anchor/DNSKEY pairs are examined.
+pub fn verify_dnskey_with_anchor_with_budget(
+    zone: &Name,
+    keys: &[Record],
+    rrsigs: &[Record],
+    anchors: &[Record],
+    now: u64,
+    budget: &CryptoBudget,
+) -> Result<(), DnssecError> {
     let mut last_error = DnssecError::MissingKey;
+    let mut examined = 0usize;
     for anchor_record in anchors {
         let Some(anchor) = dnskey_of(anchor_record) else {
             continue;
@@ -257,13 +469,23 @@ pub fn verify_dnskey_with_anchor(
             continue;
         }
         for key_record in keys {
+            if examined >= MAX_ANCHOR_KEY_PAIRS {
+                return Err(DnssecError::WorkBudget);
+            }
+            examined += 1;
             let Some(key) = dnskey_of(key_record) else {
                 continue;
             };
             if !same_key(anchor, key) {
                 continue;
             }
-            match verify_rrset(keys, rrsigs, std::slice::from_ref(key_record), now) {
+            match verify_rrset_with_budget(
+                keys,
+                rrsigs,
+                std::slice::from_ref(key_record),
+                now,
+                budget,
+            ) {
                 Ok(()) => return Ok(()),
                 Err(error) => last_error = error,
             }
@@ -442,9 +664,10 @@ mod tests {
     };
 
     use super::{
-        algorithm_supported, check_validity, digest_supported, dnskey_of, ds_matches_key, ds_of,
-        is_dnssec_type, nsec_of, nsec3_of, rrsig_of, rsa_components, same_key, verify_rrset,
-        verify_rrsig, verify_signature,
+        CryptoBudget, MAX_DS_KEY_PAIRS, MAX_SIGNATURES_PER_RRSET, algorithm_supported,
+        check_validity, digest_supported, dnskey_of, ds_matches_key, ds_of, is_dnssec_type,
+        nsec_of, nsec3_of, rrsig_of, rsa_components, same_key, verify_dnskey_with_ds_with_budget,
+        verify_rrset, verify_rrset_with_budget, verify_rrsig, verify_signature,
     };
     use crate::DnssecError;
     use crate::test_support::{TestKey, ds_record};
@@ -1149,6 +1372,127 @@ mod tests {
                 now
             )
             .is_err()
+        );
+    }
+
+    /// Copy `signature` and flip one byte so it parses but fails to verify.
+    fn tampered(signature: &Record) -> Record {
+        let data = rrsig_of(signature).expect("RRSIG record");
+        let mut bytes = data.sig().to_vec();
+        bytes[0] ^= 0xff;
+        let replacement = RRSIG::from_sig(data.input().clone(), bytes);
+        Record::from_rdata(
+            signature.name.clone(),
+            signature.ttl,
+            RData::DNSSEC(DNSSECRData::RRSIG(replacement)),
+        )
+    }
+
+    /// Build an Ed25519 DNSKEY whose key tag equals `tag`.
+    ///
+    /// The key bytes are arbitrary; the point is to exercise the tag-collision
+    /// cap without generating real colliding key pairs.
+    fn fake_key_with_tag(owner: &str, tag: u16) -> Record {
+        let mut bytes = [0u8; 32];
+        for candidate in 0..=u16::MAX {
+            bytes[30..].copy_from_slice(&candidate.to_be_bytes());
+            let key =
+                DNSKEY::with_flags(257, PublicKeyBuf::new(bytes.to_vec(), Algorithm::ED25519));
+            if key.calculate_key_tag().ok() == Some(tag) {
+                return Record::from_rdata(
+                    name(owner),
+                    3600,
+                    RData::DNSSEC(DNSSECRData::DNSKEY(key)),
+                );
+            }
+        }
+        panic!("every 16-bit value is reachable by the trailing key bytes");
+    }
+
+    #[test]
+    fn signature_cap_bounds_trials_per_rrset() {
+        let (rrset, key, signature) = signed_rrset();
+        let now = u64::from(NOW);
+        let mut signatures: Vec<Record> = (0..MAX_SIGNATURES_PER_RRSET)
+            .map(|_| tampered(&signature))
+            .collect();
+        signatures.push(signature);
+        assert_eq!(
+            verify_rrset_with_budget(
+                &rrset,
+                &signatures,
+                std::slice::from_ref(&key.record),
+                now,
+                &CryptoBudget::unlimited()
+            ),
+            Err(DnssecError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn key_cap_bounds_trials_per_signature() {
+        let (rrset, key, signature) = signed_rrset();
+        let now = u64::from(NOW);
+        let fake = fake_key_with_tag("example.com.", key.tag);
+        let keys = vec![
+            fake.clone(),
+            fake.clone(),
+            fake.clone(),
+            fake,
+            key.record.clone(),
+        ];
+        assert_eq!(
+            verify_rrset_with_budget(
+                &rrset,
+                std::slice::from_ref(&signature),
+                &keys,
+                now,
+                &CryptoBudget::unlimited()
+            ),
+            Err(DnssecError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn crypto_budget_stops_signature_verification() {
+        let (rrset, key, signature) = signed_rrset();
+        let now = u64::from(NOW);
+        let signatures = std::slice::from_ref(&signature);
+        let keys = std::slice::from_ref(&key.record);
+
+        let exhausted = CryptoBudget::new(0);
+        assert_eq!(
+            verify_rrset_with_budget(&rrset, signatures, keys, now, &exhausted),
+            Err(DnssecError::WorkBudget)
+        );
+
+        let one = CryptoBudget::new(1);
+        verify_rrset_with_budget(&rrset, signatures, keys, now, &one)
+            .expect("one verification fits the budget");
+        assert_eq!(one.remaining(), 0);
+    }
+
+    #[test]
+    fn ds_pair_cap_bounds_digest_work() {
+        let key = TestKey::new("example.com.", 257);
+        let zone = name("example.com.");
+        let keys = vec![key.record.clone()];
+        let signature = key.sign(&keys, NOW);
+        let wrong = TestKey::new("example.com.", 257);
+        let wrong_ds = ds_record(&zone, &wrong.dnskey, DigestType::SHA256);
+        let mut ds_records = vec![wrong_ds; MAX_DS_KEY_PAIRS];
+        ds_records.push(ds_record(&zone, &key.dnskey, DigestType::SHA256));
+
+        assert_eq!(
+            verify_dnskey_with_ds_with_budget(
+                &zone,
+                &keys,
+                std::slice::from_ref(&signature),
+                &ds_records,
+                u64::from(NOW),
+                &CryptoBudget::unlimited()
+            ),
+            Err(DnssecError::WorkBudget)
         );
     }
 }

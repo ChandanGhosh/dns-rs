@@ -22,13 +22,17 @@ pub use autotrust::{
     DEFAULT_RETRY_TIME, KeyState, REMOVE_HOLD_DOWN, same_key_ignoring_revoke, unix_now,
 };
 pub use crypto::{
-    algorithm_supported, check_validity, digest_supported, dnskey_of, ds_matches_key, ds_of,
-    is_dnssec_type, nsec_of, nsec3_of, rrsig_of, rsa_components, same_key,
-    verify_dnskey_with_anchor, verify_dnskey_with_ds, verify_rrset, verify_rrsig, verify_signature,
+    CryptoBudget, MAX_ANCHOR_KEY_PAIRS, MAX_DS_KEY_PAIRS, MAX_KEYS_PER_SIGNATURE,
+    MAX_SIGNATURES_PER_RRSET, algorithm_supported, check_validity, digest_supported, dnskey_of,
+    ds_matches_key, ds_of, is_dnssec_type, nsec_of, nsec3_of, rrsig_of, rsa_components, same_key,
+    verify_dnskey_with_anchor, verify_dnskey_with_anchor_with_budget, verify_dnskey_with_ds,
+    verify_dnskey_with_ds_with_budget, verify_rrset, verify_rrset_with_budget, verify_rrsig,
+    verify_signature,
 };
 pub use denial::{
-    MAX_NSEC3_ITERATIONS, nsec_covers, nsec_proves_nodata, nsec3_algorithm_supported, nsec3_covers,
-    nsec3_hash, nsec3_owner_hash, nsec3_proves_nodata, wildcard_name,
+    MAX_NSEC3_ITERATIONS, nsec_covers, nsec_has_dname, nsec_is_delegation, nsec_proves_nodata,
+    nsec3_algorithm_supported, nsec3_covers, nsec3_has_dname, nsec3_hash, nsec3_is_delegation,
+    nsec3_owner_hash, nsec3_proves_nodata, wildcard_name,
 };
 pub use trust::{
     TrustAnchor, TrustAnchorError, TrustStore, load_trust_anchors, parse_trust_anchors,
@@ -81,6 +85,8 @@ pub enum BogusReason {
     Malformed,
     /// The RRSIG key tag did not match the DNSKEY.
     KeyTagMismatch,
+    /// Validation exceeded its per-resolution CPU budget.
+    WorkBudget,
 }
 
 impl From<DnssecError> for BogusReason {
@@ -95,6 +101,7 @@ impl From<DnssecError> for BogusReason {
             DnssecError::DenialOfExistence => Self::DenialOfExistence,
             DnssecError::IterationLimit => Self::IterationLimit,
             DnssecError::KeyTagMismatch => Self::KeyTagMismatch,
+            DnssecError::WorkBudget => Self::WorkBudget,
             DnssecError::InvalidKey | DnssecError::Malformed => Self::Malformed,
         }
     }
@@ -150,6 +157,15 @@ pub enum DnssecError {
     /// zone cannot force unbounded CPU work (RFC 9276 section 3.2).
     #[error("NSEC3 iteration count exceeds limit")]
     IterationLimit,
+
+    /// Validation exhausted its per-resolution CPU budget.
+    ///
+    /// A signed zone can publish many signatures and keys that share a key
+    /// tag (KeyTrap, CVE-2023-50387). The budget bounds the public-key work a
+    /// single resolution may consume; exhausting it is a bogus verdict rather
+    /// than an excuse to return the data.
+    #[error("validation work budget exhausted")]
+    WorkBudget,
 }
 
 /// Verify an Ed25519 signature.
@@ -222,6 +238,7 @@ mod tests {
                 BogusReason::DenialOfExistence,
             ),
             (DnssecError::IterationLimit, BogusReason::IterationLimit),
+            (DnssecError::WorkBudget, BogusReason::WorkBudget),
         ];
         for (error, expected) in cases {
             let message = format!("{error}");

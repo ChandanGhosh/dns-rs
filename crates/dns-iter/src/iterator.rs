@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use dns_cache::{InfraCache, RrsetCache};
 use dns_client::{HttpsClient, TcpClient, TlsClient, UdpClient};
-use dns_dnssec::{MAX_NSEC3_ITERATIONS, Security, TrustStore};
+use dns_dnssec::{CryptoBudget, MAX_NSEC3_ITERATIONS, Security, TrustStore};
 use dns_proto::{
     Edns, Message, MessageType, Name, OpCode, Query, RData, Record, RecordType, ResponseCode,
 };
@@ -33,6 +33,13 @@ const MAX_REFERRAL_ROUNDS: usize = 12;
 const MAX_SERVERS_PER_QUERY: usize = 8;
 const MAX_QUERIES_PER_RESOLUTION: u32 = 64;
 const MAX_NS_ADDRESS_PROBES: usize = 3;
+
+/// Signature verifications allowed for one client query.
+///
+/// KeyTrap (CVE-2023-50387) lets a zone publish many DNSKEY/RRSIG pairs that
+/// share a key tag. A legitimate chain needs a few dozen verifications, so
+/// this leaves headroom while bounding the CPU one query can consume.
+const MAX_CRYPTO_OPS_PER_RESOLUTION: u32 = 512;
 const UDP_TIMEOUT: Duration = Duration::from_secs(2);
 const TCP_TIMEOUT: Duration = Duration::from_secs(3);
 const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -341,18 +348,26 @@ enum Minimized {
     Continue,
 }
 
-/// Caps the total number of upstream exchanges for one client query, which
-/// bounds the work an adversarial delegation graph can cause.
+/// Caps the total number of upstream exchanges and signature verifications
+/// for one client query, which bounds the work an adversarial delegation graph
+/// or a KeyTrap-style answer can cause.
 #[derive(Debug)]
 pub(crate) struct Budget {
     remaining: AtomicU32,
+    crypto: CryptoBudget,
 }
 
 impl Budget {
     pub(crate) fn new(limit: u32) -> Self {
         Self {
             remaining: AtomicU32::new(limit),
+            crypto: CryptoBudget::new(MAX_CRYPTO_OPS_PER_RESOLUTION),
         }
+    }
+
+    /// Crypto budget shared by every validation step in this resolution.
+    pub(crate) fn crypto(&self) -> &CryptoBudget {
+        &self.crypto
     }
 
     fn spend(&self) -> bool {

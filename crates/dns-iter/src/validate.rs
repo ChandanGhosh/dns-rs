@@ -12,10 +12,11 @@ use std::pin::Pin;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dns_dnssec::{
-    BogusReason, DnssecError, Security, TrustAnchor, nsec_covers, nsec_proves_nodata,
-    nsec3_algorithm_supported, nsec3_covers, nsec3_hash, nsec3_owner_hash, nsec3_proves_nodata,
-    rrsig_of, same_key_ignoring_revoke, verify_dnskey_with_anchor, verify_dnskey_with_ds,
-    verify_rrset, wildcard_name,
+    BogusReason, CryptoBudget, DnssecError, MAX_ANCHOR_KEY_PAIRS, Security, TrustAnchor,
+    nsec_covers, nsec_has_dname, nsec_is_delegation, nsec_proves_nodata, nsec3_algorithm_supported,
+    nsec3_covers, nsec3_has_dname, nsec3_hash, nsec3_is_delegation, nsec3_owner_hash,
+    nsec3_proves_nodata, rrsig_of, same_key_ignoring_revoke, verify_dnskey_with_anchor_with_budget,
+    verify_dnskey_with_ds_with_budget, verify_rrset_with_budget, wildcard_name,
 };
 use dns_proto::{Message, Name, RData, Record, RecordType, ResponseCode};
 
@@ -24,6 +25,12 @@ use crate::iterator::{Budget, IteratorResolver, WalkContext};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_QUERY_BUDGET: u32 = 64;
+
+/// Maximum NSEC or NSEC3 records considered from one response.
+///
+/// A valid proof needs only a few records; the cap bounds the linear scans and
+/// per-record signature checks a hostile authority section can trigger.
+const MAX_DENIAL_RECORDS: usize = 16;
 
 /// Maximum depth of the DS/DNSKEY chain walk before giving up as malformed.
 const MAX_CHAIN_DEPTH: u32 = 24;
@@ -382,7 +389,8 @@ impl IteratorResolver {
                 ResolveError::InvalidResponse(format!("no trust anchor for {zone}"))
             })?;
         let now = unix_now();
-        if !dnskey_rrset_authentic(zone, &keys, &signatures, &anchor, now) {
+        let budget = context.budget.crypto();
+        if !dnskey_rrset_authentic(zone, &keys, &signatures, &anchor, now, budget) {
             return Err(ResolveError::InvalidResponse(format!(
                 "DNSKEY probe for {zone} was not signed by a trusted key"
             )));
@@ -394,7 +402,14 @@ impl IteratorResolver {
             .iter()
             .filter(|record| {
                 dns_dnssec::dnskey_of(record).is_some_and(|key| key.revoke())
-                    && verify_rrset(&keys, &signatures, std::slice::from_ref(record), now).is_ok()
+                    && verify_rrset_with_budget(
+                        &keys,
+                        &signatures,
+                        std::slice::from_ref(record),
+                        now,
+                        budget,
+                    )
+                    .is_ok()
             })
             .cloned()
             .collect();
@@ -504,20 +519,59 @@ impl IteratorResolver {
         else {
             return Security::Bogus(BogusReason::Malformed);
         };
+        // RFC 4035 section 5.3.1: the signer is the apex of the zone that
+        // owns the RRset. This is also a trust boundary: the signer selects
+        // the zone whose keys and status are used below, so an attacker must
+        // not be able to name an unrelated or unsigned zone here.
+        if !signer.zone_of(owner) {
+            return Security::Bogus(BogusReason::Malformed);
+        }
+        // The walk records the zone that answered every answer owner. A signer
+        // above that zone cannot be the owner's own zone apex, so reject it
+        // before it selects a different status. The origin may be a coarser
+        // ancestor than the signer when the answering server returned an
+        // authoritative answer without a referral, so a deeper signer is
+        // allowed; it must still validate against its own zone below.
+        let origin = answer.origins.get(owner);
+        if origin.is_some_and(|origin| !origin.zone_of(&signer)) {
+            return Security::Bogus(BogusReason::Malformed);
+        }
+        // Only an exact match lets the signer's status stand in for the
+        // owner's zone status. A signer below the recorded origin could be
+        // chosen freely by the response, so its status must be cross-checked
+        // against the owner's own zone.
+        let signer_is_origin = origin.is_some_and(|origin| *origin == signer);
 
         let zone = self.zone_status(signer, context.clone(), 0).await;
         if zone.security != Security::Secure {
-            return zone.security;
+            if signer_is_origin || matches!(zone.security, Security::Bogus(_)) {
+                // The signer is the zone that answered, so its status is the
+                // owner's own status. A bogus signer status is already a
+                // fail-closed verdict and must not be softened.
+                return zone.security;
+            }
+            // The signer is below the recorded origin, so the response chose
+            // it freely. An insecure status must not downgrade an owner that
+            // actually lives in a signed zone; cross-check the owner's own
+            // zone before returning Insecure.
+            return match self.zone_is_signed(owner, context).await {
+                Security::Secure => Security::Bogus(BogusReason::MissingSignature),
+                other => other,
+            };
         }
 
-        match verify_rrset(rrset, signatures, &zone.keys, now) {
+        let budget = context.budget.crypto();
+        match verify_rrset_with_budget(rrset, signatures, &zone.keys, now, budget) {
             Ok(()) => {
                 if wildcard_labels(rrset, signatures).is_some() {
                     match wildcard_proof(
                         owner,
                         signatures,
                         answer.authorities,
+                        &zone.keys,
+                        now,
                         self.config.nsec3_max_iterations,
+                        budget,
                     ) {
                         Ok(()) => Security::Secure,
                         Err(error) => Security::Bogus(error.into()),
@@ -550,7 +604,13 @@ impl IteratorResolver {
             return Security::Insecure;
         }
         let Some(zone_name) = negative_zone(message) else {
-            return Security::Insecure;
+            // A negative answer with no SOA and no RRSIG carries no denial
+            // proof. If the name is in a signed zone this is a stripped
+            // answer, so fail closed rather than downgrade it to Insecure.
+            return match self.zone_is_signed(&qname, context).await {
+                Security::Secure => Security::Bogus(BogusReason::MissingSignature),
+                other => other,
+            };
         };
         // The denial must come from a zone that actually contains the queried
         // name. Without this bailiwick check an upstream can attach NSEC
@@ -561,7 +621,7 @@ impl IteratorResolver {
             return Security::Insecure;
         }
 
-        let zone = self.zone_status(zone_name, context, 0).await;
+        let zone = self.zone_status(zone_name, context.clone(), 0).await;
         if zone.security != Security::Secure {
             return zone.security;
         }
@@ -573,6 +633,7 @@ impl IteratorResolver {
             &zone.keys,
             unix_now(),
             self.config.nsec3_max_iterations,
+            context.budget.crypto(),
         ) {
             Ok(Proof::Secure) => Security::Secure,
             Ok(Proof::Insecure) => Security::Insecure,
@@ -681,6 +742,7 @@ impl IteratorResolver {
                         &parent.keys,
                         unix_now(),
                         self.config.nsec3_max_iterations,
+                        context.budget.crypto(),
                     ) {
                         Ok(Proof::Secure) => Security::Secure,
                         Ok(Proof::Insecure) => Security::Insecure,
@@ -774,9 +836,13 @@ impl IteratorResolver {
                 if parent.security != Security::Secure {
                     return parent;
                 }
-                if let Err(error) =
-                    verify_rrset(&ds_records, &ds_signatures, &parent.keys, unix_now())
-                {
+                if let Err(error) = verify_rrset_with_budget(
+                    &ds_records,
+                    &ds_signatures,
+                    &parent.keys,
+                    unix_now(),
+                    context.budget.crypto(),
+                ) {
                     return ZoneStatus::bogus(error.into());
                 }
 
@@ -792,8 +858,14 @@ impl IteratorResolver {
                 if keys.is_empty() {
                     return ZoneStatus::bogus(BogusReason::MissingKey);
                 }
-                match verify_dnskey_with_ds(&zone, &keys, &key_signatures, &ds_records, unix_now())
-                {
+                match verify_dnskey_with_ds_with_budget(
+                    &zone,
+                    &keys,
+                    &key_signatures,
+                    &ds_records,
+                    unix_now(),
+                    context.budget.crypto(),
+                ) {
                     Ok(()) => {
                         let status = ZoneStatus::secure(keys);
                         self.cache_zone(&zone, &status);
@@ -822,6 +894,7 @@ impl IteratorResolver {
                     &parent.keys,
                     unix_now(),
                     self.config.nsec3_max_iterations,
+                    context.budget.crypto(),
                 ) {
                     // Only an unsigned delegation may be treated as insecure.
                     // A secure proof that the name exists without a DS means
@@ -853,10 +926,25 @@ impl IteratorResolver {
             return ZoneStatus::bogus(BogusReason::MissingKey);
         }
 
+        let budget = context.budget.crypto();
         let result = if !anchor.keys.is_empty() {
-            verify_dnskey_with_anchor(zone, &keys, &signatures, &anchor.keys, unix_now())
+            verify_dnskey_with_anchor_with_budget(
+                zone,
+                &keys,
+                &signatures,
+                &anchor.keys,
+                unix_now(),
+                budget,
+            )
         } else if !anchor.ds.is_empty() {
-            verify_dnskey_with_ds(zone, &keys, &signatures, &anchor.ds, unix_now())
+            verify_dnskey_with_ds_with_budget(
+                zone,
+                &keys,
+                &signatures,
+                &anchor.ds,
+                unix_now(),
+                budget,
+            )
         } else {
             return ZoneStatus::bogus(BogusReason::MissingKey);
         };
@@ -932,23 +1020,38 @@ fn dnskey_rrset_authentic(
     signatures: &[Record],
     anchor: &TrustAnchor,
     now: u64,
+    budget: &CryptoBudget,
 ) -> bool {
-    for anchor_key in &anchor.keys {
+    let mut examined = 0usize;
+    'anchors: for anchor_key in &anchor.keys {
         for fetched in keys {
+            if examined >= MAX_ANCHOR_KEY_PAIRS {
+                break 'anchors;
+            }
+            examined += 1;
             if same_key_ignoring_revoke(anchor_key, fetched)
-                && verify_rrset(keys, signatures, std::slice::from_ref(fetched), now).is_ok()
+                && verify_rrset_with_budget(
+                    keys,
+                    signatures,
+                    std::slice::from_ref(fetched),
+                    now,
+                    budget,
+                )
+                .is_ok()
             {
                 return true;
             }
         }
     }
     if !anchor.ds.is_empty()
-        && verify_dnskey_with_ds(zone, keys, signatures, &anchor.ds, now).is_ok()
+        && verify_dnskey_with_ds_with_budget(zone, keys, signatures, &anchor.ds, now, budget)
+            .is_ok()
     {
         return true;
     }
     !anchor.keys.is_empty()
-        && verify_dnskey_with_anchor(zone, keys, signatures, &anchor.keys, now).is_ok()
+        && verify_dnskey_with_anchor_with_budget(zone, keys, signatures, &anchor.keys, now, budget)
+            .is_ok()
 }
 
 fn verify_negative_proof(
@@ -958,26 +1061,35 @@ fn verify_negative_proof(
     keys: &[Record],
     now: u64,
     max_iterations: u16,
+    budget: &CryptoBudget,
 ) -> Result<Proof, DnssecError> {
     let nsecs: Vec<(&Record, &dns_proto::NSEC)> = message
         .authorities
         .iter()
         .filter_map(|record| dns_dnssec::nsec_of(record).map(|nsec| (record, nsec)))
+        .take(MAX_DENIAL_RECORDS)
         .collect();
     let nsec3s: Vec<(&Record, &dns_proto::NSEC3)> = message
         .authorities
         .iter()
         .filter_map(|record| dns_dnssec::nsec3_of(record).map(|nsec3| (record, nsec3)))
+        .take(MAX_DENIAL_RECORDS)
         .collect();
 
     if nsecs.is_empty() && nsec3s.is_empty() {
         return Err(DnssecError::DenialOfExistence);
     }
 
-    verify_denial_signatures(&message.authorities, &nsecs, &nsec3s, keys, now)?;
+    verify_denial_signatures(&message.authorities, &nsecs, &nsec3s, keys, now, budget)?;
 
     if !nsecs.is_empty() {
-        return nsec_proof(&nsecs, qname, qtype, message.metadata.response_code);
+        return nsec_proof(
+            &nsecs,
+            qname,
+            qtype,
+            message.metadata.response_code,
+            &nsec_signer(message, &nsecs),
+        );
     }
     nsec3_proof(
         &nsec3s,
@@ -988,12 +1100,27 @@ fn verify_negative_proof(
     )
 }
 
+/// The zone apex that signed the denial RRsets, taken from their RRSIGs.
+fn nsec_signer(message: &Message, nsecs: &[(&Record, &dns_proto::NSEC)]) -> Name {
+    nsecs
+        .iter()
+        .find_map(|(record, _)| {
+            sigs_for(&message.authorities, &record.name, RecordType::NSEC)
+                .iter()
+                .find_map(|signature| {
+                    rrsig_of(signature).map(|data| data.input().signer_name.clone())
+                })
+        })
+        .unwrap_or_else(Name::root)
+}
+
 fn verify_denial_signatures(
     authorities: &[Record],
     nsecs: &[(&Record, &dns_proto::NSEC)],
     nsec3s: &[(&Record, &dns_proto::NSEC3)],
     keys: &[Record],
     now: u64,
+    budget: &CryptoBudget,
 ) -> Result<(), DnssecError> {
     let mut seen = HashSet::new();
     for (record, _) in nsecs {
@@ -1009,7 +1136,7 @@ fn verify_denial_signatures(
         if signatures.is_empty() {
             return Err(DnssecError::MissingSignature);
         }
-        verify_rrset(&rrset, &signatures, keys, now)?;
+        verify_rrset_with_budget(&rrset, &signatures, keys, now, budget)?;
     }
 
     let mut seen = HashSet::new();
@@ -1026,7 +1153,7 @@ fn verify_denial_signatures(
         if signatures.is_empty() {
             return Err(DnssecError::MissingSignature);
         }
-        verify_rrset(&rrset, &signatures, keys, now)?;
+        verify_rrset_with_budget(&rrset, &signatures, keys, now, budget)?;
     }
     Ok(())
 }
@@ -1036,6 +1163,7 @@ fn nsec_proof(
     qname: &Name,
     qtype: RecordType,
     rcode: ResponseCode,
+    zone: &Name,
 ) -> Result<Proof, DnssecError> {
     if rcode == ResponseCode::NoError {
         let Some((_, nsec)) = nsecs
@@ -1054,27 +1182,64 @@ fn nsec_proof(
         return Ok(Proof::Secure);
     }
 
-    let covering = nsecs
+    let Some((covering_record, covering_nsec)) = nsecs
         .iter()
-        .find(|(record, nsec)| nsec_covers(&record.name, nsec.next_domain_name(), qname));
-    if covering.is_none() {
+        .find(|(record, nsec)| nsec_covers(&record.name, nsec.next_domain_name(), qname))
+    else {
+        return Err(DnssecError::DenialOfExistence);
+    };
+    // An NSEC at a delegation point or DNAME owner cannot deny names below
+    // it; that data belongs to the child zone or to the DNAME target
+    // (RFC 6840 section 4.1).
+    if nsec_denies_subdomain(covering_record, covering_nsec, qname, zone) {
         return Err(DnssecError::DenialOfExistence);
     }
 
     let Some(closest) = nsec_closest_encloser(qname, nsecs) else {
         return Err(DnssecError::DenialOfExistence);
     };
+    // The closest encloser must be an authoritative name in this zone, not
+    // the parent side of a zone cut or a DNAME redirection point.
+    if nsecs.iter().any(|(record, nsec)| {
+        record.name == closest
+            && (nsec_is_ancestor_delegation(record, nsec, zone) || nsec_has_dname(nsec))
+    }) {
+        return Err(DnssecError::DenialOfExistence);
+    }
     let Some(wildcard) = wildcard_name(&closest) else {
         return Err(DnssecError::DenialOfExistence);
     };
-    let wildcard_covered = nsecs
-        .iter()
-        .any(|(record, nsec)| nsec_covers(&record.name, nsec.next_domain_name(), &wildcard));
+    let wildcard_covered = nsecs.iter().any(|(record, nsec)| {
+        nsec_covers(&record.name, nsec.next_domain_name(), &wildcard)
+            && !nsec_denies_subdomain(record, nsec, &wildcard, zone)
+    });
     if wildcard_covered {
         Ok(Proof::Secure)
     } else {
         Err(DnssecError::DenialOfExistence)
     }
+}
+
+/// Whether an NSEC is barred from denying `name` because `name` is at or
+/// below a delegation point or DNAME owner (RFC 6840 section 4.1).
+fn nsec_denies_subdomain(
+    record: &Record,
+    nsec: &dns_proto::NSEC,
+    name: &Name,
+    zone: &Name,
+) -> bool {
+    record.name.zone_of(name)
+        && (nsec_is_ancestor_delegation(record, nsec, zone) || nsec_has_dname(nsec))
+}
+
+/// Whether an NSEC marks an ancestor delegation, not the apex itself.
+///
+/// RFC 6840 section 4.1 defines this as the NS bit set, the SOA bit clear, and
+/// a signer shorter than the NSEC owner. An apex NSEC may carry NS without SOA
+/// in a malformed zone, but its signer is the owner, so it still speaks for the
+/// names below it.
+fn nsec_is_ancestor_delegation(record: &Record, nsec: &dns_proto::NSEC, zone: &Name) -> bool {
+    nsec_is_delegation(nsec) && record.name != *zone
 }
 
 fn nsec3_proof(
@@ -1101,20 +1266,20 @@ fn nsec3_proof(
                 return Err(DnssecError::DenialOfExistence);
             }
             // A DS NODATA whose NSEC3 has NS but no DS is an unsigned
-            // delegation.
-            if qtype == RecordType::DS {
-                let types: Vec<RecordType> = nsec3.type_bit_maps().collect();
-                if types.contains(&RecordType::NS) && !types.contains(&RecordType::DS) {
-                    return Ok(Proof::Insecure);
-                }
+            // delegation. A DNAME bit would make the record unable to deny
+            // below its owner, so reject that ambiguous combination.
+            if qtype == RecordType::DS && nsec3_is_delegation(nsec3) && !nsec3_has_dname(nsec3) {
+                return Ok(Proof::Insecure);
             }
             return Ok(Proof::Secure);
         }
         // An opt-out NSEC3 span covering an existing delegation proves that
-        // the delegation is unsigned (RFC 5155 section 7.2.4).
+        // the delegation is unsigned (RFC 5155 section 7.2.4). A DNAME bit
+        // bars the record from denying names below its original owner.
         if qtype == RecordType::DS
             && nsec3s.iter().any(|(record, nsec3)| {
                 nsec3.opt_out()
+                    && !nsec3_has_dname(nsec3)
                     && nsec3_covers(
                         &nsec3_owner_hash(record).unwrap_or_default(),
                         nsec3.next_hashed_owner_name(),
@@ -1133,9 +1298,16 @@ fn nsec3_proof(
     let mut closest = None;
     for ancestor in ancestors(qname).into_iter().skip(1) {
         let ancestor_hash = nsec3_hash(&ancestor, iterations, salt, max_iterations)?;
-        if nsec3s.iter().any(|(record, _)| {
+        if let Some((_, nsec3)) = nsec3s.iter().find(|(record, _)| {
             nsec3_owner_hash(record).as_deref() == Some(ancestor_hash.as_slice())
         }) {
+            // RFC 5155 section 8.3: the matching NSEC3 must come from the
+            // proper zone. A DNAME bit, or NS without SOA, means the name is
+            // a redirection point or a zone cut whose descendants this record
+            // cannot deny.
+            if nsec3_is_delegation(nsec3) || nsec3_has_dname(nsec3) {
+                return Err(DnssecError::DenialOfExistence);
+            }
             closest = Some(ancestor);
             break;
         }
@@ -1150,7 +1322,7 @@ fn nsec3_proof(
     let next_hash = nsec3_hash(&next_closer, iterations, salt, max_iterations)?;
     let Some((_, next_record)) = nsec3s.iter().find(|(record, nsec3)| {
         let owner = nsec3_owner_hash(record).unwrap_or_default();
-        nsec3_covers(&owner, nsec3.next_hashed_owner_name(), &next_hash)
+        nsec3_covers(&owner, nsec3.next_hashed_owner_name(), &next_hash) && !nsec3_has_dname(nsec3)
     }) else {
         return Err(DnssecError::DenialOfExistence);
     };
@@ -1162,6 +1334,7 @@ fn nsec3_proof(
     let wildcard_covered = nsec3s.iter().any(|(record, nsec3)| {
         let owner = nsec3_owner_hash(record).unwrap_or_default();
         nsec3_covers(&owner, nsec3.next_hashed_owner_name(), &wildcard_hash)
+            && !nsec3_has_dname(nsec3)
     });
     if !wildcard_covered {
         return Err(DnssecError::DenialOfExistence);
@@ -1315,7 +1488,10 @@ fn wildcard_proof(
     owner: &Name,
     signatures: &[Record],
     authorities: &[Record],
+    keys: &[Record],
+    now: u64,
     max_iterations: u16,
+    budget: &CryptoBudget,
 ) -> Result<(), DnssecError> {
     let Some(labels) = signatures.iter().find_map(|record| {
         let sig = rrsig_of(record)?;
@@ -1335,11 +1511,28 @@ fn wildcard_proof(
     let nsecs: Vec<(&Record, &dns_proto::NSEC)> = authorities
         .iter()
         .filter_map(|record| dns_dnssec::nsec_of(record).map(|nsec| (record, nsec)))
+        .take(MAX_DENIAL_RECORDS)
         .collect();
+    let nsec3s: Vec<(&Record, &dns_proto::NSEC3)> = authorities
+        .iter()
+        .filter_map(|record| dns_dnssec::nsec3_of(record).map(|nsec3| (record, nsec3)))
+        .take(MAX_DENIAL_RECORDS)
+        .collect();
+    if nsecs.is_empty() && nsec3s.is_empty() {
+        return Err(DnssecError::DenialOfExistence);
+    }
+    // The wildcard proof is only as trustworthy as the denial RRsets that
+    // carry it, so authenticate them against the same signer keys first.
+    verify_denial_signatures(authorities, &nsecs, &nsec3s, keys, now, budget)?;
+
     if !nsecs.is_empty() {
-        let covered = nsecs
-            .iter()
-            .any(|(record, nsec)| nsec_covers(&record.name, nsec.next_domain_name(), &next_closer));
+        let zone = keys
+            .first()
+            .map_or_else(Name::root, |record| record.name.clone());
+        let covered = nsecs.iter().any(|(record, nsec)| {
+            nsec_covers(&record.name, nsec.next_domain_name(), &next_closer)
+                && !nsec_denies_subdomain(record, nsec, &next_closer, &zone)
+        });
         return if covered {
             Ok(())
         } else {
@@ -1347,23 +1540,23 @@ fn wildcard_proof(
         };
     }
 
-    let nsec3s: Vec<(&Record, &dns_proto::NSEC3)> = authorities
-        .iter()
-        .filter_map(|record| dns_dnssec::nsec3_of(record).map(|nsec3| (record, nsec3)))
-        .collect();
     let Some((_, first)) = nsec3s.first() else {
         return Err(DnssecError::DenialOfExistence);
     };
     let iterations = first.iterations();
     let salt = first.salt();
     let closest_hash = nsec3_hash(&closest, iterations, salt, max_iterations)?;
-    let closest_match = nsec3s
-        .iter()
-        .any(|(record, _)| nsec3_owner_hash(record).as_deref() == Some(closest_hash.as_slice()));
+    let closest_match = nsec3s.iter().any(|(record, nsec3)| {
+        nsec3_owner_hash(record).as_deref() == Some(closest_hash.as_slice())
+            && !nsec3_is_delegation(nsec3)
+            && !nsec3_has_dname(nsec3)
+    });
     let next_hash = nsec3_hash(&next_closer, iterations, salt, max_iterations)?;
     let next_covered = nsec3s.iter().any(|(record, nsec3)| {
+        // An NSEC3 with the DNAME bit cannot deny names below its original
+        // owner, which is not recoverable from the hash (RFC 6840 4.1).
         let owner = nsec3_owner_hash(record).unwrap_or_default();
-        nsec3_covers(&owner, nsec3.next_hashed_owner_name(), &next_hash)
+        nsec3_covers(&owner, nsec3.next_hashed_owner_name(), &next_hash) && !nsec3_has_dname(nsec3)
     });
     if closest_match && next_covered {
         Ok(())
@@ -1395,8 +1588,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use dns_dnssec::{
-        BogusReason, DnssecError, MAX_NSEC3_ITERATIONS, Security, TrustAnchor, TrustStore, nsec_of,
-        nsec3_of,
+        BogusReason, CryptoBudget, DnssecError, MAX_NSEC3_ITERATIONS, Security, TrustAnchor,
+        TrustStore, nsec_of, nsec3_of,
     };
     use dns_proto::{
         Algorithm, CNAME, DNSKEY, DNSSECRData, DS, DigestType, Message, MessageType, NSEC, NSEC3,
@@ -1975,7 +2168,10 @@ mod tests {
                 &n("www.example.com."),
                 std::slice::from_ref(&signature),
                 &authorities,
-                MAX_NSEC3_ITERATIONS
+                std::slice::from_ref(&key.record),
+                u64::from(now()),
+                MAX_NSEC3_ITERATIONS,
+                &CryptoBudget::unlimited()
             )
             .is_ok()
         );
@@ -1984,7 +2180,10 @@ mod tests {
                 &n("www.example.com."),
                 std::slice::from_ref(&signature),
                 &[],
-                MAX_NSEC3_ITERATIONS
+                std::slice::from_ref(&key.record),
+                u64::from(now()),
+                MAX_NSEC3_ITERATIONS,
+                &CryptoBudget::unlimited()
             ),
             Err(DnssecError::DenialOfExistence)
         ));
@@ -2009,7 +2208,8 @@ mod tests {
                 &nsecs,
                 &n("www.example.com."),
                 RecordType::AAAA,
-                ResponseCode::NoError
+                ResponseCode::NoError,
+                &n("example.com.")
             ),
             Ok(Proof::Secure)
         );
@@ -2018,7 +2218,8 @@ mod tests {
                 &nsecs,
                 &n("www.example.com."),
                 RecordType::A,
-                ResponseCode::NoError
+                ResponseCode::NoError,
+                &n("example.com.")
             ),
             Err(DnssecError::DenialOfExistence)
         );
@@ -2039,7 +2240,8 @@ mod tests {
                 &delegations,
                 &n("child.example.com."),
                 RecordType::DS,
-                ResponseCode::NoError
+                ResponseCode::NoError,
+                &n("example.com.")
             ),
             Ok(Proof::Insecure)
         );
@@ -2060,7 +2262,8 @@ mod tests {
                 &wildcards,
                 &n("a.b.example.com."),
                 RecordType::A,
-                ResponseCode::NXDomain
+                ResponseCode::NXDomain,
+                &n("example.com.")
             ),
             Ok(Proof::Secure)
         );
@@ -2254,7 +2457,8 @@ mod tests {
                 &nsecs,
                 &[],
                 &[],
-                u64::from(now())
+                u64::from(now()),
+                &CryptoBudget::unlimited()
             ),
             Err(DnssecError::MissingSignature)
         );
@@ -2270,9 +2474,21 @@ mod tests {
                 &signed_nsecs,
                 &[],
                 std::slice::from_ref(&key.record),
-                u64::from(now())
+                u64::from(now()),
+                &CryptoBudget::unlimited()
             ),
             Ok(())
+        );
+        assert_eq!(
+            verify_denial_signatures(
+                &signed,
+                &signed_nsecs,
+                &[],
+                std::slice::from_ref(&key.record),
+                u64::from(now()),
+                &CryptoBudget::new(0)
+            ),
+            Err(DnssecError::WorkBudget)
         );
     }
 
@@ -2287,7 +2503,8 @@ mod tests {
                 RecordType::A,
                 std::slice::from_ref(&key.record),
                 u64::from(now()),
-                MAX_NSEC3_ITERATIONS
+                MAX_NSEC3_ITERATIONS,
+                &CryptoBudget::unlimited()
             ),
             Err(DnssecError::DenialOfExistence)
         );
@@ -2308,7 +2525,8 @@ mod tests {
                 RecordType::A,
                 std::slice::from_ref(&key.record),
                 u64::from(now()),
-                MAX_NSEC3_ITERATIONS
+                MAX_NSEC3_ITERATIONS,
+                &CryptoBudget::unlimited()
             ),
             Err(DnssecError::MissingSignature)
         );
@@ -2330,7 +2548,8 @@ mod tests {
                 RecordType::AAAA,
                 std::slice::from_ref(&key.record),
                 u64::from(now()),
-                MAX_NSEC3_ITERATIONS
+                MAX_NSEC3_ITERATIONS,
+                &CryptoBudget::unlimited()
             ),
             Ok(Proof::Secure)
         );
@@ -2825,6 +3044,202 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validate_positive_rejects_signers_outside_the_owner_zone() {
+        let owner = n("www.example.com.");
+        let timestamp = now();
+        let rrset = vec![Record::from_rdata(
+            owner.clone(),
+            300,
+            RData::A(Ipv4Addr::LOCALHOST.into()),
+        )];
+        let resolver = TestConfig::default().resolver();
+
+        // The signer is not an ancestor of the owner, so it cannot be the
+        // zone apex that owns the RRset.
+        let unrelated = TestKey::new("unrelated.example.", 257);
+        let mut message = response_message(ResponseCode::NoError);
+        message.answers = rrset.clone();
+        message.answers.push(unrelated.sign(&rrset, timestamp));
+        assert_eq!(
+            resolver
+                .validate_positive(&message, &HashMap::new(), context(&HashSet::new()))
+                .await,
+            Security::Bogus(BogusReason::Malformed)
+        );
+
+        // The signer is an ancestor of the owner but above the zone the walk
+        // recorded as the source of the answer.
+        let parent = TestKey::new("example.com.", 257);
+        let mut message = response_message(ResponseCode::NoError);
+        let signature = parent.sign(&rrset, timestamp);
+        message.answers = rrset;
+        message.answers.push(signature);
+        let origins = HashMap::from([(owner, n("child.example.com."))]);
+        assert_eq!(
+            resolver
+                .validate_positive(&message, &origins, context(&HashSet::new()))
+                .await,
+            Security::Bogus(BogusReason::Malformed)
+        );
+    }
+
+    #[test]
+    fn wildcard_proof_requires_signed_denials() {
+        let key = TestKey::new("example.com.", 257);
+        let owner = n("www.example.com.");
+        let rrset = vec![Record::from_rdata(
+            owner.clone(),
+            300,
+            RData::A(Ipv4Addr::LOCALHOST.into()),
+        )];
+        let signature = key.sign_with(&rrset, now(), Some(2), None);
+        let unsigned = Record::from_rdata(
+            n("example.com."),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                n("z.example.com."),
+                vec![RecordType::A],
+            ))),
+        );
+        assert_eq!(
+            wildcard_proof(
+                &owner,
+                std::slice::from_ref(&signature),
+                std::slice::from_ref(&unsigned),
+                std::slice::from_ref(&key.record),
+                u64::from(now()),
+                MAX_NSEC3_ITERATIONS,
+                &CryptoBudget::unlimited()
+            ),
+            Err(DnssecError::MissingSignature)
+        );
+    }
+
+    #[test]
+    fn nsec_proof_rejects_ancestor_delegation_and_dname_denials() {
+        let key = TestKey::new("example.com.", 257);
+        let zone = n("example.com.");
+
+        let delegation = nsec(
+            &n("child.example.com."),
+            &n("zzz.example.com."),
+            &[RecordType::NS],
+            &key,
+            now(),
+        );
+        let nsecs: Vec<_> = delegation
+            .iter()
+            .filter_map(|record| nsec_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec_proof(
+                &nsecs,
+                &n("www.child.example.com."),
+                RecordType::A,
+                ResponseCode::NXDomain,
+                &zone
+            ),
+            Err(DnssecError::DenialOfExistence)
+        );
+
+        let dname = nsec(
+            &n("alias.example.com."),
+            &n("zzz.example.com."),
+            &[RecordType::DNAME],
+            &key,
+            now(),
+        );
+        let nsecs: Vec<_> = dname
+            .iter()
+            .filter_map(|record| nsec_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec_proof(
+                &nsecs,
+                &n("www.alias.example.com."),
+                RecordType::A,
+                ResponseCode::NXDomain,
+                &zone
+            ),
+            Err(DnssecError::DenialOfExistence)
+        );
+    }
+
+    #[test]
+    fn nsec3_proof_rejects_delegation_closest_enclosers_and_dname_covers() {
+        let key = TestKey::new("example.com.", 257);
+        let zone = n("example.com.");
+
+        let closest = n("child.example.com.");
+        let closest_hash =
+            dns_dnssec::nsec3_hash(&closest, 0, &[], MAX_NSEC3_ITERATIONS).expect("NSEC3 hash");
+        let records = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &closest_hash,
+            next_hash: &[0xff; 20],
+            types: &[RecordType::NS],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        });
+        let nsec3s: Vec<_> = records
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec3_proof(
+                &nsec3s,
+                &n("www.child.example.com."),
+                RecordType::A,
+                ResponseCode::NXDomain,
+                MAX_NSEC3_ITERATIONS
+            ),
+            Err(DnssecError::DenialOfExistence)
+        );
+
+        let apex_hash =
+            dns_dnssec::nsec3_hash(&zone, 0, &[], MAX_NSEC3_ITERATIONS).expect("NSEC3 hash");
+        let mut records = nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &apex_hash,
+            next_hash: &[0xff; 20],
+            types: &[RecordType::NS, RecordType::SOA],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        });
+        records.extend(nsec3(Nsec3Spec {
+            zone: &zone,
+            owner_hash: &[0; 20],
+            next_hash: &[0xff; 20],
+            types: &[RecordType::DNAME],
+            opt_out: false,
+            iterations: 0,
+            salt: &[],
+            signer: &key,
+            now: now(),
+        }));
+        let nsec3s: Vec<_> = records
+            .iter()
+            .filter_map(|record| nsec3_of(record).map(|data| (record, data)))
+            .collect();
+        assert_eq!(
+            nsec3_proof(
+                &nsec3s,
+                &n("www.example.com."),
+                RecordType::A,
+                ResponseCode::NXDomain,
+                MAX_NSEC3_ITERATIONS
+            ),
+            Err(DnssecError::DenialOfExistence)
+        );
+    }
+
+    #[tokio::test]
     async fn validate_negative_checks_domain_bailiwick_and_denial_proofs() {
         let zone = n("example.com.");
         let qname = n("www.example.com.");
@@ -3092,6 +3507,7 @@ mod tests {
                 &[],
                 std::slice::from_ref(&key.record),
                 u64::from(now()),
+                &CryptoBudget::unlimited(),
             ),
             Ok(())
         );
@@ -3121,6 +3537,7 @@ mod tests {
                 &nsec3_duplicates,
                 std::slice::from_ref(&key.record),
                 u64::from(now()),
+                &CryptoBudget::unlimited(),
             ),
             Err(DnssecError::MissingSignature)
         );
@@ -3131,6 +3548,7 @@ mod tests {
                 &nsec3_duplicates,
                 std::slice::from_ref(&key.record),
                 u64::from(now()),
+                &CryptoBudget::unlimited(),
             ),
             Ok(())
         );
@@ -3147,6 +3565,7 @@ mod tests {
                 &unsigned_nsec3s,
                 std::slice::from_ref(&key.record),
                 u64::from(now()),
+                &CryptoBudget::unlimited(),
             ),
             Err(DnssecError::MissingSignature)
         );
@@ -3293,9 +3712,18 @@ mod tests {
         )];
         let signature = key.sign_with(&rrset, now(), Some(1), None);
         let signatures = std::slice::from_ref(&signature);
+        let keys = std::slice::from_ref(&key.record);
 
         assert_eq!(
-            wildcard_proof(&qname, signatures, &[], MAX_NSEC3_ITERATIONS),
+            wildcard_proof(
+                &qname,
+                signatures,
+                &[],
+                keys,
+                u64::from(now()),
+                MAX_NSEC3_ITERATIONS,
+                &CryptoBudget::unlimited()
+            ),
             Err(DnssecError::DenialOfExistence)
         );
 
@@ -3307,7 +3735,15 @@ mod tests {
             now(),
         );
         assert_eq!(
-            wildcard_proof(&qname, signatures, &unrelated_nsec, MAX_NSEC3_ITERATIONS),
+            wildcard_proof(
+                &qname,
+                signatures,
+                &unrelated_nsec,
+                keys,
+                u64::from(now()),
+                MAX_NSEC3_ITERATIONS,
+                &CryptoBudget::unlimited()
+            ),
             Err(DnssecError::DenialOfExistence)
         );
 
@@ -3329,7 +3765,15 @@ mod tests {
             now: now(),
         });
         assert_eq!(
-            wildcard_proof(&qname, signatures, &unrelated_nsec3, MAX_NSEC3_ITERATIONS),
+            wildcard_proof(
+                &qname,
+                signatures,
+                &unrelated_nsec3,
+                keys,
+                u64::from(now()),
+                MAX_NSEC3_ITERATIONS,
+                &CryptoBudget::unlimited()
+            ),
             Err(DnssecError::DenialOfExistence)
         );
 
@@ -3345,7 +3789,15 @@ mod tests {
             now: now(),
         });
         assert_eq!(
-            wildcard_proof(&qname, signatures, &narrow_nsec3, MAX_NSEC3_ITERATIONS),
+            wildcard_proof(
+                &qname,
+                signatures,
+                &narrow_nsec3,
+                keys,
+                u64::from(now()),
+                MAX_NSEC3_ITERATIONS,
+                &CryptoBudget::unlimited()
+            ),
             Err(DnssecError::DenialOfExistence)
         );
 
@@ -3355,7 +3807,10 @@ mod tests {
                 &qname,
                 std::slice::from_ref(&normal),
                 &[],
-                MAX_NSEC3_ITERATIONS
+                keys,
+                u64::from(now()),
+                MAX_NSEC3_ITERATIONS,
+                &CryptoBudget::unlimited()
             ),
             Ok(())
         );
@@ -3435,6 +3890,7 @@ mod tests {
         );
 
         let responder = TestConfig::default().resolver();
+        cache_status(&responder, "example.com.", ZoneStatus::insecure());
         let message = with_query(
             response_message(ResponseCode::NoError),
             &qname,
@@ -3445,6 +3901,48 @@ mod tests {
                 .validate_negative(&message, RecordType::A, context(&ancestors))
                 .await,
             Security::Insecure
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_negative_fails_closed_when_a_signed_answer_is_stripped() {
+        let zone = n("example.com.");
+        let qname = n("www.example.com.");
+        let ancestors = HashSet::new();
+        let key = TestKey::new("example.com.", 257);
+        let dnskey = signed(vec![key.record.clone()], &key, now());
+        // The DS probe for the plain host is a signed NODATA from the zone,
+        // which proves the name lives in a signed zone.
+        let mut ds = with_query(
+            response_message(ResponseCode::NoError),
+            &qname,
+            RecordType::DS,
+        );
+        ds.authorities = nsec(
+            &qname,
+            &n("z.example.com."),
+            &[RecordType::A, RecordType::RRSIG, RecordType::NSEC],
+            &key,
+            now(),
+        );
+        let resolver = TestConfig::default()
+            .with_anchor(TrustAnchor::from_keys(
+                zone.clone(),
+                vec![key.record.clone()],
+            ))
+            .with_response(&zone, RecordType::DNSKEY, dnskey)
+            .with_response(&qname, RecordType::DS, ds)
+            .resolver();
+        let stripped = with_query(
+            response_message(ResponseCode::NXDomain),
+            &qname,
+            RecordType::A,
+        );
+        assert_eq!(
+            resolver
+                .validate_negative(&stripped, RecordType::A, context(&ancestors))
+                .await,
+            Security::Bogus(BogusReason::MissingSignature)
         );
     }
 
@@ -3697,7 +4195,8 @@ mod tests {
                 &nsecs,
                 &n("www.example.com."),
                 RecordType::AAAA,
-                ResponseCode::NoError
+                ResponseCode::NoError,
+                &n("example.com.")
             ),
             Err(DnssecError::DenialOfExistence)
         );
@@ -3706,7 +4205,8 @@ mod tests {
                 &nsecs,
                 &n("aaa.example.com."),
                 RecordType::A,
-                ResponseCode::NXDomain
+                ResponseCode::NXDomain,
+                &n("example.com.")
             ),
             Err(DnssecError::DenialOfExistence)
         );
@@ -3794,7 +4294,10 @@ mod tests {
                 &owner,
                 std::slice::from_ref(&signature),
                 &records,
-                MAX_NSEC3_ITERATIONS
+                std::slice::from_ref(&key.record),
+                u64::from(now()),
+                MAX_NSEC3_ITERATIONS,
+                &CryptoBudget::unlimited()
             ),
             Ok(())
         );

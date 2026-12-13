@@ -411,6 +411,7 @@ mod tests {
             BogusReason::IterationLimit,
             BogusReason::Malformed,
             BogusReason::KeyTagMismatch,
+            BogusReason::WorkBudget,
         ] {
             assert_eq!(
                 Security::from(ValidationOutcome::Bogus(reason.clone())),
