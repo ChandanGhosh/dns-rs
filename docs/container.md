@@ -456,6 +456,7 @@ docker run -d --name dns-rs \
   --tmpfs /tmp:rw,noexec,nosuid,size=16m \
   --cap-drop ALL --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges=true \
+  --ulimit nofile=65536:65536 \
   -p 53:53/udp -p 53:53/tcp \
   -v "$PWD/config:/etc/dns-rs:ro" \
   -v dns-rs-data:/var/lib/dns-rs \
@@ -477,6 +478,7 @@ docker run -d --name dns-rs \
   --tmpfs /tmp:rw,noexec,nosuid,size=16m \
   --cap-drop ALL --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges=true \
+  --ulimit nofile=65536:65536 \
   --no-healthcheck \
   -p 53:53/udp -p 53:53/tcp \
   -v "$PWD/config:/etc/dns-rs:ro" \
@@ -586,6 +588,7 @@ docker run --rm --name dns-rs-test \
   --cap-drop ALL \
   --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges=true \
+  --ulimit nofile=65536:65536 \
   -p 127.0.0.1:15353:53/udp \
   -p 127.0.0.1:15353:53/tcp \
   chandanghosh/dns-rs:0.6.11
@@ -611,6 +614,7 @@ docker run -d --name dns-rs \
   --cap-drop ALL \
   --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges=true \
+  --ulimit nofile=65536:65536 \
   -p 53:53/udp \
   -p 53:53/tcp \
   -v "$PWD/packaging/config:/etc/dns-rs:ro" \
