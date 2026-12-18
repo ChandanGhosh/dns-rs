@@ -65,6 +65,7 @@ docker run -d --rm --name dns-rs-test \
   --cap-drop ALL \
   --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges=true \
+  --ulimit nofile=65536:65536 \
   -p 127.0.0.1:15353:53/udp \
   -p 127.0.0.1:15353:53/tcp \
   chandanghosh/dns-rs:0.6.12
