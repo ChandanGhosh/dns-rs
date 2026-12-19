@@ -12,6 +12,9 @@ libfuzzer-sys = "0.4"
 dns-config = { path = "../crates/dns-config" }
 dns-proto = { path = "../crates/dns-proto" }
 toml = "1.1"
+# Host fuzz builds need once_cell's std backend: without it, the transitive
+# critical-section backend leaves ASAN symbols undefined at link time.
+once_cell = { version = "1", features = ["std"] }
 
 [[bin]]
 name = "decode_message"
