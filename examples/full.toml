@@ -18,7 +18,9 @@
 # "127.0.0.1@853") to get the encrypted service.
 
 [server]
-# Addresses to listen on. An explicit @port overrides `port`.
+# Addresses to listen on. An explicit @port overrides `port`. These safe
+# reference listeners are loopback-only; use 0.0.0.0/:: before relying on the
+# private-LAN access-control rules below.
 interfaces = [
     "127.0.0.1",
     "::1",
@@ -66,7 +68,8 @@ outgoing_interfaces = []
 # The most specific matching network wins regardless of statement order; later
 # rules win equal-prefix ties, and a client with no match is refused.
 # Actions: allow, deny (drop), refuse (REFUSED), allow-snoop, deny-non-local,
-# refuse-non-local.
+# refuse-non-local. This example allows loopback and private LAN clients; the
+# built-in default is loopback only.
 access_control = [
     "127.0.0.0/8 allow",
     "::1/128 allow",

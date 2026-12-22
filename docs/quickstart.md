@@ -13,7 +13,9 @@ This page gets a working resolver running in a few minutes and verifies it with
   DoT resolvers. It does not demonstrate iteration from the root; see
   [Configuration](configuration.md#choosing-an-upstream-model) to switch.
 
-Nothing needs root privileges: the examples bind loopback port 5353.
+Nothing needs root privileges: the minimal examples use non-privileged port
+5353. They bind all interfaces and allow private LAN clients, so review their
+access-control rules before running on an untrusted network.
 
 ## Source build
 
@@ -55,7 +57,8 @@ Stop the resolver with `Ctrl-C` in the terminal running it.
 ## Published container image
 
 The image defaults to `/etc/dns-rs/dns-rs.conf`, which listens on `0.0.0.0:53`
-inside the container and allows loopback and private LAN clients. The example
+inside the container and allows loopback and IPv4 RFC 1918 private LAN clients
+(including the default Docker bridge). IPv6 is disabled by default. The example
 below publishes it on loopback port 15353 on the host:
 
 ```bash

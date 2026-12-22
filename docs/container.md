@@ -112,8 +112,9 @@ values such as `forward-host` uses the C library resolver, so Docker's
 bind-mounted `/etc/resolv.conf` and `/etc/hosts` are still consulted.
 
 The default configuration in `packaging/config/dns-rs.conf` listens on
-`0.0.0.0:53` and allows loopback, RFC 1918, and Docker bridge clients. Replace
-it before exposing the resolver to a wider network.
+`0.0.0.0:53` and allows loopback and IPv4 RFC 1918 clients (including the
+default Docker bridge). IPv6 is disabled by default. Replace it before exposing
+the resolver to a wider network.
 
 ## Access control
 
@@ -122,8 +123,8 @@ query the resolver. The most specific matching netblock wins regardless of
 statement order; later rules win equal-prefix ties. A client that matches no
 rule is refused. A refused client receives `REFUSED`, not a resolution failure.
 
-The default configuration allows loopback, RFC 1918, and Docker bridge clients
-only:
+The default configuration allows loopback and IPv4 RFC 1918 clients (including
+the default Docker bridge) only; IPv6 is disabled by default:
 
 ```conf
 access-control: 127.0.0.0/8 allow
