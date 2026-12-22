@@ -201,5 +201,7 @@ The upstream connection pools size themselves from the process's soft
 `EMFILE`. A startup warning reports the effective limit and the reduced pool
 capacity with the suggested override. The packaged systemd unit raises the soft
 limit to 65536 because older systemd releases (including EL9) default to 1024.
-When running the binary directly or in a container without that unit, raise the
-limit to at least 4096 under sustained recursive load.
+When running the binary directly, raise the limit to at least 4096 under
+sustained recursive load. The Compose examples set `nofile` to 65536 for both
+soft and hard limits; standalone `docker run` commands should pass
+`--ulimit nofile=65536:65536` to avoid the reduced-pool warning.

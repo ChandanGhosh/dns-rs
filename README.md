@@ -41,9 +41,11 @@ ownership, and control-plane details.
 
 ## Get started
 
-The sample configuration listens on loopback port 5353 and forwards over
-DNS-over-TLS, so no root privileges are needed. Use the sample that matches
-your style: TOML, or the Unbound-compatible `.conf`.
+The sample configuration listens on all interfaces on non-privileged port
+5353, allows loopback and private LAN clients, and forwards over DNS-over-TLS.
+No root privileges are needed, but review the sample's access-control rules
+before running on an untrusted network. Use the sample that matches your style:
+TOML, or the Unbound-compatible `.conf`.
 
 ```bash
 git clone https://github.com/ChandanGhosh/dns-rs.git
@@ -78,6 +80,7 @@ docker run -d --rm --name dns-rs-test \
   --cap-drop ALL \
   --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges=true \
+  --ulimit nofile=65536:65536 \
   -p 127.0.0.1:15353:53/udp \
   -p 127.0.0.1:15353:53/tcp \
   chandanghosh/dns-rs:0.6.11

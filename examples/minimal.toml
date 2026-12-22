@@ -1,12 +1,17 @@
 [server]
-interfaces = ["127.0.0.1@5353", "::1@5353"]
+interfaces = ["0.0.0.0@5353", "::@5353"]
 port = 5353
 verbosity = 1
 num_threads = 1
 do_daemonize = false
+# Loopback and private LANs may recurse; everything else is refused.
 access_control = [
     "127.0.0.0/8 allow",
     "::1/128 allow",
+    "10.0.0.0/8 allow",
+    "172.16.0.0/12 allow",
+    "192.168.0.0/16 allow",
+    "fc00::/7 allow",
     "0.0.0.0/0 refuse",
     "::/0 refuse",
 ]

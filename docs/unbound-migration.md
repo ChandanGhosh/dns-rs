@@ -376,6 +376,10 @@ services:
         security_opt:
             - no-new-privileges:true
         pids_limit: 256
+        ulimits:
+            nofile:
+                soft: 65536
+                hard: 65536
         mem_limit: 512m
 
         healthcheck:

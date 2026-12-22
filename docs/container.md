@@ -112,8 +112,9 @@ values such as `forward-host` uses the C library resolver, so Docker's
 bind-mounted `/etc/resolv.conf` and `/etc/hosts` are still consulted.
 
 The default configuration in `packaging/config/dns-rs.conf` listens on
-`0.0.0.0:53` and allows loopback, RFC 1918, and Docker bridge clients. Replace
-it before exposing the resolver to a wider network.
+`0.0.0.0:53` and allows loopback and IPv4 RFC 1918 clients (including the
+default Docker bridge). IPv6 is disabled by default. Replace it before exposing
+the resolver to a wider network.
 
 ## Access control
 
@@ -122,8 +123,8 @@ query the resolver. The most specific matching netblock wins regardless of
 statement order; later rules win equal-prefix ties. A client that matches no
 rule is refused. A refused client receives `REFUSED`, not a resolution failure.
 
-The default configuration allows loopback, RFC 1918, and Docker bridge clients
-only:
+The default configuration allows loopback and IPv4 RFC 1918 clients (including
+the default Docker bridge) only; IPv6 is disabled by default:
 
 ```conf
 access-control: 127.0.0.0/8 allow
@@ -141,7 +142,7 @@ Use canonical CIDRs:
 | Purpose | IPv4 | IPv6 |
 |---|---|---|
 | Loopback | `127.0.0.0/8` | `::1/128` |
-| Private LAN | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | `fc00::/7` (unique-local; `fd00::/8` in home networks), `fe80::/10` (link-local) |
+| Private LAN | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | `fc00::/7` (unique-local; home networks commonly use `fd00::/8`) |
 | Default deny | `0.0.0.0/0 refuse` | `::/0 refuse` |
 
 Common mistakes:
@@ -456,6 +457,7 @@ docker run -d --name dns-rs \
   --tmpfs /tmp:rw,noexec,nosuid,size=16m \
   --cap-drop ALL --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges=true \
+  --ulimit nofile=65536:65536 \
   -p 53:53/udp -p 53:53/tcp \
   -v "$PWD/config:/etc/dns-rs:ro" \
   -v dns-rs-data:/var/lib/dns-rs \
@@ -477,6 +479,7 @@ docker run -d --name dns-rs \
   --tmpfs /tmp:rw,noexec,nosuid,size=16m \
   --cap-drop ALL --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges=true \
+  --ulimit nofile=65536:65536 \
   --no-healthcheck \
   -p 53:53/udp -p 53:53/tcp \
   -v "$PWD/config:/etc/dns-rs:ro" \
@@ -586,6 +589,7 @@ docker run --rm --name dns-rs-test \
   --cap-drop ALL \
   --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges=true \
+  --ulimit nofile=65536:65536 \
   -p 127.0.0.1:15353:53/udp \
   -p 127.0.0.1:15353:53/tcp \
   chandanghosh/dns-rs:0.6.11
@@ -611,6 +615,7 @@ docker run -d --name dns-rs \
   --cap-drop ALL \
   --cap-add NET_BIND_SERVICE \
   --security-opt no-new-privileges=true \
+  --ulimit nofile=65536:65536 \
   -p 53:53/udp \
   -p 53:53/tcp \
   -v "$PWD/packaging/config:/etc/dns-rs:ro" \
