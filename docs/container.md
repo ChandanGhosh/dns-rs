@@ -142,7 +142,7 @@ Use canonical CIDRs:
 | Purpose | IPv4 | IPv6 |
 |---|---|---|
 | Loopback | `127.0.0.0/8` | `::1/128` |
-| Private LAN | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | `fc00::/7` (unique-local; `fd00::/8` in home networks), `fe80::/10` (link-local) |
+| Private LAN | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | `fc00::/7` (unique-local; home networks commonly use `fd00::/8`) |
 | Default deny | `0.0.0.0/0 refuse` | `::/0 refuse` |
 
 Common mistakes:
